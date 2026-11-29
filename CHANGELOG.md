@@ -6,6 +6,17 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [5.6.0] - 2026-11-29
+
+### Added
+
+- Output compression now groups search results. `grep`, `egrep`, `fgrep`, `rg` and `git grep` output is regrouped per file with the match lines kept, capped per file and overall, with over-long lines cut; the counts of what was dropped are in the marker. File-list modes (`-l`, `--files-with-matches`) fold the shared directory prefix. Flags that change the line format (`-c`, `-o`, `-b`, `--json`, `rg -r` and the like) leave the output alone.
+- Reading a lockfile collapses to a sorted `name@version` package list with a marker saying what was dropped. This applies to `read_file` and to `cat FILE` for `Cargo.lock`, `poetry.lock`, `uv.lock`, `yarn.lock`, `pnpm-lock.yaml`, `go.sum`, `package-lock.json`, `bun.lock` and `composer.lock`. The match is on the exact file name. An MCP tool that happens to be named `read_file` gets no file treatment.
+- `wc` and `du -c` totals survive the listing cap: the closing `total` line is kept after the "more entries not shown" marker.
+- Every other `read_file` result and every plain `cat FILE` is now elided without being rewritten: no ANSI strip and no blank-line collapse, so what remains is exactly the file's bytes. The marker names the dropped line range (`elided lines 97-1204 of 1300`) and says to re-read with `"raw": true` before `write_file`. The dedup cache now keys a file read by its path, so two files with identical bytes are never reported as unchanged, and `write_file` clears it.
+- Pipeline detection is quote-aware. A `|`, `&` or `;` inside quotes (`grep -rn 'a|b' src`) no longer makes the filter fail open; an unbalanced quote, `$'...'`, `$(`, a backtick and any newline still do.
+- The `zygos::output::compress` request carries an additive `function_id` field, the bus function that produced the output. Workers that ignore it keep working.
+
 ## [5.5.1] - 2026-11-27
 
 ### Fixed

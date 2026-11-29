@@ -88,9 +88,13 @@ that. Extend it, additively:
 ```json
 { "content": "<raw tool output>",
   "tool":    "bash",          // tool name from the turn's tool table
-  "input":   { "command": "git diff HEAD~5" } }
+  "input":   { "command": "git diff HEAD~5" },
+  "function_id": "zygos::tools::bash" }  // S8.2 rule 1; set by the driver
 ```
 
+- `function_id` is an additive, optional field naming the bus function that
+  served the tool call. It exists because a tool name alone is ambiguous (see
+  S8.2 rule 1). Still not a `docs/PROTOCOL.md` change.
 - `tool` and `input` are **optional**. A request without them still works and
   gets the generic trim — every existing test stays green unchanged.
 - The driver already has both at the call site (`turn.zig` `compressSeam`,
@@ -137,10 +141,19 @@ pub const Filter = *const fn (std.mem.Allocator, []const u8) error{OutOfMemory}!
 
 /// Null ⇒ no filter applies; caller falls back to the generic trim.
 pub fn select(tool: []const u8, input_command: ?[]const u8) ?Filter;
+
+/// read_file lookup, keyed by the file path (S8.6).
+pub fn selectRead(tool: []const u8, path: ?[]const u8) ?Filter;
 ```
 
 Rules, in order:
-1. `tool` is not `bash` ⇒ null (file reads etc. keep the generic path for now).
+1. `tool` is `bash` ⇒ continue with the command rules below. `tool` is
+   `read_file` ⇒ `selectRead(tool, path)` consults the read table keyed by the
+   path's basename (S8.6) and never reaches rules 2–4. The `read_file` branch is
+   additionally gated on the function id `zygos::tools::read_file`, passed as the
+   additive `function_id` field on the seam request (S8.1): an MCP tool can also
+   be named `read_file` (as `<server>_<tool>`) and must not get the read filters.
+   Any other tool ⇒ null.
 2. Tokenize `command`; take argv[0], **basenamed** so `/usr/bin/git` and
    `/opt/homebrew/bin/git` match `git` (ztk's path-qualified-executable
    lesson — an agent must not dodge compression by spelling a full path).
@@ -148,7 +161,12 @@ Rules, in order:
    against the filter table.
 4. Shell metacharacters (`|`, `&`, `;`, `` ` ``, `<`, `>`, a newline, `$(`) in the
    command ⇒ null. A pipeline's output is not the named command's output.
-   Fail open. Three benign wrappers are removed first, so they do not count:
+   Fail open. Detection is **quote-aware**: inside single quotes everything is
+   literal; inside double quotes `$(` and backticks still count and backslash
+   escapes apply (`\"` does not close the quote). ANSI-C `$'…'` quoting ⇒ null
+   (fail open, its escapes are not modelled), and an unbalanced quote ⇒ null.
+   So `grep -rn 'a|b' src` and `rg -n "x > y"` select, while `echo "$(rm x)"`
+   is null. Three benign wrappers are removed first, so they do not count:
    1. **Trailing `2>&1`.** A command ending in exactly ` 2>&1` (separated by
       whitespace) is matched as if the suffix were absent. Every other
       redirect (`>`, `2>file`, `<`, `&>`, a `2>&1` in the middle or doubled)
@@ -176,7 +194,9 @@ today's; nothing regresses.
 2. `path-qualified argv[0] still matches (/usr/bin/git)`
 3. `unknown command ⇒ null ⇒ generic trim`
 4. `piped command ⇒ null (fail open)`
-5. `non-bash tool ⇒ null`
+5. `tool other than bash/read_file ⇒ null`; `read_file` selects only through
+   `selectRead` with function id `zygos::tools::read_file` (an MCP `<server>_read_file`
+   gets null)
 6. `benign shell wrappers still select`: selects `pytest -q 2>&1`,
    `python -m pytest -q`, `python3 -m pytest tests/ -v`, `cd /app && pytest -q`,
    `cd /app && git status`, `git diff 2>&1`; stays null for `pytest -q | tail -30`,
@@ -184,6 +204,9 @@ today's; nothing regresses.
    `cd a && pytest && rm x`, `pytest 2>&1 | tail`, `cd $(pwd) && pytest`.
 7. `cd-prefixed mutating command invalidates` and `dedup never confuses the
    directory a command ran in` (worker level, `trim.zig`).
+8. `quote-aware metacharacters`: selects `grep -rn 'a|b' src` and
+   `rg -n "x > y"`; stays null for `echo "$(rm x)"`, `` echo "`x`" ``, an
+   unbalanced quote (`grep 'a src`), and `$'\'' | tr` (ANSI-C quoting).
 
 ---
 
@@ -200,7 +223,9 @@ calls the seam on the `.ok` arm.
   filter returns null and the raw text survives to the generic trim.
 - **Small outputs pass through.** Under 80 bytes ⇒ null (ztk's threshold; not
   worth the risk).
-- **Structured formats are sacred.** Output that parses as JSON ⇒ null.
+- **Structured formats are sacred.** Output that parses as JSON ⇒ null. The one
+  named, operator-approved exception is the three JSON-or-JSON-like lockfiles in
+  S8.6 (`package-lock.json`, `bun.lock`, `composer.lock`).
 - **Honest markers.** Anything dropped is announced in the same
   `[... zygos ... ]` style the generic trim uses, with counts.
 
@@ -209,14 +234,16 @@ calls the seam on the `.ok` arm.
 | `filter/git.zig` | `git diff`, `git log`, `git status` | hunk headers + `+`/`-` lines, commit subjects, changed paths | `index abc..def`, `old/new mode`, `similarity index`, context lines beyond 1, log bodies/authors |
 | `filter/testrun.zig` | `zig build test`, `cargo test`, `pytest`, `go test`, `npm/pnpm/yarn test`, `jest`, `vitest` | every failure + its assertion/trace, the final tally line | per-test PASS lines, progress spinners, timing noise |
 | `filter/listing.zig` | `ls`, `find`, `tree`, `wc`, `du` | file/dir **names** (bounded head), the total count | permission bits, owner/group, sizes, timestamps |
+| `filter/search.zig`, `filter/read.zig` | `grep`/`rg`/`git grep`; `read_file`, `cat FILE` | see S8.6 | see S8.6 |
 | `filter/buildlint.zig` | `zig build`, `cargo build/check`, `go build`, `tsc`, `eslint`, `ruff`, `clippy` | diagnostics (file:line:col + message), the summary line | progress/`Compiling …` lines, repeated notes, duplicate diagnostics with counts |
 
 `filter/git.zig` is the highest-value one (ztk's own numbers: 92k → 18k on one
 `git diff`) and lands first.
 
 ### Per-filter test contract (each file)
-1. `<family> golden fixture compresses` — a recorded real output in
-   `test/fixtures/filter/`, asserted against an expected compressed form
+1. `<family> golden fixture compresses` — a recorded real output, held as an
+   inline `const` in the filter's own file, asserted against an expected
+   compressed form
 2. `error output passes through untouched (null)`
 3. `output under 80 bytes ⇒ null`
 4. `JSON output ⇒ null`
@@ -232,12 +259,15 @@ one full output and two one-liners.
 
 `src/worker/filter/cache.zig`, owned by `TrimWorker` (no new bus function):
 
-- Key: `hash(tool ++ full original command)`, so `cd a && git status` and `git status` are different keys. Value: `hash(raw output)` + timestamp.
+- Key: `hash(tool ++ (command orelse path))`: the full original command, or for
+  `read_file` the path, so `cd a && git status` and `git status` are different
+  keys and two `read_file` calls on different files no longer share one. Value: `hash(raw output)` + timestamp.
 - Repeat call, same key, same output hash, within TTL ⇒ reply
   `[... zygos: output unchanged since <N>s ago; see the earlier result ...]`.
 - Output differs ⇒ full filtered output, cache updated.
 - TTL by command class: volatile (`git status`, `ls`) 30s; medium (test
-  runners) 120s; slow (`git log`) 300s.
+  runners, and the `search` and `lockfile` families of S8.6) 120s; slow
+  (`git log`) 300s.
 - **Mutating commands invalidate.** `git add`/`commit`/`checkout`, `write_file`
   ⇒ clear the whole cache. Correctness over hit rate.
 - Bounded: 64 entries, LRU eviction. Cleared on `TrimWorker.stop`.
@@ -267,6 +297,107 @@ worker already casts `saved_bytes`. M8 adds:
   golden fixtures, asserting the end-to-end ratio clears a floor (**≥60%** on
   the fixture corpus — deliberately below ztk's 90% headline, which is measured
   over a command mix we do not control).
+
+---
+
+## S8.6 — Reads and search
+
+The reads-and-search slice of the rtk port (rtk is Apache-2.0 for the search
+ideas; the lockfile parsers are written from the file formats, not from rtk's
+BUSL engine code). Two new filters, two new dedup families (`search`,
+`lockfile`, TTL 120s), and a small change to `listing`.
+
+### Read safety
+
+There is **no Edit tool**: `write_file` overwrites whole files. A model that
+reads a file, sees a silently altered view, and writes it back destroys the
+file. So read output must never silently change bytes:
+
+- No comment stripping and no `FilterLevel`. Source files are never reshaped.
+- A read gets only (a) the lockfile collapse below and (b) the existing generic
+  head/tail elision. For `read_file`, the elision marker states the **exact
+  dropped line range** and tells the model to re-read with `"raw":true` before
+  any `write_file`. `src/worker/trim/text.zig` gains a line-range marker variant
+  for this; the default marker text is unchanged for every other tool.
+- `head` and `tail` get no filter: the agent picked the window.
+- `cat FILE` with exactly one operand and no flags shares the `read_file` path
+  (same read table, same marker, same cache key shape).
+
+### `filter/read.zig` — lockfile collapse
+
+Keyed by the **exact basename** of the path: `Cargo.lock`, `poetry.lock`,
+`uv.lock`, `yarn.lock` (v1), `pnpm-lock.yaml`, `go.sum`, and, as a **named,
+operator-approved exception** to the "JSON passes through" invariant,
+`package-lock.json`, `bun.lock`, `composer.lock`. No other basename (including
+`foo.lock`, `Cargo.lock.bak`) selects.
+
+Output is a sorted, deduplicated `name@version` list, one per line, plus a
+marker such as
+`[... zygos read: Cargo.lock, 214 packages; checksums/sources/deps dropped ...]`.
+A parse failure or zero packages ⇒ null (raw text survives to the generic trim).
+Each parser is written from the file format itself.
+
+### `filter/search.zig`
+
+Covers `grep`, `egrep`, `fgrep`, `rg`, `git grep`. Three output shapes:
+
+- **`grouped`**: chosen when every line parses as `PATH:DIGITS:rest`. PATH ends
+  at the first `:DIGITS:`; `git grep` `rev:path:N:rest` is handled. Output is a
+  `PATH (K matches)` header followed by `N:rest` lines. Caps: 25 matches per
+  file, 200 total, each line cut at 240 bytes on a UTF-8 boundary. Any line that
+  does not parse ⇒ fall back to `flat` for the whole output.
+- **`flat`**: per-line truncation (240 bytes, UTF-8 safe) plus the 200-line total
+  cap, with an honest marker.
+- **`fileList`**: fold the shared directory prefix, cap 200 entries.
+
+Output whose first line starts with `grep:` or `rg:`, or with git-grep `fatal:`,
+⇒ null.
+
+**Shape and bypass, decided from the flags** (parsed per engine, including
+bundled short flags such as `-rnc`):
+
+- Bypass (`select` returns null, because the flag alters the line format):
+  grep `-c -o -q -b -Z -z -T --silent`; rg `-c --count-matches -o -q -b -0
+  --json --vimgrep --column --passthru -r/--replace`. (rg `-L` is *follow*, not
+  a bypass.)
+- `-l`, `-L` (grep only), `--files` ⇒ `fileList`.
+- `-n` without context flags ⇒ `grouped`.
+- Anything else ⇒ `flat`.
+
+**Deviation from the universal error rule**, as `testrun` has: search uses
+`shouldSkip` plus its own stderr bail, **not** `shouldSkipOrErrored`. A match
+line containing `error:` is search content and must still compress; only
+`grep:`/`rg:`/`fatal:` diagnostics bail.
+
+### Listing change
+
+`wc` is routed to `listing`. A trailing `total` line (from `wc`, `du -c`) is
+kept **outside** the 200-entry cap, so the grand total is never dropped.
+
+### Test contract
+
+Per filter (`search`, `read`), on top of S8.3's list, tests live in each file:
+1. `<filter> golden fixture compresses` (inline const)
+2. `error / stderr output passes through (null)`; search: a match line with
+   `error:` still compresses, `grep:`/`rg:`/`fatal:` ⇒ null
+3. `output under 80 bytes ⇒ null`
+4. `JSON ⇒ null`, except the named lockfiles which collapse
+5. `marker counts are accurate` (packages, matches, dropped lines)
+6. `regrouped lines reconstruct the originals` (search grouped: header path +
+   `N:rest` rejoin to the source lines, for kept lines)
+7. `no leaks (testing.allocator)`
+8. `read_file marker states the exact dropped line range and the "raw":true
+   advice`; the default text marker is unchanged
+9. `select`: bypass flags (including bundled `-rnc`), `-l`/`-L`/`--files` ⇒
+   fileList, `-n` ⇒ grouped, `rg -L` not a bypass, `cat FILE` shares read path,
+   `head`/`tail` ⇒ null
+10. `dedup key uses command orelse path` (two files never share a key)
+11. `listing keeps a trailing total outside the cap`
+
+**Mutation guards** (`test/mutation/guards.sh`, to add): removing the search
+stderr bail; removing the bypass-flag check; removing the unbalanced-quote
+check; relaxing the lockfile basename gate; dropping the path from the cache
+key; dropping the listing total keep. Each must turn a test red.
 
 ---
 

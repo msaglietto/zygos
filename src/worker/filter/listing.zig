@@ -21,6 +21,10 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     var kept: usize = 0;
     var elided: usize = 0;
     var stripped: usize = 0;
+    // A closing `total` line (`wc -l *`, `du -c`) is the answer the command
+    // was run for; it rides outside the entry cap, after the marker.
+    const tail_total = trailingTotal(text);
+    var held_total: ?[]const u8 = null;
     var it = guard.lines(text);
     while (it.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
@@ -31,6 +35,12 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
             continue;
         }
         if (kept >= max_names) {
+            if (tail_total) |tt| {
+                if (t.ptr == tt.ptr) {
+                    held_total = t;
+                    continue;
+                }
+            }
             elided += 1;
             continue;
         }
@@ -58,7 +68,27 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
         ));
     }
     try out.append(arena, '\n');
+    if (held_total) |tt| {
+        try out.appendSlice(arena, tt);
+        try out.append(arena, '\n');
+    }
     return guard.keepIfSmaller(text, out.items);
+}
+
+/// The last non-blank line (trimmed) when its last whitespace-separated
+/// token is `total`; null otherwise.
+fn trailingTotal(text: []const u8) ?[]const u8 {
+    var last: ?[]const u8 = null;
+    var it = guard.lines(text);
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len != 0) last = t;
+    }
+    const t = last orelse return null;
+    var toks = std.mem.tokenizeAny(u8, t, " \t");
+    var tok: []const u8 = "";
+    while (toks.next()) |x| tok = x;
+    return if (std.mem.eql(u8, tok, "total")) t else null;
 }
 
 /// Recognize an `ls -l` row and return just the name column. Conservative:
@@ -149,6 +179,58 @@ test "S8.3 listing: huge listing keeps a bounded head and counts the rest" {
     try testing.expect(std.mem.indexOf(u8, got, "file_199.zig") != null);
     try testing.expect(std.mem.indexOf(u8, got, "file_400.zig") == null);
     try testing.expect(std.mem.indexOf(u8, got, "300 more entries not shown (500 total)") != null);
+}
+
+test "listing: trailing wc total survives the cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..250) |i| {
+        try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "{d:>7} src/gen/file_{d}.zig\n", .{ 100 + i, i }));
+    }
+    try buf.appendSlice(arena, "  12345 total\n");
+    const got = (try run(arena, buf.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "file_0.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "file_240.zig") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "50 more entries not shown (250 total)") != null);
+    // Total is kept, after the marker, as the final line.
+    const marker_at = std.mem.indexOf(u8, got, "more entries not shown").?;
+    const total_at = std.mem.indexOf(u8, got, "12345 total").?;
+    try testing.expect(total_at > marker_at);
+    try testing.expect(std.mem.endsWith(u8, got, "12345 total\n"));
+}
+
+test "listing: du -c total survives the cap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..300) |i| {
+        try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "4.0K\tsrc/gen/file_{d}.zig\n", .{i}));
+    }
+    try buf.appendSlice(arena, "4.0M\ttotal\n");
+    const got = (try run(arena, buf.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "100 more entries not shown (300 total)") != null);
+    try testing.expect(std.mem.endsWith(u8, got, "4.0M\ttotal\n"));
+}
+
+test "listing: a total line that is not last gets no special treatment" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..250) |i| {
+        try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "src/gen/file_{d}.zig\n", .{i}));
+        if (i == 220) try buf.appendSlice(arena, "  999 total\n");
+    }
+    const got = (try run(arena, buf.items)).?;
+    // Mid-listing "total" is past the cap: elided and counted like any entry.
+    try testing.expect(std.mem.indexOf(u8, got, "999 total") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "51 more entries not shown (251 total)") != null);
 }
 
 test "S8.3 listing: error output passes through untouched" {

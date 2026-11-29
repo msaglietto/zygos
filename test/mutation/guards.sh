@@ -59,7 +59,7 @@ mutate "turn: raw:true bypasses the seam" "$U" \
   "s/if \(input == \.object\) if \(input\.object\.get\(\x22raw\x22\)\) \|v\|/if (false) if (input.object.get(\x22raw\x22)) |v|/"
 
 mutate "turn: seam carries the tool name" "$U" \
-  "s/json\.fmt\(tool_name, \.\{\}\), try rawJson\(arena, input\)/json.fmt(\x22\x22, .{}), try rawJson(arena, input)/"
+  "s/json\.fmt\(tool_name, \.\{\}\), json\.fmt\(function_id/json.fmt(\x22\x22, .{}), json.fmt(function_id/"
 
 D=src/worker/filter/dispatch.zig
 C=src/worker/filter/cache.zig
@@ -75,6 +75,49 @@ mutate "dispatch: only a whitespace-separated trailing 2>&1 is stripped" "$D" \
 
 mutate "dispatch: what follows a cd prefix still fails open on shell syntax" "$D" \
   "s/ or hasShellMeta\(rest\)//"
+
+S=src/worker/filter/search.zig
+R=src/worker/filter/read.zig
+L=src/worker/filter/listing.zig
+
+mutate "search: grep/rg/fatal stderr lines bail out" "$S" \
+  "s|        if \(std\.mem\.startsWith\(u8, line, \x22grep:\x22\) or\n.*?return true;\n||s"
+
+mutate "dispatch: long output-changing grep flags bypass the filter" "$D" \
+  "s|            if \(longBypass\(engine, name\)\) return null;\n||"
+
+mutate "dispatch: short output-changing grep flags bypass the filter" "$D" \
+  "s|            if \(shortBypass\(engine, c\)\) return null;\n||"
+
+mutate "dispatch: an unbalanced quote is shell syntax" "$D" \
+  "s|    return q != \.none;|    return false;|"
+
+mutate "read: lockfile match is an exact basename" "$R" \
+  "s|std\.mem\.eql\(u8, basename, e\[0\]\)|std.mem.endsWith(u8, basename, e[0])|"
+
+mutate "dispatch: read_file lockfiles are keyed by basename" "$D" \
+  "s|lockfileFor\(basename\(path\)\)|lockfileFor(path)|"
+
+mutate "listing: a closing total survives the entry cap" "$L" \
+  "s|if \(t\.ptr == tt\.ptr\)|if (false)|"
+
+mutate "trim: the file path is part of the dedup key" "$T" \
+  "s|\.key = command orelse path,|.key = command,|"
+
+mutate "trim: reads use read-mode elision, not the generic trim" "$T" \
+  "s|\.read_mode = harness_read or cat,|.read_mode = false,|"
+
+mutate "trim: bash cat FILE is a read" "$T" \
+  "s|\.read_mode = harness_read or cat,|.read_mode = harness_read,|"
+
+mutate "trim: read_file treatment is gated on the bus function id (select)" "$T" \
+  "s|\(if \(harness_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
+
+mutate "trim: read_file treatment is gated on the bus function id (elision)" "$T" \
+  "s|const harness_read = std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
+
+mutate "turn: seam carries the bus function id" "$U" \
+  "s|json\.fmt\(function_id, \.\{\}\), try rawJson\(arena, input\)|json.fmt(\x22\x22, .{}), try rawJson(arena, input)|"
 
 if [ "$fail" -ne 0 ]; then
   echo

@@ -22,13 +22,15 @@ pub const Family = enum {
     testrun,
     listing,
     buildlint,
+    search,
+    lockfile,
 
     /// Commands whose output changes fast are cached briefly; a `git log`
     /// rewrite is rare enough to trust for minutes.
     pub fn ttlMs(self: Family) i64 {
         return switch (self) {
             .git_status, .listing => 30 * 1000,
-            .testrun, .buildlint => 120 * 1000,
+            .testrun, .buildlint, .search, .lockfile => 120 * 1000,
             .git_diff, .git_log => 300 * 1000,
         };
     }
@@ -94,8 +96,23 @@ pub fn select(tool: []const u8, command: ?[]const u8) ?Selection {
             return .{ .family = .git_log, .filter = &git.log };
         if (std.mem.eql(u8, s, "status"))
             return .{ .family = .git_status, .filter = &git.status };
+        if (std.mem.eql(u8, s, "grep")) return searchRoute(.git_grep, &argv);
         return null;
     }
+
+    // Raw tokens here: `nextWord` above skipped flags, which would let
+    // `cat -n FILE` pass for `cat FILE`.
+    if (std.mem.eql(u8, exe, "grep") or std.mem.eql(u8, exe, "egrep") or std.mem.eql(u8, exe, "fgrep")) {
+        var rest = tokenize(cmd);
+        _ = rest.next();
+        return searchRoute(.grep, &rest);
+    }
+    if (std.mem.eql(u8, exe, "rg")) {
+        var rest = tokenize(cmd);
+        _ = rest.next();
+        return searchRoute(.rg, &rest);
+    }
+    if (std.mem.eql(u8, exe, "cat")) return lockfileRoute(catOperand(cmd) orelse return null);
 
     // Test runners and build/lint tools share argv[0] (`cargo test` vs
     // `cargo build`), so the verb decides the family.
@@ -136,13 +153,159 @@ pub fn select(tool: []const u8, command: ?[]const u8) ?Selection {
     inline for (.{ "pytest", "jest", "vitest" }) |t| {
         if (std.mem.eql(u8, exe, t)) return .{ .family = .testrun, .filter = &testrun.run };
     }
-    inline for (.{ "ls", "find", "tree", "du" }) |t| {
+    inline for (.{ "ls", "find", "tree", "du", "wc" }) |t| {
         if (std.mem.eql(u8, exe, t)) return .{ .family = .listing, .filter = &listing.run };
     }
     inline for (.{ "tsc", "eslint", "ruff", "mypy", "clippy", "golangci-lint" }) |t| {
         if (std.mem.eql(u8, exe, t)) return .{ .family = .buildlint, .filter = &buildlint.run };
     }
     return null;
+}
+
+/// The file a plain `cat FILE` reads: exactly one operand, no flags, no
+/// pipeline or redirect (a `cd DIR &&` prefix and a trailing `2>&1` are
+/// ignored). Null for anything else, so the caller treats it as ordinary
+/// command output. The operand is returned as written (quotes removed).
+pub fn plainCatPath(command: ?[]const u8) ?[]const u8 {
+    const cmd = (stripWrappers(command orelse return null) orelse return null).command;
+    return catOperand(cmd);
+}
+
+/// Operand of `cat OPERAND` for an already wrapper-stripped command.
+fn catOperand(cmd: []const u8) ?[]const u8 {
+    var argv = tokenize(cmd);
+    if (!std.mem.eql(u8, basename(argv.next() orelse return null), "cat")) return null;
+    const operand = argv.next() orelse return null;
+    if (argv.next() != null) return null;
+    if (operand.len == 0 or operand[0] == '-') return null;
+    return unquote(operand);
+}
+
+/// `read_file` lookup, keyed by the basename of the path (S8.6). The caller
+/// gates on the function id; an MCP tool named `read_file` must not get here.
+pub fn selectRead(tool: []const u8, path: ?[]const u8) ?Selection {
+    if (!std.mem.eql(u8, tool, "read_file")) return null;
+    return lockfileRoute(path orelse return null);
+}
+
+fn lockfileRoute(path: []const u8) ?Selection {
+    const kind = read.lockfileFor(basename(path)) orelse return null;
+    return switch (kind) {
+        inline else => |k| .{ .family = .lockfile, .filter = lockfileFilter(k) },
+    };
+}
+
+/// `collapse` needs the lockfile kind; the `Filter` signature has no room
+/// for it, so each kind gets its own thin wrapper.
+fn lockfileFilter(comptime kind: read.Kind) Filter {
+    return &struct {
+        fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+            return read.collapse(arena, kind, text);
+        }
+    }.run;
+}
+
+/// One token with a single matching pair of surrounding quotes removed.
+/// Null when it still carries a backslash or inner quote (not a plain path).
+fn unquote(tok: []const u8) ?[]const u8 {
+    var t = tok;
+    if (t.len >= 2 and (t[0] == '\'' or t[0] == '"') and t[t.len - 1] == t[0])
+        t = t[1 .. t.len - 1];
+    if (std.mem.indexOfAny(u8, t, "\\\"'") != null) return null;
+    return t;
+}
+
+const Engine = enum { grep, rg, git_grep };
+
+/// Decides how a grep-family invocation is filtered from its flags. `args`
+/// are the tokens after the executable (after `grep` for `git grep`).
+/// Anything that changes the line format (counts, byte offsets, JSON,
+/// replacements) is null: the grouped/flat parsers would misread it.
+fn searchRoute(engine: Engine, args: *Argv) ?Selection {
+    var line_number = false;
+    var context = false;
+    var file_list = false;
+    var skip_value = false;
+    while (args.next()) |t| {
+        if (skip_value) {
+            skip_value = false;
+            continue;
+        }
+        if (std.mem.eql(u8, t, "--")) break;
+        if (t.len < 2 or t[0] != '-') continue;
+        if (t[1] == '-') {
+            const eq = std.mem.indexOfScalar(u8, t, '=');
+            const name = t[2 .. eq orelse t.len];
+            if (longBypass(engine, name)) return null;
+            if (std.mem.eql(u8, name, "files-with-matches") or std.mem.eql(u8, name, "files-without-match") or
+                std.mem.eql(u8, name, "name-only") or (engine == .rg and std.mem.eql(u8, name, "files")))
+                file_list = true;
+            if (std.mem.eql(u8, name, "line-number")) line_number = true;
+            if (std.mem.eql(u8, name, "context") or std.mem.eql(u8, name, "after-context") or
+                std.mem.eql(u8, name, "before-context")) context = true;
+            if (eq == null and longTakesValue(name)) skip_value = true;
+            continue;
+        }
+        var j: usize = 1;
+        while (j < t.len) : (j += 1) {
+            const c = t[j];
+            if (shortBypass(engine, c)) return null;
+            switch (c) {
+                'l' => file_list = true,
+                'L' => if (engine != .rg) {
+                    file_list = true;
+                },
+                'n' => line_number = true,
+                '0'...'9' => if (engine != .rg) {
+                    context = true;
+                },
+                'A', 'B', 'C' => context = true,
+                else => {},
+            }
+            if (shortTakesValue(engine, c)) {
+                // The rest of the bundle is the value; with none, the next token is.
+                skip_value = j + 1 == t.len;
+                break;
+            }
+        }
+    }
+    const filter: Filter = if (file_list)
+        &search.fileList
+    else if (line_number and !context)
+        &search.grouped
+    else
+        &search.flat;
+    return .{ .family = .search, .filter = filter };
+}
+
+fn inList(name: []const u8, comptime list: []const []const u8) bool {
+    inline for (list) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+fn longBypass(engine: Engine, name: []const u8) bool {
+    return switch (engine) {
+        .rg => inList(name, &.{ "count", "count-matches", "only-matching", "quiet", "byte-offset", "null", "json", "vimgrep", "column", "passthru", "replace" }),
+        .grep, .git_grep => inList(name, &.{ "count", "only-matching", "quiet", "silent", "byte-offset", "null", "null-data", "initial-tab" }),
+    };
+}
+
+fn shortBypass(engine: Engine, c: u8) bool {
+    return switch (engine) {
+        .rg => std.mem.indexOfScalar(u8, "coqb0r", c) != null,
+        .grep, .git_grep => std.mem.indexOfScalar(u8, "coqbZzT", c) != null,
+    };
+}
+
+fn shortTakesValue(engine: Engine, c: u8) bool {
+    return switch (engine) {
+        .rg => std.mem.indexOfScalar(u8, "efmABCgtTr", c) != null,
+        .grep, .git_grep => std.mem.indexOfScalar(u8, "efmABC", c) != null,
+    };
+}
+
+fn longTakesValue(name: []const u8) bool {
+    return inList(name, &.{ "regexp", "file", "max-count", "context", "after-context", "before-context", "glob", "type", "type-not", "include", "exclude", "exclude-dir" });
 }
 
 /// A command with the two benign wrappers agents add by habit removed:
@@ -211,14 +374,41 @@ fn isPythonPytest(cmd: []const u8) bool {
 
 /// Shell metacharacters mean the output belongs to a pipeline, not to
 /// argv[0]. Fail open — never compress what we cannot attribute.
+///
+/// Quote-aware: inside single quotes everything is literal; inside double
+/// quotes only `$(` and a backtick still act; outside quotes a backslash
+/// escapes the next byte. ANSI-C quoting (`$'`), an unbalanced quote and any
+/// newline are treated as metacharacters, since a naive scanner can be walked
+/// past a real pipe by `$'\''`.
 fn hasShellMeta(cmd: []const u8) bool {
-    for (cmd, 0..) |c, i| switch (c) {
-        '|', '&', ';', '`', '\n', '<' => return true,
-        '>' => return true,
-        '$' => if (i + 1 < cmd.len and cmd[i + 1] == '(') return true,
-        else => {},
-    };
-    return false;
+    if (std.mem.indexOfScalar(u8, cmd, '\n') != null) return true;
+    const Q = enum { none, single, double };
+    var q: Q = .none;
+    var i: usize = 0;
+    while (i < cmd.len) : (i += 1) {
+        const c = cmd[i];
+        const next: u8 = if (i + 1 < cmd.len) cmd[i + 1] else 0;
+        if (c == '$' and (next == '\'' or (next == '(' and q != .single))) return true;
+        switch (q) {
+            .single => if (c == '\'') {
+                q = .none;
+            },
+            .double => switch (c) {
+                '\\' => i += 1,
+                '"' => q = .none,
+                '`' => return true,
+                else => {},
+            },
+            .none => switch (c) {
+                '\\' => i += 1,
+                '\'' => q = .single,
+                '"' => q = .double,
+                '|', '&', ';', '`', '<', '>' => return true,
+                else => {},
+            },
+        }
+    }
+    return q != .none;
 }
 
 fn basename(path: []const u8) []const u8 {
@@ -226,12 +416,47 @@ fn basename(path: []const u8) []const u8 {
     return path[slash + 1 ..];
 }
 
-fn tokenize(cmd: []const u8) std.mem.TokenIterator(u8, .any) {
-    return std.mem.tokenizeAny(u8, cmd, " \t");
+/// Whitespace-separated words that keep quoted spans (and backslash escapes)
+/// intact, so `--format='%h %s'` is one word. Tokens are slices of the input,
+/// quotes included; no allocation. Callers have already run `hasShellMeta`,
+/// which guarantees the quotes balance.
+const Argv = struct {
+    rest: []const u8,
+
+    fn next(self: *Argv) ?[]const u8 {
+        const s = std.mem.trimStart(u8, self.rest, " \t");
+        if (s.len == 0) {
+            self.rest = s;
+            return null;
+        }
+        var i: usize = 0;
+        var quote: u8 = 0;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (quote == '\'') {
+                if (c == '\'') quote = 0;
+            } else if (c == '\\') {
+                i += 1;
+            } else if (quote == '"') {
+                if (c == '"') quote = 0;
+            } else if (c == '\'' or c == '"') {
+                quote = c;
+            } else if (c == ' ' or c == '\t') {
+                break;
+            }
+        }
+        const end = @min(i, s.len);
+        self.rest = s[end..];
+        return s[0..end];
+    }
+};
+
+fn tokenize(cmd: []const u8) Argv {
+    return .{ .rest = cmd };
 }
 
 /// Next token that is not a flag — `git --no-pager diff` still reaches `diff`.
-fn nextWord(it: *std.mem.TokenIterator(u8, .any)) ?[]const u8 {
+fn nextWord(it: *Argv) ?[]const u8 {
     while (it.next()) |t| {
         if (t.len > 0 and t[0] == '-') continue;
         return t;
@@ -243,6 +468,8 @@ const git = @import("git.zig");
 const testrun = @import("testrun.zig");
 const listing = @import("listing.zig");
 const buildlint = @import("buildlint.zig");
+const search = @import("search.zig");
+const read = @import("read.zig");
 
 // ===========================================================================
 // Tests (docs/specs/filter.md S8.2 contract)
@@ -365,4 +592,200 @@ test "S8.2: stripWrappers separates the directory from the command" {
     try testing.expect(bare.dir == null);
     try testing.expectEqualStrings("git status", bare.command);
     try testing.expect(stripWrappers("cd a && cd b && x") == null);
+}
+
+test "S8.2: quoted metachars do not fail open" {
+    try testing.expectEqual(Family.git_log, select("bash", "git log --grep='a|b'").?.family);
+    try testing.expectEqual(Family.git_diff, select("bash", "git diff -- 'a b>c'").?.family);
+    try testing.expectEqual(Family.git_log, select("bash", "git log --grep=\"a;b&c<d\"").?.family);
+    try testing.expectEqual(Family.git_log, select("bash", "git log --format='%h %s'").?.family);
+    // A quote does not hide a real pipeline outside it.
+    try testing.expect(select("bash", "git log 'a' | head") == null);
+    try testing.expect(select("bash", "git log 'a|b' | head") == null);
+    // A backslash-escaped metachar is a literal argument.
+    try testing.expectEqual(Family.git_log, select("bash", "git log \\| x").?.family);
+}
+
+test "S8.2: command substitution inside double quotes still fails open" {
+    try testing.expect(select("bash", "git log \"$(rm x)\"") == null);
+    try testing.expect(select("bash", "git log \"`rm x`\"") == null);
+    // Single quotes make it literal.
+    try testing.expectEqual(Family.git_log, select("bash", "git log '$(rm x)'").?.family);
+}
+
+test "S8.2: ansi-c quoting fails open" {
+    try testing.expect(select("bash", "git log $'\\'' | tr -d $'\\''") == null);
+    try testing.expect(select("bash", "git log $'a'") == null);
+}
+
+test "S8.2: unbalanced quote fails open" {
+    try testing.expect(select("bash", "git log 'abc") == null);
+    try testing.expect(select("bash", "git log \"abc") == null);
+}
+
+test "S8.2: escaped quote inside double quotes does not close" {
+    try testing.expectEqual(Family.git_log, select("bash", "git log \"a\\\" | b\"").?.family);
+    try testing.expect(select("bash", "git log \"a\\\" | b") == null);
+    try testing.expect(select("bash", "git log \\' | head") == null);
+}
+
+// ===========================================================================
+// S8.6 — reads and search
+// ===========================================================================
+
+fn routesTo(cmd: []const u8, want: Filter) bool {
+    const s = select("bash", cmd) orelse return false;
+    return s.family == .search and s.filter == want;
+}
+
+fn bypassed(cmd: []const u8) bool {
+    return select("bash", cmd) == null;
+}
+
+test "S8.6: select routes grep/rg/git grep by shape" {
+    try testing.expect(routesTo("grep -rn x src", &search.grouped));
+    try testing.expect(routesTo("grep -r x src", &search.flat));
+    try testing.expect(routesTo("rg -n x", &search.grouped));
+    try testing.expect(routesTo("rg x", &search.flat));
+    try testing.expect(routesTo("git grep -n x", &search.grouped));
+    try testing.expect(routesTo("git --no-pager grep -n x", &search.grouped));
+    try testing.expect(routesTo("git grep x", &search.flat));
+    try testing.expect(routesTo("grep -rn -C2 x", &search.flat));
+    try testing.expect(routesTo("grep -rn -3 x", &search.flat));
+    try testing.expect(routesTo("grep -rn --context=2 x", &search.flat));
+    try testing.expect(routesTo("rg -n --after-context 2 x", &search.flat));
+    try testing.expect(routesTo("/usr/bin/grep -rn x", &search.grouped));
+    try testing.expect(routesTo("egrep -rn x", &search.grouped));
+    try testing.expect(routesTo("fgrep -rn x", &search.grouped));
+    try testing.expect(routesTo("grep --line-number -r x", &search.grouped));
+    try testing.expectEqual(Family.search, select("bash", "rg x").?.family);
+}
+
+test "S8.6: format-altering flags bypass" {
+    inline for (.{ "-c", "-o", "-q", "-b", "-Z", "-z", "-T", "--count", "--only-matching", "--quiet", "--silent", "--byte-offset", "--null", "--null-data", "--initial-tab", "-rnc", "-rnoq" }) |f| {
+        try testing.expect(bypassed("grep " ++ f ++ " x src"));
+    }
+    inline for (.{ "-c", "--count", "--count-matches", "-o", "--only-matching", "-q", "--quiet", "-b", "--byte-offset", "-0", "--null", "--json", "--vimgrep", "--column", "--passthru", "-r X", "--replace X", "--replace=X", "-nc" }) |f| {
+        try testing.expect(bypassed("rg " ++ f ++ " x"));
+    }
+    inline for (.{ "-c", "-o", "-q", "-b", "-Z", "-z", "-T", "--count", "--only-matching", "--quiet", "--null", "-nc" }) |f| {
+        try testing.expect(bypassed("git grep " ++ f ++ " x"));
+    }
+    try testing.expect(bypassed("grep -rnc x"));
+    try testing.expect(bypassed("grep -l -c x"));
+    // rg -L is "follow symlinks", not a format change.
+    try testing.expect(routesTo("rg -L x", &search.flat));
+    try testing.expect(routesTo("rg -nL x", &search.grouped));
+}
+
+test "S8.6: value-taking short flag ends the bundle" {
+    try testing.expect(routesTo("grep -e-c x", &search.flat));
+    try testing.expect(routesTo("grep -rnm5 x", &search.grouped));
+    try testing.expect(routesTo("grep -e -c x", &search.flat));
+    try testing.expect(routesTo("rg -g'*.zig' -n x", &search.grouped));
+    try testing.expect(routesTo("rg -tc -n x", &search.grouped));
+    try testing.expect(bypassed("rg -e x -c"));
+}
+
+test "S8.6: file-list flags select fileList" {
+    try testing.expect(routesTo("grep -rl x src", &search.fileList));
+    try testing.expect(routesTo("grep -rL x src", &search.fileList));
+    try testing.expect(routesTo("grep --files-with-matches -r x", &search.fileList));
+    try testing.expect(routesTo("grep --files-without-match -r x", &search.fileList));
+    try testing.expect(routesTo("rg -l x", &search.fileList));
+    try testing.expect(routesTo("rg --files", &search.fileList));
+    try testing.expect(routesTo("git grep -l x", &search.fileList));
+    try testing.expect(routesTo("git grep --name-only x", &search.fileList));
+    try testing.expect(routesTo("grep -rln x", &search.fileList));
+}
+
+test "S8.6: quoted grep pattern selects" {
+    try testing.expect(routesTo("grep -rn 'a|b' src", &search.grouped));
+    try testing.expect(routesTo("rg -n \"x > y\"", &search.grouped));
+    try testing.expect(routesTo("grep -rn '-c' src", &search.grouped));
+    try testing.expect(select("bash", "grep -rn x src | head") == null);
+    try testing.expect(select("bash", "grep 'a src") == null);
+}
+
+test "S8.6: names that merely contain grep or cat do not route" {
+    try testing.expect(select("bash", "grepx foo") == null);
+    try testing.expect(select("bash", "catalog x") == null);
+    try testing.expectEqual(Family.git_log, select("bash", "git log --grep=x").?.family);
+    try testing.expectEqual(Family.git_log, select("bash", "git log --grep x").?.family);
+    try testing.expect(select("bash", "git grepx x") == null);
+    try testing.expect(select("bash", "rgx x") == null);
+    try testing.expect(select("bash", "zgrep x f") == null);
+    try testing.expect(select("bash", "cat") == null);
+}
+
+test "S8.6: wc selects listing" {
+    try testing.expectEqual(Family.listing, select("bash", "wc -l src/a.zig").?.family);
+    try testing.expectEqual(Family.listing, select("bash", "/usr/bin/wc -l x").?.family);
+}
+
+test "S8.6: cat routes lockfiles; head/tail and cat -n do not" {
+    const c = select("bash", "cat Cargo.lock").?;
+    try testing.expectEqual(Family.lockfile, c.family);
+    try testing.expect(c.filter == selectRead("read_file", "Cargo.lock").?.filter);
+    try testing.expectEqual(Family.lockfile, select("bash", "cat /a/b/package-lock.json").?.family);
+    try testing.expectEqual(Family.lockfile, select("bash", "cat 'go.sum'").?.family);
+    try testing.expectEqual(Family.lockfile, select("bash", "cat \"sub/yarn.lock\"").?.family);
+    try testing.expectEqual(Family.lockfile, select("bash", "/bin/cat uv.lock").?.family);
+    try testing.expect(select("bash", "cat src/main.zig") == null);
+    try testing.expect(select("bash", "cat -n Cargo.lock") == null);
+    try testing.expect(select("bash", "cat Cargo.lock go.sum") == null);
+    try testing.expect(select("bash", "cat Cargo.lock.bak") == null);
+    try testing.expect(select("bash", "head Cargo.lock") == null);
+    try testing.expect(select("bash", "head -n 5 Cargo.lock") == null);
+    try testing.expect(select("bash", "tail Cargo.lock") == null);
+    try testing.expect(select("bash", "cat Cargo.lock | head") == null);
+}
+
+test "S8.6: lockfile filter collapses through the selected fn" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const f = selectRead("read_file", "Cargo.lock").?.filter;
+    // Under 80 bytes passes through as null (S8.3).
+    try testing.expect((try f(arena, "tiny")) == null);
+}
+
+test "S8.6: selectRead picks lockfiles by basename only" {
+    try testing.expectEqual(Family.lockfile, selectRead("read_file", "/a/b/Cargo.lock").?.family);
+    try testing.expectEqual(Family.lockfile, selectRead("read_file", "Cargo.lock").?.family);
+    try testing.expectEqual(Family.lockfile, selectRead("read_file", "web/pnpm-lock.yaml").?.family);
+    try testing.expect(selectRead("read_file", "notCargo.lock") == null);
+    try testing.expect(selectRead("read_file", "Cargo.lock.bak") == null);
+    try testing.expect(selectRead("read_file", "src/main.zig") == null);
+    try testing.expect(selectRead("read_file", "dir/") == null);
+    try testing.expect(selectRead("read_file", null) == null);
+    try testing.expect(selectRead("bash", "Cargo.lock") == null);
+    try testing.expect(selectRead("web_fetch", "Cargo.lock") == null);
+}
+
+test "S8.6: search and lockfile TTLs are 120s" {
+    try testing.expectEqual(@as(i64, 120_000), Family.search.ttlMs());
+    try testing.expectEqual(@as(i64, 120_000), Family.lockfile.ttlMs());
+}
+
+test "S8.6: grep and cat are not mutating" {
+    try testing.expect(!isMutating("bash", "grep -rn x src"));
+    try testing.expect(!isMutating("bash", "rg x"));
+    try testing.expect(!isMutating("bash", "cat Cargo.lock"));
+}
+
+test "S8.6: plainCatPath accepts exactly one flagless operand" {
+    try testing.expectEqualStrings("a.txt", plainCatPath("cat a.txt").?);
+    try testing.expectEqualStrings("a b.txt", plainCatPath("cat 'a b.txt'").?);
+    try testing.expectEqualStrings("/etc/hosts", plainCatPath("/bin/cat /etc/hosts 2>&1").?);
+    try testing.expectEqualStrings("x.md", plainCatPath("cd /app && cat x.md").?);
+    try testing.expect(plainCatPath("cat -n a.txt") == null);
+    try testing.expect(plainCatPath("cat a b") == null);
+    try testing.expect(plainCatPath("cat") == null);
+    try testing.expect(plainCatPath("cat a | head") == null);
+    try testing.expect(plainCatPath("cat a > b") == null);
+    try testing.expect(plainCatPath("cat 'a") == null);
+    try testing.expect(plainCatPath("catalog a") == null);
+    try testing.expect(plainCatPath("grep x a") == null);
+    try testing.expect(plainCatPath(null) == null);
 }

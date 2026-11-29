@@ -17,6 +17,7 @@ const inproc = @import("../kernel/inproc.zig");
 pub const text_mod = @import("trim/text.zig");
 pub const Limits = text_mod.Limits;
 pub const trim = text_mod.trim;
+const trimRead = text_mod.trimRead;
 
 const rawJson = jsonx.rawJson;
 
@@ -105,15 +106,23 @@ pub const TrimWorker = struct {
             (if (v == .string) v.string else "")
         else
             "";
-        const command = if (root.object.get("input")) |v| blk: {
-            if (v != .object) break :blk null;
-            const c = v.object.get("command") orelse break :blk null;
-            break :blk if (c == .string) c.string else null;
-        } else null;
+        const function_id = if (root.object.get("function_id")) |v|
+            (if (v == .string) v.string else "")
+        else
+            "";
+        const command = inputString(root.object.get("input"), "command");
+        const path = inputString(root.object.get("input"), "path");
 
-        const out = try self.compressEnvelope(arena, raw, tool, command);
+        const out = try self.compressEnvelope(arena, raw, Call.classify(tool, function_id, command, path));
         if (raw.len > out.len) self.recordSavings(arena, raw.len - out.len);
         return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(out, .{})});
+    }
+
+    fn inputString(input: ?json.Value, field: []const u8) ?[]const u8 {
+        const v = input orelse return null;
+        if (v != .object) return null;
+        const f = v.object.get(field) orelse return null;
+        return if (f == .string) f.string else null;
     }
 
     /// Tool replies are usually an envelope, not bare text:
@@ -132,11 +141,10 @@ pub const TrimWorker = struct {
         self: *TrimWorker,
         arena: std.mem.Allocator,
         raw: []const u8,
-        tool: []const u8,
-        command: ?[]const u8,
+        call: Call,
     ) error{OutOfMemory}![]const u8 {
         if (envelopePayload(arena, raw)) |payload| {
-            const compressed = try self.compress(arena, payload.text, tool, command);
+            const compressed = try self.compress(arena, payload.text, call);
             if (compressed.len >= payload.text.len) return raw;
             const plain = try wrapEnvelope(arena, payload, compressed);
             if (self.hintOpen()) {
@@ -158,7 +166,7 @@ pub const TrimWorker = struct {
                 return self.hintWhole(arena, shorter, true, raw, self.limits.max_bytes);
             }
         }
-        const compressed = try self.compress(arena, raw, tool, command);
+        const compressed = try self.compress(arena, raw, call);
         // Unchanged output is the tool's own text, not our marker: leave it.
         if (std.mem.eql(u8, compressed, raw)) return compressed;
         return self.hintWhole(arena, compressed, false, raw, std.math.maxInt(usize));
@@ -371,6 +379,34 @@ pub const TrimWorker = struct {
         return .{ .prefix = prefix.items, .key = key, .text = text };
     }
 
+    /// What the seam knows about one tool call (S8.1, S8.6).
+    const Call = struct {
+        tool: []const u8,
+        /// The dedup/invalidation key: the bash command, else the file path.
+        /// Without the path every `read_file` shares one key and two files
+        /// with equal bytes would be reported as "unchanged".
+        key: ?[]const u8,
+        selection: ?dispatch.Selection,
+        /// The output is file content: elide, never rewrite (S8.6).
+        read_mode: bool,
+
+        const read_function = "zygos::tools::read_file";
+
+        /// `read_file` treatment is gated on the bus function id: an MCP tool
+        /// that happens to be named `read_file` is somebody else's reply.
+        fn classify(tool: []const u8, function_id: []const u8, command: ?[]const u8, path: ?[]const u8) Call {
+            const harness_read = std.mem.eql(u8, function_id, read_function);
+            const cat = std.mem.eql(u8, tool, "bash") and dispatch.plainCatPath(command) != null;
+            return .{
+                .tool = tool,
+                .key = command orelse path,
+                .selection = dispatch.select(tool, command) orelse
+                    (if (harness_read) dispatch.selectRead(tool, path) else null),
+                .read_mode = harness_read or cat,
+            };
+        }
+    };
+
     /// The M8 pipeline: dedup → command-aware filter → generic trim.
     ///
     /// The generic trim always runs last, even behind a filter, so a filter
@@ -380,10 +416,11 @@ pub const TrimWorker = struct {
         self: *TrimWorker,
         arena: std.mem.Allocator,
         raw: []const u8,
-        tool: []const u8,
-        command: ?[]const u8,
+        call: Call,
     ) error{OutOfMemory}![]const u8 {
-        const selection = dispatch.select(tool, command);
+        const tool = call.tool;
+        const command = call.key;
+        const selection = call.selection;
 
         self.mutex.lock();
         self.stats.calls += 1;
@@ -414,7 +451,11 @@ pub const TrimWorker = struct {
                 did_filter = true;
             }
         }
-        const final = try trim(arena, text, self.limits);
+        // A read must not change bytes except the announced elision.
+        const final = if (call.read_mode)
+            try trimRead(arena, text, self.limits)
+        else
+            try trim(arena, text, self.limits);
         self.note(.{ .filtered = did_filter, .sent = final.len });
         return final;
     }
@@ -2062,4 +2103,241 @@ test "S8.1: sent_bytes matches the bytes sent on the envelope and array paths" {
         tw.mutex.unlock();
         try testing.expectEqual(content.len, s.sent_bytes);
     }
+}
+
+// ---------------------------------------------------------------------------
+// S8.6: reads and search through the seam. The turn driver names the tool's
+// bus function id; only `zygos::tools::read_file` is a harness read.
+// ---------------------------------------------------------------------------
+
+const read_fn = "zygos::tools::read_file";
+
+fn seamReq(
+    gpa: std.mem.Allocator,
+    content: []const u8,
+    tool: []const u8,
+    function_id: []const u8,
+    input_json: []const u8,
+) ![]const u8 {
+    return std.fmt.allocPrint(
+        gpa,
+        "{{\"content\":{f},\"tool\":{f},\"function_id\":{f},\"input\":{s}}}",
+        .{ json.fmt(content, .{}), json.fmt(tool, .{}), json.fmt(function_id, .{}), input_json },
+    );
+}
+
+/// The seam's reply content, as the model would see it (arena-owned).
+fn seamCall(
+    h: *Harness,
+    arena: std.mem.Allocator,
+    content: []const u8,
+    tool: []const u8,
+    function_id: []const u8,
+    input_json: []const u8,
+) ![]const u8 {
+    const req = try seamReq(testing.allocator, content, tool, function_id, input_json);
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::output::compress", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const root = try json.parseFromSliceLeaky(json.Value, arena, res.ok, .{});
+    return root.object.get("content").?.string;
+}
+
+fn readInput(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"path\":{f}}}", .{json.fmt(path, .{})});
+}
+
+fn cargoLockText(arena: std.mem.Allocator, packages: usize) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(arena, "# This file is automatically @generated by Cargo.\nversion = 4\n\n");
+    for (0..packages) |i| try b.print(
+        arena,
+        "[[package]]\nname = \"pkg{d}\"\nversion = \"1.0.{d}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{x:0>64}\"\n\n",
+        .{ i, i, i },
+    );
+    return b.items;
+}
+
+fn envelopeOf(arena: std.mem.Allocator, key: []const u8, text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"{s}\":{f}}}", .{ key, json.fmt(text, .{}) });
+}
+
+/// Did this seam call answer with the dedup marker?
+fn isUnchanged(reply: []const u8) bool {
+    return std.mem.indexOf(u8, reply, "output unchanged since") != null;
+}
+
+test "read_file Cargo.lock envelope collapses and stays valid JSON" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try envelopeOf(arena, "content", try cargoLockText(arena, 40));
+    const content = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "Cargo.lock"));
+
+    const inner = try json.parseFromSliceLeaky(json.Value, arena, content, .{});
+    try testing.expect(inner == .object);
+    const text = inner.object.get("content").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "pkg39@1.0.39") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zygos read: Cargo.lock, 40 packages") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "checksum = ") == null);
+    try testing.expect(content.len < raw.len);
+
+    tw.mutex.lock();
+    const s = tw.stats;
+    tw.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), s.matched);
+    try testing.expectEqual(@as(usize, 1), s.filtered);
+}
+
+test "two read_file paths with identical bytes never dedup" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try envelopeOf(arena, "content", try cargoLockText(arena, 40));
+    const a = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "a/Cargo.lock"));
+    try testing.expect(!isUnchanged(a));
+    const b = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "b/Cargo.lock"));
+    try testing.expect(!isUnchanged(b));
+    // The same path again is a true repeat.
+    const again = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "b/Cargo.lock"));
+    try testing.expect(isUnchanged(again));
+}
+
+test "write_file to a path invalidates the cached read of that path" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try envelopeOf(arena, "content", try cargoLockText(arena, 40));
+    const input = try readInput(arena, "Cargo.lock");
+    _ = try seamCall(h, arena, raw, "read_file", read_fn, input);
+    try testing.expect(isUnchanged(try seamCall(h, arena, raw, "read_file", read_fn, input)));
+
+    _ = try seamCall(h, arena, "{\"ok\":true}", "write_file", "zygos::tools::write_file", try std.fmt.allocPrint(
+        arena,
+        "{{\"path\":\"Cargo.lock\",\"content\":\"x\"}}",
+        .{},
+    ));
+    try testing.expect(!isUnchanged(try seamCall(h, arena, raw, "read_file", read_fn, input)));
+}
+
+fn numberedBody(arena: std.mem.Allocator) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(arena, "\x1b[31mred\x1b[0m\n\n\n\n\n");
+    for (0..60) |i| try b.print(arena, "row {d}\n", .{i});
+    return b.items;
+}
+
+test "non-lockfile read_file gets read-mode elision, not generic trim" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, tiny, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try envelopeOf(arena, "content", try numberedBody(arena));
+    const content = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "src/main.zig"));
+    const inner = try json.parseFromSliceLeaky(json.Value, arena, content, .{});
+    const text = inner.object.get("content").?.string;
+
+    // Exact bytes survive: ANSI, and the blank run inside the kept head.
+    try testing.expect(std.mem.startsWith(u8, text, "\x1b[31mred\x1b[0m\n\n\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "elided lines 4-63 of 65") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "raw") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "zygos trimmed") == null);
+}
+
+test "mcp tool named read_file gets no read treatment" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, tiny, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A lockfile read through an MCP tool: no collapse.
+    const lock = try envelopeOf(arena, "content", try cargoLockText(arena, 40));
+    const a = try seamCall(h, arena, lock, "read_file", "zygos::mcp::fs::read_file", try readInput(arena, "Cargo.lock"));
+    try testing.expect(std.mem.indexOf(u8, a, "zygos read:") == null);
+    try testing.expect(std.mem.indexOf(u8, a, "zygos trimmed") != null);
+
+    // A plain file read through an MCP tool: generic trim, not read-mode.
+    const body = try envelopeOf(arena, "content", try numberedBody(arena));
+    const b = try seamCall(h, arena, body, "read_file", "zygos::mcp::fs::read_file", try readInput(arena, "src/main.zig"));
+    try testing.expect(std.mem.indexOf(u8, b, "elided") == null);
+    try testing.expect(std.mem.indexOf(u8, b, "zygos trimmed") != null);
+
+    tw.mutex.lock();
+    const s = tw.stats;
+    tw.mutex.unlock();
+    try testing.expectEqual(@as(usize, 0), s.matched);
+}
+
+test "cat FILE of a large file uses read-mode elision" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, tiny, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(try numberedBody(arena), .{})});
+    const bash_fn = "zygos::tools::bash";
+    const cat = try seamCall(h, arena, raw, "bash", bash_fn, "{\"command\":\"cat notes.txt\"}");
+    try testing.expect(std.mem.indexOf(u8, cat, "elided lines 4-63 of 65") != null);
+    try testing.expect(std.mem.indexOf(u8, cat, "\\u001b[31mred") != null);
+
+    // Flags or several operands are not a plain read: generic trim.
+    const flagged = try seamCall(h, arena, raw, "bash", bash_fn, "{\"command\":\"cat -n notes.txt\"}");
+    try testing.expect(std.mem.indexOf(u8, flagged, "elided") == null);
+    const two = try seamCall(h, arena, raw, "bash", bash_fn, "{\"command\":\"cat a.txt b.txt\"}");
+    try testing.expect(std.mem.indexOf(u8, two, "elided") == null);
+}
+
+test "grep -rn output through the seam is grouped" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    for (0..5) |f| for (0..8) |m| try b.print(
+        arena,
+        "src/mod{d}/file.zig:{d}:    const value_{d} = compute({d});\n",
+        .{ f, m + 1, m, m },
+    );
+    const raw = try std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(b.items, .{})});
+    const content = try seamCall(h, arena, raw, "bash", "zygos::tools::bash", "{\"command\":\"grep -rn value src\"}");
+    const inner = try json.parseFromSliceLeaky(json.Value, arena, content, .{});
+    const text = inner.object.get("output").?.string;
+    try testing.expect(std.mem.indexOf(u8, text, "src/mod0/file.zig (8 matches)\n1:") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "src/mod0/file.zig"));
+
+    tw.mutex.lock();
+    const s = tw.stats;
+    tw.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), s.matched);
+    try testing.expectEqual(@as(usize, 1), s.filtered);
 }
