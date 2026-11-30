@@ -22,7 +22,7 @@ const max_field: usize = 120;
 // gh pr checks
 // ---------------------------------------------------------------------------
 
-const CheckStatus = enum { passed, failed, pending, other };
+const CheckStatus = enum { passed, failed, pending, cancelled, other };
 
 const Check = struct {
     name: []const u8,
@@ -55,6 +55,8 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
             .failed
         else if (std.mem.eql(u8, status_word, "pending") or std.mem.eql(u8, status_word, "*"))
             .pending
+        else if (std.mem.eql(u8, status_word, "cancel"))
+            .cancelled
         else
             .other;
         rows += 1;
@@ -71,17 +73,24 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
     }
     if (checks.items.len == 0) return null;
 
-    var n = [_]usize{0} ** 4;
+    var n = [_]usize{0} ** 5;
     for (checks.items) |c| n[@intFromEnum(c.status)] += 1;
 
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "CI Checks Summary:\n  [ok] Passed: {d}\n  [FAIL] Failed: {d}\n", .{ n[0], n[1] });
     if (n[2] > 0) try out.print(arena, "  [pending] Pending: {d}\n", .{n[2]});
-    if (n[3] > 0) try out.print(arena, "  [skip] Skipped/cancelled: {d}\n", .{n[3]});
+    if (n[3] > 0) try out.print(arena, "  [cancel] Cancelled: {d}\n", .{n[3]});
+    if (n[4] > 0) try out.print(arena, "  [skip] Skipped/other: {d}\n", .{n[4]});
     if (n[1] > 0) {
         try out.appendSlice(arena, "\n  Failed checks:\n");
         for (checks.items) |c| {
             if (c.status == .failed) try out.print(arena, "    {s}\n", .{c.row});
+        }
+    }
+    if (n[3] > 0) {
+        try out.appendSlice(arena, "\n  Cancelled checks:\n");
+        for (checks.items) |c| {
+            if (c.status == .cancelled) try out.print(arena, "    {s}\n", .{c.row});
         }
     }
     try out.appendSlice(arena, try guard.marker(arena, "gh pr checks: {d} rows in, {d} checks", .{ rows, checks.items.len }));
@@ -261,11 +270,16 @@ fn markdownSegment(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory
     var lines_out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, no_comments.items, '\n');
     var first = true;
+    var prev_text = false;
     while (it.next()) |line| {
         if (!first) try lines_out.append(arena, '\n');
         first = false;
         const t = std.mem.trim(u8, line, " \t\r");
-        if (isBadgeLine(t) or isImageLine(t) or isRule(t)) continue;
+        // A `---` directly under a text line underlines a heading: keep it.
+        const setext = prev_text and t.len > 0 and t[0] == '-' and isRule(t);
+        const dropped = isBadgeLine(t) or isImageLine(t) or (isRule(t) and !setext);
+        prev_text = t.len > 0 and !dropped and !isRule(t);
+        if (dropped) continue;
         try lines_out.appendSlice(arena, line);
     }
     // 5. Three or more newlines collapse to two.
@@ -335,7 +349,7 @@ test "S8.8 gh pr checks: counts every status and ends in a marker" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const got = (try prChecks(arenaFor(&a), checks_all_green)).?;
-    try testing.expect(std.mem.startsWith(u8, got, "CI Checks Summary:\n  [ok] Passed: 3\n  [FAIL] Failed: 0\n  [skip] Skipped/cancelled: 1\n"));
+    try testing.expect(std.mem.startsWith(u8, got, "CI Checks Summary:\n  [ok] Passed: 3\n  [FAIL] Failed: 0\n  [skip] Skipped/other: 1\n"));
     try testing.expect(std.mem.indexOf(u8, got, "gh pr checks: 4 rows in, 4 checks") != null);
 }
 
@@ -471,4 +485,21 @@ test "S8.8 gh list: long fields are cut, every row survives, short lists pass th
     const short = "128\tfeat: ok title that is fine and not long at all\tfeat/x\tOPEN\t2026-11-30T10:00:00Z\n";
     try testing.expect((try list(arenaFor(&a), short)) == null);
     try testing.expect((try list(arenaFor(&a), "no open pull requests in o/r that match your search, this text has no tabs\n")) == null);
+}
+
+test "S8.8 gh pr checks: cancelled checks have their own bucket and are named" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const text = checks_all_green ++ "deploy (staging)\tcancel\t12s\thttps://github.com/o/r/actions/runs/1/job/15\t\n";
+    const got = (try prChecks(arenaFor(&a), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "[cancel] Cancelled: 1") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "    deploy (staging)\tcancel\t12s") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[skip] Skipped/other: 1") != null);
+}
+
+test "S8.8 markdown body: a rule under a text line is a setext heading and stays" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const got = try markdownBody(arenaFor(&a), "Title\n---\ntext\n\n---\n\nend\n");
+    try testing.expectEqualStrings("Title\n---\ntext\n\nend", got);
 }

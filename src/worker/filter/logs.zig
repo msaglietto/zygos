@@ -28,10 +28,17 @@ const max_line: usize = 240;
 
 const Kind = enum { error_line, warn_line, other };
 
+/// Trace lines kept under the first occurrence of an error.
+const max_trace: usize = 12;
+
 const Group = struct {
     /// First original line of the group, shown to the reader.
     first: []const u8,
     count: usize,
+    /// Continuation lines (stack frames, indented detail) that followed the
+    /// first occurrence, up to `max_trace`; `trace_total` counts all of them.
+    trace: std.ArrayList([]const u8) = .empty,
+    trace_total: usize = 0,
 };
 
 const Groups = std.StringArrayHashMapUnmanaged(Group);
@@ -50,29 +57,48 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     var n_errors: usize = 0;
     var n_warnings: usize = 0;
     var n_other: usize = 0;
+    var n_trace: usize = 0;
+    // The error group the previous line belonged to, while continuation lines follow it.
+    var in_trace: ?usize = null;
+    var trace_is_first = false;
 
     var it = guard.lines(text);
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (std.mem.trim(u8, line, " \t").len == 0) continue;
         total += 1;
-        switch (classify(line)) {
+        const kind = classify(line);
+        if (kind != .error_line and in_trace != null and isContinuation(line)) {
+            n_trace += 1;
+            if (trace_is_first) {
+                const g = &errors.values()[in_trace.?];
+                g.trace_total += 1;
+                if (g.trace.items.len < max_trace) try g.trace.append(arena, line);
+            }
+            continue;
+        }
+        in_trace = null;
+        switch (kind) {
             .error_line => {
                 n_errors += 1;
-                try note(arena, &errors, line);
+                const r = try note(arena, &errors, line);
+                in_trace = r.index;
+                trace_is_first = r.is_new;
             },
             .warn_line => {
                 n_warnings += 1;
-                try note(arena, &warnings, line);
+                _ = try note(arena, &warnings, line);
             },
             .other => n_other += 1,
         }
     }
 
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "Log summary: {d} lines, {d} errors ({d} unique), {d} warnings ({d} unique), {d} other\n", .{
+    try out.print(arena, "Log summary: {d} lines, {d} errors ({d} unique), {d} warnings ({d} unique), {d} other", .{
         total, n_errors, errors.count(), n_warnings, warnings.count(), n_other,
     });
+    if (n_trace > 0) try out.print(arena, ", {d} trace lines", .{n_trace});
+    try out.append(arena, '\n');
 
     if (errors.count() > 0) {
         try out.appendSlice(arena, "[errors]\n");
@@ -97,7 +123,7 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
 
     try out.appendSlice(arena, try guard.marker(
         arena,
-        "log summary: {d} lines summarised, repeats folded and {d} other lines left out; pass raw:true for the full log",
+        "log summary: {d} lines summarised, repeats folded, {d} other lines left out and trace lines of repeated errors folded; pass raw:true for the full log",
         .{ total, n_other },
     ));
     try out.append(arena, '\n');
@@ -119,7 +145,9 @@ fn firstLineIsJsonObject(text: []const u8) bool {
     return false;
 }
 
-fn note(arena: std.mem.Allocator, groups: *Groups, line: []const u8) error{OutOfMemory}!void {
+const Noted = struct { index: usize, is_new: bool };
+
+fn note(arena: std.mem.Allocator, groups: *Groups, line: []const u8) error{OutOfMemory}!Noted {
     const key = try normalise(arena, line);
     const slot = try groups.getOrPut(arena, key);
     if (slot.found_existing) {
@@ -127,10 +155,31 @@ fn note(arena: std.mem.Allocator, groups: *Groups, line: []const u8) error{OutOf
     } else {
         slot.value_ptr.* = .{ .first = line, .count = 1 };
     }
+    return .{ .index = slot.index, .is_new = !slot.found_existing };
+}
+
+/// An indented line, a stack frame (`at ...`, `File "..."`, `goroutine N`), a
+/// `Caused by:` or a `... N more`: the detail that follows an error line.
+fn isContinuation(line: []const u8) bool {
+    if (line[0] == ' ' or line[0] == '\t') return true;
+    inline for (.{ "at ", "File \"", "goroutine ", "Caused by:", "... " }) |p| {
+        if (std.mem.startsWith(u8, line, p)) return true;
+    }
+    return false;
+}
+
+/// glog/klog severity prefix: `E1130 10:00:01.000000 ...` (E error, F fatal).
+fn isKlogError(line: []const u8) bool {
+    const t = std.mem.trimStart(u8, line, " \t");
+    return t.len > 6 and (t[0] == 'E' or t[0] == 'F') and digitsAt(t, 1, 4) and t[5] == ' ';
 }
 
 fn writeGroup(arena: std.mem.Allocator, out: *std.ArrayList(u8), g: Group) error{OutOfMemory}!void {
     try out.print(arena, "  [\u{d7}{d}] {s}\n", .{ g.count, try shorten(arena, std.mem.trim(u8, g.first, " \t")) });
+    for (g.trace.items) |t| try out.print(arena, "      {s}\n", .{try shorten(arena, std.mem.trim(u8, t, " \t"))});
+    if (g.trace_total > g.trace.items.len) {
+        try out.print(arena, "      ... {d} more trace lines not shown\n", .{g.trace_total - g.trace.items.len});
+    }
 }
 
 fn writeLastLines(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
@@ -162,7 +211,12 @@ fn shorten(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]cons
 /// Severity of a line. The error bucket is wide on purpose: a line wrongly
 /// filed as an error is shown, a line wrongly left out is not.
 fn classify(line: []const u8) Kind {
-    inline for (.{ "error", "fatal", "panic", "critical", "alert", "emerg", "severe", "exception", "traceback", "fail" }) |w| {
+    if (isKlogError(line)) return .error_line;
+    inline for (.{
+        "error",     "fatal",     "panic",         "critical", "alert",              "emerg",     "severe",
+        "exception", "traceback", "fail",          "denied",   "refused",            "unable to", "cannot",
+        "killed",    "oom-kill",  "out of memory", "abort",    "segmentation fault", "segfault",  "core dumped",
+    }) |w| {
         if (std.ascii.indexOfIgnoreCase(line, w) != null) return .error_line;
     }
     inline for (.{ "warn", "notice", "deprecat" }) |w| {
@@ -195,7 +249,8 @@ fn normalise(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]co
                 i += n;
                 continue;
             }
-            if (std.ascii.isDigit(line[i])) {
+            // `file.go:1042]` is a source line, not a varying count.
+            if (std.ascii.isDigit(line[i]) and !(i > 0 and line[i - 1] == ':')) {
                 var j = i;
                 while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
                 if (j - i >= 4 and (j == line.len or !isWord(line[j]))) {
@@ -352,4 +407,59 @@ test "S8.8 logs: normalise folds timestamps, uuids, hex and long numbers only" {
     try testing.expectEqualStrings("<ts> req <uuid> at <hex> took <n> ms code 502", x);
     const y = try normalise(a.allocator(), "12:34:56,789 worker7 retry 3");
     try testing.expectEqualStrings("<ts> worker7 retry 3", y);
+}
+
+test "S8.8 logs: a crashed container keeps its klog line, stack frames and crash banner" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 120, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}" ++
+        "E1130 10:00:01.000000       1 main.go:40] unable to load config: open /etc/app/cfg.yaml: permission denied\n" ++
+        "Exception in thread \"main\" java.lang.IllegalStateException: billing down\n" ++
+        "\tat com.acme.Billing.charge(Billing.java:88)\n" ++
+        "\tat com.acme.Main.main(Main.java:12)\n" ++
+        "Segmentation fault (core dumped)\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "unable to load config: open /etc/app/cfg.yaml: permission denied") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "Exception in thread \"main\"") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "at com.acme.Billing.charge(Billing.java:88)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "at com.acme.Main.main(Main.java:12)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "Segmentation fault (core dumped)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "3 errors (3 unique)") != null);
+}
+
+test "S8.8 logs: trace lines after an error are kept up to a cap and the rest is counted" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "Traceback (most recent call last):\n");
+    i = 0;
+    while (i < 30) : (i += 1) try b.print(a.allocator(), "  File \"/app/m{d}.py\", line {d}, in f\n", .{ i, i });
+    try b.appendSlice(a.allocator(), "ValueError: bad\n");
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "File \"/app/m0.py\"") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "more trace lines not shown") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "ValueError: bad") != null);
+}
+
+test "S8.8 logs: the same error at different source lines stays two errors" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 120, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}ERROR handler.go:1042] nil map write\nERROR handler.go:2210] nil map write\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "handler.go:1042]") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "handler.go:2210]") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "2 errors (2 unique)") != null);
+}
+
+test "S8.8 logs: access and connection failures without the word error are errors" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 120, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}open /etc/app/cfg.yaml: permission denied\ndial tcp 10.0.0.1:5432: connection refused\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "2 errors (2 unique)") != null);
 }

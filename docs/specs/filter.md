@@ -773,9 +773,9 @@ when strictly smaller (`keepIfSmaller`), and it ends in a marker
 
 | Command | Filter | Bypass (output untouched) |
 |---|---|---|
-| `gh pr checks` | rtk's `format_pr_checks`: latest row per (name, link), then counts (`Passed`, `Failed`, `Pending`, `Skipped/cancelled`) and the failed rows. A line that is not a tab row makes the whole output "not understood". | `--json`, `--jq`/`-q`, `--template`/`-t`, `--web`/`-w`, `--watch`, `--required` |
+| `gh pr checks` | rtk's `format_pr_checks`: latest row per (name, link), then counts (`Passed`, `Failed`, `Pending`, `Cancelled`, `Skipped/other`) and the failed and cancelled rows by name. A line that is not a tab row makes the whole output "not understood". | `--json`, `--jq`/`-q`, `--template`/`-t`, `--web`/`-w`, `--watch`, `--required` |
 | `gh run view` | drops the successful job and step lines (those opening with `✓`) after `JOBS`; keeps the header, failed and cancelled jobs with their steps, annotations and hints | the above plus `--log`, `--log-failed` |
-| `gh pr view`, `gh issue view` | keeps the header lines with a value, drops the empty ones; the body goes through rtk's `filter_markdown_body` (HTML comments, badge lines, image-only lines and horizontal rules removed, blank runs collapsed, fenced code untouched) | the above plus `--comments`/`-c` |
+| `gh pr view`, `gh issue view` | keeps the header lines with a value, drops the empty ones; the body goes through rtk's `filter_markdown_body` (HTML comments, badge lines, image-only lines and horizontal rules removed, blank runs collapsed, fenced code untouched; a `---` directly under a text line is a setext heading and stays) | the above plus `--comments`/`-c` |
 | `gh pr diff` | the existing git diff filter | the above plus `--name-only`, `--color` |
 | `gh pr list`, `gh issue list`, `gh run list` | fields over 120 bytes are cut with `...`; **no row is dropped** | the JSON flags |
 
@@ -791,7 +791,7 @@ pass through.
 | Command | Shape | Bypass |
 |---|---|---|
 | `docker ps`, `docker container ls` | `[docker] N containers:` then `  id name (image-last-segment) status [host ports]`; COMMAND and CREATED dropped; more than three ports become `a, b, … +N` | `--format`, `-q`/`--quiet`, `--no-trunc` |
-| `docker images`, `docker image ls` | `[docker] N images` then `  repo:tag [size]`, first 50, then `… +N more not shown` | same |
+| `docker images`, `docker image ls` | `[docker] N images` then `  repo:tag [size]` (`id=IMAGE_ID` added when the repository or tag is `<none>`), first 50, then `… +N more not shown` | same |
 | `docker compose ps`, `docker-compose ps` | `[compose] N services:` then `  name (image) status [ports]` | `--format`, `-q`, `--services`, `--json` |
 | `docker compose build` | rtk's `format_compose_build`: the `[+] Building ... FINISHED` line (or the first `Building` line), `Services:` from `[svc N/M]` tags, `Steps:`; plain-progress (`#N ...`) output is counted by step id. Lines with `warn` are kept verbatim (10, then a count). Any error signal in the output leaves it alone. | `--quiet`, `--print`, `--progress` |
 | `docker logs`, `docker compose logs` | the log summary below | `-f`/`--follow`, `--json` |
@@ -810,7 +810,7 @@ then a count of the pods not listed. `kubectl get svc` over 20 rows becomes
 one line per service (`ns/name Type cluster-ip [ext=...] [ports]`), age
 dropped, none omitted. `kubectl logs` uses the log summary. Bypass: `-o` /
 `--output` (any format), `-w`, `--watch`, `--watch-only`, `--show-labels`,
-`--show-kind`, `--no-headers`, `--template`, `--label-columns`, `-f`/`--follow`
+`--show-kind`, `--no-headers`, `--template`, `--label-columns`/`-L`, `-f`/`--follow`
 on logs. Other resources (`get deployments`, `get nodes`, `get pod/NAME`, a
 comma list) and other verbs pass through. Global flags with a value
 (`-n NS`, `--context C`) before or after the verb are skipped.
@@ -826,7 +826,7 @@ file failed) and buckets lines by severity:
 
 - **errors** (`error`, `fatal`, `panic`, `critical`, `alert`, `emerg`,
   `severe`, `exception`, `traceback`, `fail`, case-insensitive): **every unique
-  line is kept**, in first-seen order, as `[×N] first occurrence`, with no cap.
+  line is kept**, in first-seen order, as `[×N] first occurrence`, with no cap. A klog line (`E1130 ...`) is an error, and the keywords include `denied`, `refused`, `unable to`, `cannot`, `killed`, `out of memory`, `segmentation fault`, `core dumped`. The continuation lines after an error (indented lines, `at ...`, `File "..."`, `goroutine N`, `Caused by:`, `... N more`) are kept under its first occurrence, up to 12, then `... N more trace lines not shown`; later occurrences fold with their count. Digits right after a `:` (`handler.go:1042]`) are not normalised, so the same error at two source lines stays two errors.
   The bucket is wide on purpose: a line wrongly filed as an error is shown, a
   line wrongly left out is not.
 - **warnings** (`warn`, `notice`, `deprecat`): the 10 most frequent unique
@@ -879,7 +879,7 @@ form is now routed, and nothing else.
 
 **Allowlist.** The command is `PRODUCER | CONSUMER` where
 
-- there is exactly one unquoted `|` (not `||`, not `|&`, no second pipe);
+- there is exactly one unquoted `|` (not `||`, not `|&`, no second pipe) and no word-initial `#` outside quotes (a comment would make the pipe text);
 - CONSUMER is `head` or `tail` followed by `-n N`, `-nN` or `-N`, `N` being 1 to
   6 digits, nothing after it: no file operand, no `-c`, no `-n +N` (which is not
   a suffix), no `-f`, `-F`, `--follow`, no quote, no `$`, no redirect, no `;` or

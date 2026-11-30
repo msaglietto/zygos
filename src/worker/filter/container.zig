@@ -211,12 +211,20 @@ pub fn dockerImages(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     const c_repo = t.col("REPOSITORY") orelse return null;
     const c_tag = t.col("TAG") orelse return null;
     const c_size = t.col("SIZE") orelse return null;
+    const c_id = t.col("IMAGE ID");
     if (t.rows.len == 0) return null;
 
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "[docker] {d} images\n", .{t.rows.len});
     for (t.rows[0..@min(t.rows.len, max_images)]) |row| {
-        try out.print(arena, "  {s}:{s} [{s}]\n", .{ t.cell(row, c_repo), t.cell(row, c_tag), t.cell(row, c_size) });
+        const repo = t.cell(row, c_repo);
+        const tag = t.cell(row, c_tag);
+        try out.print(arena, "  {s}:{s} [{s}]", .{ repo, tag, t.cell(row, c_size) });
+        // An untagged image is only named by its id.
+        if (c_id) |ci| {
+            if (std.mem.eql(u8, repo, "<none>") or std.mem.eql(u8, tag, "<none>")) try out.print(arena, " id={s}", .{t.cell(row, ci)});
+        }
+        try out.append(arena, '\n');
     }
     if (t.rows.len > max_images) try out.print(arena, "  \u{2026} +{d} more not shown\n", .{t.rows.len - max_images});
     try out.appendSlice(arena, try guard.marker(arena, "docker images: {d} lines in, {d} out; image id and created columns dropped", .{ guard.countLines(text), guard.countLines(out.items) }));
@@ -340,7 +348,7 @@ pub fn kubectlPods(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory
         if (!slot.found_existing) slot.value_ptr.* = 0;
         slot.value_ptr.* += 1;
         const restarts = leadingNumber(t.cell(row, c_restarts));
-        restarts_total += restarts;
+        restarts_total +|= restarts;
         const healthy = (std.mem.eql(u8, status, "Running") and readyAll(t.cell(row, c_ready)) and restarts < restart_issue) or
             std.mem.eql(u8, status, "Completed") or std.mem.eql(u8, status, "Succeeded");
         if (healthy) continue;
@@ -488,7 +496,8 @@ test "S8.8 docker images: repo:tag and size, nothing hidden below the cap" {
     const got = (try dockerImages(a.allocator(), images_table)).?;
     try testing.expect(std.mem.startsWith(u8, got, "[docker] 3 images\n"));
     try testing.expect(std.mem.indexOf(u8, got, "  ghcr.io/myorg/api:1.4.2 [412MB]\n") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "  <none>:<none> [1.2GB]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "  <none>:<none> [1.2GB] id=0123456789ab\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "  postgres:16 [438MB]\n") != null);
 }
 
 const compose_ps_table =
@@ -632,4 +641,18 @@ test "S8.8 containers: a filter never returns something larger than its input" {
     // Two tiny rows: the compact shape plus marker is longer than the table.
     const tiny = "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS      PORTS   NAMES\nabc            i       c         t         Up 1 min            n\n";
     if (try dockerPs(a.allocator(), tiny)) |got| try testing.expect(got.len < tiny.len);
+}
+
+test "S8.8 kubectl get pods: an absurd restart count cannot overflow the total" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const w = [_]usize{ 24, 5, 16, 22, 3 };
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ "NAME", "READY", "STATUS", "RESTARTS", "AGE" }));
+    var i: usize = 0;
+    while (i < 25) : (i += 1) {
+        const name = try std.fmt.allocPrint(a.allocator(), "web-{d:0>5}", .{i});
+        try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ name, "1/1", "Running", "99999999999999999999", "2d" }));
+    }
+    _ = try kubectlPods(a.allocator(), b.items);
 }

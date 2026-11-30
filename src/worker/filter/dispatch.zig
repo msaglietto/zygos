@@ -971,7 +971,7 @@ fn kubectlRoute(cmd: []const u8) ?Selection {
     if (!eq(u8, verb, "get")) return null;
     const resource = nextPositional(&it, &kubectl_value_flags) orelse return null;
     // `-o` (any format), `-w`/`--watch`, label and kind columns change the table.
-    if (hasBypassFlag(it, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "ow")) return null;
+    if (hasBypassFlag(it, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
     if (inList(resource, &.{ "pods", "pod", "po" })) return .{ .family = .kubectl, .filter = &container.kubectlPods };
     if (inList(resource, &.{ "services", "service", "svc" })) return .{ .family = .kubectl, .filter = &container.kubectlServices };
     return null;
@@ -1062,6 +1062,8 @@ fn singlePipe(cmd: []const u8) ?usize {
                 '\\', '`' => return null,
                 '\'' => q = .single,
                 '"' => q = .double,
+                // A word-initial `#` starts a comment: the pipe after it is text.
+                '#' => if (i == 0 or cmd[i - 1] == ' ' or cmd[i - 1] == '\t') return null,
                 '|' => {
                     if (found != null or next == '|' or next == '&') return null;
                     found = i;
@@ -1935,6 +1937,7 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl get pods --show-labels",
         "kubectl get pods --show-kind",
         "kubectl get pods --no-headers",
+        "kubectl get pods -L app",
         "kubectl get deployments",
         "kubectl get nodes",
         "kubectl get pods,svc",
@@ -2049,6 +2052,9 @@ test "S8.8: a line-oriented command piped to head or tail routes with its cut" {
     try testing.expectEqual(@as(usize, 40), cutOf("ls -la src | tail -40").?.lines);
     try testing.expectEqual(Family.long_tail, select("bash", "helm list | head -30").?.family);
     try testing.expectEqual(@as(usize, 30), cutOf("helm list | head -30").?.lines);
+    // A `#` inside quotes or inside a word is not a comment.
+    try testing.expectEqual(@as(usize, 4), cutOf("grep -rn 'a #b' src | head -4").?.lines);
+    try testing.expectEqual(@as(usize, 4), cutOf("grep -rn a#b src | head -4").?.lines);
     // A pattern with a quoted pipe is still one pipeline.
     try testing.expectEqual(@as(usize, 9), cutOf("grep -rn 'a|b' src | head -9").?.lines);
 }
@@ -2091,6 +2097,8 @@ test "S8.8: a pipeline into anything but a plain head or tail selects nothing" {
         "grep -rn foo src |",
         "| head -5",
         "grep -rn foo src | head -9999999",
+        "grep -rn foo src #| head -5",
+        "grep -rn foo src # note | head -5",
         "grep -rn foo src | sort -5",
         "grep -rn foo src | head -n 5x",
     }) |c| try testing.expect(select("bash", c) == null);
