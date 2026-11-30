@@ -311,6 +311,33 @@ mutate "gh: the latest row per check wins across watch snapshots" "$GH" \
 mutate "gh: a run view drops only the successful job and step lines" "$GH" \
   "s|std\.mem\.startsWith\(u8, t, \"[^\"]*2713[^\"]*\"\)|t.len > 0|"
 
+mutate "logs: a klog error line is an error" "$LG" \
+  "s|    if \(isKlogError\(line\)\) return \.error_line;\n||"
+
+mutate "logs: crash words are errors (denied, segmentation fault)" "$LG" \
+  "s|\"denied\", |\"\", |"
+
+mutate "logs: stack frames after an error are kept" "$LG" \
+  "s|        if \(kind != \.error_line and in_trace != null and isContinuation\(line\)\) \{|        if (false) {|"
+
+mutate "logs: a source line number after a colon is not normalised" "$LG" \
+  "s| and !\(i > 0 and line\[i - 1\] == ':'\)||"
+
+mutate "gh: cancelled checks are counted apart and named" "$GH" \
+  "s|        else if \(std\.mem\.eql\(u8, status_word, \"cancel\"\)\)\n            \.cancelled\n||"
+
+mutate "gh: a rule under a text line is a heading, not a rule" "$GH" \
+  "s|\(isRule\(t\) and !setext\)|isRule(t)|"
+
+mutate "container: an untagged image keeps its id" "$CT" \
+  "s|if \(std\.mem\.eql\(u8, repo, \"<none>\"\) or std\.mem\.eql\(u8, tag, \"<none>\"\)\) try|if (false) try|"
+
+mutate "dispatch: a word-initial # makes the pipe a comment, not a cut" "$D" \
+  "s|                '#' => if \(i == 0 or[^\n]*\n||"
+
+mutate "dispatch: kubectl get -L adds columns and bypasses the filter" "$D" \
+  "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"ow\"|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
