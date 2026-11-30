@@ -45,6 +45,11 @@ pub const Part = struct {
     content: []const u8 = "",
     /// False for an error result and for steering text.
     eligible: bool = false,
+    /// The recall id the trim seam attached to this very result (the seam
+    /// told the turn; it is not read back out of `content`, which may itself
+    /// quote one), and the size of the text that id returns.
+    recall_id: ?[]const u8 = null,
+    full_bytes: usize = 0,
     state: State = .whole,
 
     pub const State = enum { whole, compressed, skipped };
@@ -69,6 +74,11 @@ pub const Stasher = struct {
 
 pub const History = struct {
     batches: std.ArrayList(Batch) = .empty,
+    /// The size past which the next jump may happen. A jump that cannot reach
+    /// the low-water mark (bulk the rule never touches: error results, the
+    /// kept steps) would otherwise rewrite one more block on every step and
+    /// break the provider's cached prefix each time.
+    next_at: usize = 0,
 
     pub fn add(self: *History, arena: std.mem.Allocator, msg_index: usize, parts: []Part) error{OutOfMemory}!void {
         try self.batches.append(arena, .{ .msg_index = msg_index, .parts = parts });
@@ -79,6 +89,24 @@ pub const History = struct {
         var n: usize = 0;
         for (transcript) |m| n += m.len + 1;
         return n;
+    }
+
+    /// The turn's entry point, called before each step: a jump only when the
+    /// transcript is over the high-water mark and over the point the last jump
+    /// set. After a jump that reached `low_water` the next one waits for the
+    /// high-water mark again; after one that could not, it waits for the
+    /// transcript to grow by the jump's own distance (`high - low`).
+    pub fn maybeShrink(
+        self: *History,
+        arena: std.mem.Allocator,
+        transcript: *std.ArrayList([]const u8),
+        stasher: Stasher,
+        cfg: Config,
+    ) error{OutOfMemory}!usize {
+        if (size(transcript.items) <= @max(cfg.high_water, self.next_at)) return 0;
+        const saved = try self.shrink(arena, transcript, stasher, cfg.low_water, cfg.keep_steps);
+        self.next_at = size(transcript.items) + (cfg.high_water -| cfg.low_water);
+        return saved;
     }
 
     /// Compress eligible results, oldest first, outside the last `keep`
@@ -106,9 +134,10 @@ pub const History = struct {
                 // so recall numbers real lines) is what the store keeps.
                 const env = envelope(arena, p.content);
                 const text = if (env) |e| e.text else p.content;
-                const reused = findRecallId(p.content);
+                const reused = p.recall_id;
+                const full = if (p.full_bytes > 0) p.full_bytes else text.len;
                 // Would a preview pay? Asked before the store is touched.
-                const probe = (try shortened(arena, env, text, reused orelse "r0")) orelse {
+                const probe = (try shortened(arena, env, text, full, reused orelse "r0")) orelse {
                     p.state = .skipped;
                     continue;
                 };
@@ -120,7 +149,7 @@ pub const History = struct {
                     p.state = .skipped;
                     continue;
                 };
-                const done = (try shortened(arena, env, text, id)) orelse {
+                const done = (try shortened(arena, env, text, full, id)) orelse {
                     p.state = .skipped;
                     continue;
                 };
@@ -181,23 +210,10 @@ fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
 }
 
 /// The preview of `text`, re-wrapped in `env` when the result was one.
-fn shortened(arena: std.mem.Allocator, env: ?Envelope, text: []const u8, id: []const u8) error{OutOfMemory}!?[]const u8 {
-    const cut = (try preview(arena, text, id)) orelse return null;
+fn shortened(arena: std.mem.Allocator, env: ?Envelope, text: []const u8, full: usize, id: []const u8) error{OutOfMemory}!?[]const u8 {
+    const cut = (try preview(arena, text, full, id)) orelse return null;
     const e = env orelse return cut;
     return try std.fmt.allocPrint(arena, "{{{s}{f}:{f}}}", .{ e.prefix, std.json.fmt(e.key, .{}), std.json.fmt(cut, .{}) });
-}
-
-/// The recall id the trim seam already put on this text
-/// (`output_recall id=r7`), so the original raw output is reused instead of
-/// stored a second time. The first marker wins.
-pub fn findRecallId(content: []const u8) ?[]const u8 {
-    const key = "output_recall id=r";
-    const at = std.mem.indexOf(u8, content, key) orelse return null;
-    const digits_at = at + key.len;
-    var end = digits_at;
-    while (end < content.len and std.ascii.isDigit(content[end])) end += 1;
-    if (end == digits_at) return null;
-    return content[at + key.len - 1 .. end];
 }
 
 fn isContinuation(b: u8) bool {
@@ -207,14 +223,14 @@ fn isContinuation(b: u8) bool {
 /// Head, a marker, tail: the first and last `preview_lines` lines (or, for
 /// text with few lines, its first and last `edge_bytes`). Null when the text
 /// has nothing to cut.
-pub fn preview(arena: std.mem.Allocator, content: []const u8, id: []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn preview(arena: std.mem.Allocator, content: []const u8, full: usize, id: []const u8) error{OutOfMemory}!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const body = if (std.mem.endsWith(u8, content, "\n")) content[0 .. content.len - 1] else content;
     const lines = std.mem.count(u8, body, "\n") + 1;
     const marker = try std.fmt.allocPrint(
         arena,
         "[... zygos: older output removed ({d} bytes in all). Use output_recall id={s} to read it again ...]",
-        .{ content.len, id },
+        .{ full, id },
     );
     if (lines > 2 * preview_lines) {
         var it = std.mem.splitScalar(u8, body, '\n');
@@ -301,12 +317,27 @@ fn addStep(
     content: []const u8,
     is_error: bool,
 ) !void {
+    return addStepWith(arena, h, t, id, content, is_error, null, 0);
+}
+
+fn addStepWith(
+    arena: std.mem.Allocator,
+    h: *History,
+    t: *std.ArrayList([]const u8),
+    id: []const u8,
+    content: []const u8,
+    is_error: bool,
+    recall_id: ?[]const u8,
+    full_bytes: usize,
+) !void {
     const parts = try arena.alloc(Part, 1);
     parts[0] = .{
         .raw = try req_mod.toolResult(arena, id, content, is_error),
         .tool_use_id = id,
         .content = content,
         .eligible = !is_error,
+        .recall_id = recall_id,
+        .full_bytes = full_bytes,
     };
     try t.append(arena, try message(arena, parts));
     try h.add(arena, t.items.len - 1, parts);
@@ -317,7 +348,7 @@ test "preview: head lines, marker with the id, tail lines" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text = try bigText(arena, "x", 100);
-    const p = (try preview(arena, text, "r7")).?;
+    const p = (try preview(arena, text, text.len, "r7")).?;
     try testing.expect(std.mem.startsWith(u8, p, "x-line-000"));
     try testing.expect(std.mem.indexOf(u8, p, "x-line-009") != null);
     try testing.expect(std.mem.indexOf(u8, p, "x-line-010") == null);
@@ -333,18 +364,12 @@ test "preview: few long lines fall back to bytes, on codepoint boundaries" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text = "é" ** 4000; // one 8000-byte line of 2-byte codepoints
-    const p = (try preview(arena, text, "r1")).?;
+    const p = (try preview(arena, text, text.len, "r1")).?;
     try testing.expect(std.unicode.utf8ValidateSlice(p));
     try testing.expect(p.len < text.len / 2);
     try testing.expect(std.mem.indexOf(u8, p, "output_recall id=r1") != null);
     // Nothing to cut in a short single line.
-    try testing.expect((try preview(arena, "short", "r1")) == null);
-}
-
-test "findRecallId: reuses the id the trim seam wrote" {
-    try testing.expectEqualStrings("r12", findRecallId("...; full output: output_recall id=r12 ...]").?);
-    try testing.expect(findRecallId("no marker here") == null);
-    try testing.expect(findRecallId("output_recall id=rx") == null);
+    try testing.expect((try preview(arena, "short", 5, "r1")) == null);
 }
 
 test "shrink: nothing happens under the target" {
@@ -465,7 +490,7 @@ test "shrink: nothing is compressed when the full text cannot be stored" {
     for (before, t.items) |x, y| try testing.expectEqualStrings(x, y);
 }
 
-test "shrink: a result that already carries a recall id reuses it, no second copy" {
+test "shrink: a result the seam stored keeps the seam's id and says the original size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -473,12 +498,54 @@ test "shrink: a result that already carries a recall id reuses it, no second cop
     var t: std.ArrayList([]const u8) = .empty;
     const body = try bigText(arena, "a", 60);
     const marked = try std.fmt.allocPrint(arena, "{s}[... zygos full output: output_recall id=r41 ...]", .{body});
-    try addStep(arena, &h, &t, "a", marked, false);
+    try addStepWith(arena, &h, &t, "a", marked, false, "r41", 123456);
     try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
     var fs: FakeStash = .{};
     _ = try h.shrink(arena, &t, fs.stasher(), 0, 1);
     try testing.expectEqual(@as(usize, 0), fs.calls);
     try testing.expect(std.mem.indexOf(u8, t.items[0], "output_recall id=r41 to read it again") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "123456 bytes in all") != null);
+}
+
+test "shrink: a result that merely quotes an id is stored under its own" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    const quoting = try std.fmt.allocPrint(arena, "see output_recall id=r12 in the docs\n{s}", .{try bigText(arena, "a", 80)});
+    try addStep(arena, &h, &t, "a", quoting, false); // the seam attached nothing
+    try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
+    var fs: FakeStash = .{};
+    _ = try h.shrink(arena, &t, fs.stasher(), 0, 1);
+    try testing.expectEqual(@as(usize, 1), fs.calls);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "to read it again") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "output_recall id=r1 to read it again") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "id=r12 to read") == null);
+}
+
+test "maybeShrink: a jump that cannot reach the low mark does not repeat on every step" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    var fs: FakeStash = .{};
+    const cfg: Config = .{ .high_water = 20_000, .low_water = 10_000, .keep_steps = 1 };
+    // Bulk the rule never touches: error results.
+    for (0..6) |i| try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "e{d}", .{i}), try bigText(arena, "e", 100), true);
+    // Eligible results arrive one per step on top.
+    var rewrites: usize = 0;
+    for (0..8) |i| {
+        try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "r{d}", .{i}), try bigText(arena, "r", 70), false);
+        const before = try arena.dupe([]const u8, t.items);
+        const saved = try h.maybeShrink(arena, &t, fs.stasher(), cfg);
+        if (saved > 0) rewrites += 1;
+        if (saved == 0) for (before, t.items) |x, y| try testing.expectEqualStrings(x, y);
+    }
+    // 8 steps over the mark, yet far fewer rewrites than steps.
+    try testing.expect(rewrites >= 1);
+    try testing.expect(rewrites <= 3);
 }
 
 test "shrink: small results are left whole" {

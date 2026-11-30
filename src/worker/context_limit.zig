@@ -73,6 +73,34 @@ test "rejected: reads the body only for a 400" {
     try testing.expect(!rejected(401, &r4));
 }
 
+test "rejected: a gzipped error body is read decoded" {
+    const body = "{\"error\":{\"message\":\"prompt is too long: 300000 tokens > 200000 maximum\"}}";
+    var gz: std.ArrayList(u8) = .empty;
+    defer gz.deinit(testing.allocator);
+    // gzip header, one stored deflate block, crc32 and length: what a server's
+    // gzip would decode to, without needing a compressor here.
+    try gz.appendSlice(testing.allocator, &.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1 });
+    var len2: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len2, body.len, .little);
+    try gz.appendSlice(testing.allocator, &len2);
+    std.mem.writeInt(u16, &len2, ~@as(u16, body.len), .little);
+    try gz.appendSlice(testing.allocator, &len2);
+    try gz.appendSlice(testing.allocator, body);
+    var tail: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tail, std.hash.Crc32.hash(body), .little);
+    try gz.appendSlice(testing.allocator, &tail);
+    std.mem.writeInt(u32, &tail, body.len, .little);
+    try gz.appendSlice(testing.allocator, &tail);
+
+    var raw: std.Io.Reader = .fixed(gz.items);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var inflate: std.compress.flate.Decompress = .init(&raw, .gzip, &window);
+    try testing.expect(rejected(400, &inflate.reader));
+    // The compressed bytes themselves carry no wording.
+    var undecoded: std.Io.Reader = .fixed(gz.items[0..12]);
+    try testing.expect(!rejected(400, &undecoded));
+}
+
 test "the provider reply is a valid message carrying the stop_reason the turn looks for" {
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, reply, .{});
     defer parsed.deinit();

@@ -248,6 +248,12 @@ shape: the preview is the new value of that field. The text stored and
 recalled is that field's decoded text, so `output_recall` numbers real lines.
 
 **One jump, stable bytes.** Between jumps the transcript is not touched. A
+jump sets the size past which the next may happen: the high-water mark, or,
+when the jump could not reach the low-water mark (bulk the rule never touches:
+error results, the kept steps, a large resumed transcript), the size it
+stopped at plus `high - low`. So a history that stays over the mark is
+rewritten again only after it has grown by a jump's distance, not on every
+step. A
 compressed block is rebuilt once and its bytes never change again (its part
 leaves the `whole` state), so the provider's cached prefix of earlier messages
 stays byte-identical after the jump. A part that cannot be shortened (store
@@ -259,10 +265,14 @@ does not touch the store directly: it calls the bus function
 `{"error":...}`) on the trim worker, which puts the text in the same store
 `output_recall` reads, under the same `r<n>` ids and the same limits (256
 entries, 32 MiB, 8 MiB per entry, per-mission reset). If the result already
-carries an id from the trim seam (`output_recall id=rN`), that id is reused:
-recall then returns the original raw output, and nothing is stored twice. If
-that entry was evicted since, recall says so and the answer is to re-run the
-command, as for any evicted id.
+carries an id from the trim seam, that id is reused: recall then returns the
+original raw output, and nothing is stored twice, and the marker's byte count
+is that original's size. The id travels as data, not as text to be found: the
+seam reply is `{"content":..., "recall_id":"rN","recall_bytes":N}`, and the
+trim worker names an entry only when it holds exactly this call's input, so a
+result that merely quotes `output_recall id=r12` (a file, a trace) is stored
+under its own id. If the entry was evicted since, recall says so and the
+answer is to re-run the command, as for any evicted id.
 
 **Only where the model can recall.** Compression runs only when the request's
 tool table routes a tool to `zygos::output::recall`, and a result is shortened
@@ -274,7 +284,8 @@ pointing at a tool the model does not have would be worse than the bytes.
 **Too long.** A provider that sees its endpoint refuse the request as too long
 (HTTP 413; or 400 whose body says `prompt is too long`, `request_too_large`,
 `context_length_exceeded`, `maximum context length` or `context window`,
-case-insensitive; only the first 4 KiB of the body are read) replies with an
+case-insensitive; only the first 4 KiB of the decoded body are read; the clients decode gzip and
+deflate error bodies) replies with an
 ok message whose `stop_reason` is `context_too_long`
 (`context_limit.reply`), because the inproc handler contract carries only
 `Failed`. The turn, on that reply: does not count a step; shortens every
@@ -284,7 +295,14 @@ again with the same router attempt. If it saved nothing (nothing eligible,
 recall not offered, or this was already the retry, whose request has nothing
 left to shorten) the turn ends `{"stop":"failed","error":"context_too_long"}`.
 So a request is retried at most once; a later, larger request gets its own
-one retry. Any other provider failure keeps the router behaviour above.
+one retry. With a router, when shortening cannot help (nothing saved, which
+also covers the second refusal of the retried request) the turn moves to the
+next ladder rung instead of stopping, as for any provider failure: that rung
+may have a larger window. Without a router it stops. The resent step's trace
+`step` event carries `"retry":"context_too_long"` (docs/specs/trace.md).
+`maximum context length` also appears in OpenAI's refusal for prompt plus
+`max_tokens` over the window; shortening may not cure that, which the single
+retry bounds.
 `checkPolicy` and the budget gate are untouched; the budget gate runs again on
 the retry like on any provisioning pass.
 

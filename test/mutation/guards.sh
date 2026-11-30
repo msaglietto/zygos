@@ -384,10 +384,22 @@ mutate "turn: an error result is never a compressible part" "$U" \
   "s|\\.eligible = !is_error,|.eligible = true,|"
 
 mutate "turn: history is compressed only where the model has output_recall" "$U" \
-  "s|if \\(compress_history and compact_mod\\.History\\.size|if (compact_mod.History.size|"
+  "s|        if \\(compress_history\\) \\{\n            const saved = try history\\.maybeShrink|        if (true) {\n            const saved = try history.maybeShrink|"
 
-mutate "turn: history compression waits for the high-water mark" "$U" \
-  "s|> cfg\\.high_water\\) \\{|> 0) {|"
+mutate "compact: history compression waits for the high-water mark" "$CP" \
+  "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\) return 0;|if (size(transcript.items) <= 0) return 0;|"
+
+mutate "compact: a jump that cannot reach the low mark waits before the next one" "$CP" \
+  "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\)|if (size(transcript.items) <= cfg.high_water)|"
+
+mutate "turn: a too-long refusal that shortening cannot cure tries the next router rung" "$U" \
+  "s|                        if \\(router_fn != null\\) \\{\n                            attempt \\+= 1;|                        if (false) {\n                            attempt += 1;|"
+
+mutate "turn: the too-long resend is marked in the trace" "$U" \
+  "s|\\.retry = retry_reason,|.retry = null,|"
+
+mutate "trim: a recall id counts only for the entry this call stored" "$T" \
+  "s|            if \\(std\\.mem\\.eql\\(u8, text, raw\\) or|            if (true or|"
 
 mutate "turn: a too-long reply with nothing left to shorten stops the turn" "$U" \
   "s|                    if \\(saved == 0\\) \\{|                    if (false) {|"
@@ -405,7 +417,7 @@ mutate "compact: a tool envelope keeps its shape" "$CP" \
   "s|const env = envelope\\(arena, p\\.content\\);|const env: ?Envelope = null;|"
 
 mutate "compact: a result the seam already stored reuses its id" "$CP" \
-  "s|const reused = findRecallId\\(p\\.content\\);|const reused: ?[]const u8 = null;|"
+  "s|const reused = p\\.recall_id;|const reused: ?[]const u8 = null;|"
 
 mutate "compact: a result that cannot be stored stays whole" "$CP" \
   "s|const id = reused orelse stasher\\.stash\\(arena, text\\) orelse \\{\n                    p\\.state = \\.skipped;\n                    continue;\n                \\};|const id = reused orelse stasher.stash(arena, text) orelse \"r0\";|"

@@ -352,6 +352,14 @@ pub const TurnOrchestrator = struct {
     /// through (trim worker; same store `output_recall` reads).
     const stash_function = "zygos::output::stash";
 
+    /// What the seam answered: the text, and the recall entry it put behind
+    /// that text when it did (history compression reuses it).
+    const Seamed = struct {
+        text: []const u8,
+        recall_id: ?[]const u8 = null,
+        recall_bytes: usize = 0,
+    };
+
     fn compressSeam(
         self: *TurnOrchestrator,
         arena: std.mem.Allocator,
@@ -359,10 +367,10 @@ pub const TurnOrchestrator = struct {
         tool_name: []const u8,
         function_id: []const u8,
         input: json.Value,
-    ) error{OutOfMemory}![]const u8 {
-        if (std.mem.eql(u8, function_id, recall_function)) return arena.dupe(u8, out);
+    ) error{OutOfMemory}!Seamed {
+        if (std.mem.eql(u8, function_id, recall_function)) return .{ .text = try arena.dupe(u8, out) };
         if (input == .object) if (input.object.get("raw")) |v|
-            if (v == .bool and v.bool) return arena.dupe(u8, out);
+            if (v == .bool and v.bool) return .{ .text = try arena.dupe(u8, out) };
 
         const request = try std.fmt.allocPrint(
             arena,
@@ -370,19 +378,25 @@ pub const TurnOrchestrator = struct {
             .{ json.fmt(out, .{}), json.fmt(tool_name, .{}), json.fmt(function_id, .{}), try rawJson(arena, input) },
         );
         const res = self.worker.call("zygos::output::compress", request) catch
-            return arena.dupe(u8, out);
+            return .{ .text = try arena.dupe(u8, out) };
         switch (res) {
             .err => |code| {
                 self.gpa.free(code);
-                return arena.dupe(u8, out);
+                return .{ .text = try arena.dupe(u8, out) };
             },
             .ok => |payload| {
                 defer self.gpa.free(payload);
                 const root = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch
-                    return arena.dupe(u8, out);
-                if (root == .object) if (root.object.get("content")) |v| if (v == .string)
-                    return v.string;
-                return arena.dupe(u8, out);
+                    return .{ .text = try arena.dupe(u8, out) };
+                if (root == .object) if (root.object.get("content")) |v| if (v == .string) {
+                    var seamed: Seamed = .{ .text = v.string };
+                    if (strField(root.object, "recall_id")) |id| {
+                        seamed.recall_id = id;
+                        seamed.recall_bytes = @intCast(@max(0, intField(root.object, "recall_bytes")));
+                    }
+                    return seamed;
+                };
+                return .{ .text = try arena.dupe(u8, out) };
             },
         }
     }
@@ -419,12 +433,28 @@ const StepParts = struct {
     list: std.ArrayList(compact_mod.Part) = .empty,
 
     fn result(self: *StepParts, arena: std.mem.Allocator, tool_id: []const u8, content: []const u8, is_error: bool) error{OutOfMemory}!void {
+        // An error result is never rewritten, so its text is not kept (a
+        // tool's error code is freed right after this call).
         try self.list.append(arena, .{
             .raw = try toolResult(arena, tool_id, content, is_error),
             .tool_use_id = tool_id,
-            .content = content,
+            .content = if (is_error) "" else content,
             .eligible = !is_error,
         });
+    }
+
+    fn resultWith(
+        self: *StepParts,
+        arena: std.mem.Allocator,
+        tool_id: []const u8,
+        content: []const u8,
+        recall_id: ?[]const u8,
+        recall_bytes: usize,
+    ) error{OutOfMemory}!void {
+        try self.result(arena, tool_id, content, false);
+        const part = &self.list.items[self.list.items.len - 1];
+        part.recall_id = recall_id;
+        part.full_bytes = recall_bytes;
     }
 
     fn text(self: *StepParts, arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!void {
@@ -505,6 +535,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         while (it.next()) |r| if (std.mem.eql(u8, r.function_id, TurnOrchestrator.recall_function)) break :blk true;
         break :blk false;
     };
+    var retry_reason: ?[]const u8 = null; // set when the next step event is a resend
     var cfg: compact_mod.Config = .{};
     if (q.history_high_water) |v| cfg.high_water = v;
     cfg.low_water = @min(q.history_low_water orelse cfg.high_water / 2, cfg.high_water);
@@ -566,9 +597,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         // One large jump at the high-water mark, not a little every step:
         // between jumps the transcript is byte-identical, so the provider's
         // cached prefix stays valid.
-        if (compress_history and compact_mod.History.size(transcript.items) > cfg.high_water) {
-            const saved = try history.shrink(arena, &transcript, stasher, cfg.low_water, cfg.keep_steps);
-            log.info("turn {s}: history compressed, {d} bytes saved", .{ turn_id orelse "?", saved });
+        if (compress_history) {
+            const saved = try history.maybeShrink(arena, &transcript, stasher, cfg);
+            if (saved > 0) log.info("turn {s}: history compressed, {d} bytes saved", .{ turn_id orelse "?", saved });
         }
 
         // U3 routing: resolve this step's provider; without a router the
@@ -624,7 +655,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             .provider = step_provider,
             .model = step_model,
             .attempt = @intCast(attempt),
+            .retry = retry_reason,
         } });
+        retry_reason = null;
         state = try Fsm.apply(state, .provider_started); // → streaming
         const drain_thread = std.Thread.spawn(.{}, DeltaLog.drain, .{ &deltas, self.gpa, &receiver }) catch
             return error.Failed;
@@ -687,6 +720,13 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         @min(cfg.keep_steps, compact_mod.hard_keep_steps),
                     );
                     if (saved == 0) {
+                        // Shortening cannot help (or already did): with a
+                        // router the next rung may have a larger window.
+                        if (router_fn != null) {
+                            attempt += 1;
+                            state = try Fsm.apply(state, .provider_retry); // → provisioning
+                            continue :turn;
+                        }
                         state = try Fsm.apply(state, .provider_error); // → failed
                         try trace_mod.emit(arena, trace_path, .{ .turn_end = .{
                             .turn_id = turn_id orelse "",
@@ -700,6 +740,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             .{steps},
                         );
                     }
+                    retry_reason = context_limit.stop_reason;
                     state = try Fsm.apply(state, .provider_retry); // → provisioning
                     continue :turn;
                 }
@@ -820,9 +861,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     switch (tool_res) {
                         .ok => |out| {
                             defer self.gpa.free(out);
-                            const final = try self.compressSeam(arena, out, tool_name, route.function_id, input);
-                            try traceToolResult(arena, trace_path, steps, tool_name, final, false);
-                            try results.result(arena, tool_id, final, false);
+                            const seamed = try self.compressSeam(arena, out, tool_name, route.function_id, input);
+                            try traceToolResult(arena, trace_path, steps, tool_name, seamed.text, false);
+                            try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes);
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
@@ -2369,9 +2410,13 @@ const CompressRig = struct {
     trim_worker: *trim_mod.TrimWorker,
 
     fn start(h: *Harness, recall: bool) !CompressRig {
+        return startWith(h, recall, &sizedBash);
+    }
+
+    fn startWith(h: *Harness, recall: bool, bash_fn: *const inproc.Handler) !CompressRig {
         const bash = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "sized-bash");
         errdefer bash.stop();
-        try bash.registerFunction("zygos::tools::bash", null, &sizedBash);
+        try bash.registerFunction("zygos::tools::bash", null, bash_fn);
         const tw = try trim_mod.TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{
             .max_bytes = 1 << 20,
             .max_lines = 100_000,
@@ -2665,4 +2710,83 @@ test "history compression: nothing changes until the size crosses the high-water
     // The request after the jump is the jump's request plus the new step: nothing else moved.
     const before = reqs[k][0..std.mem.indexOf(u8, reqs[k], "],\"tools\"").?];
     try testing.expect(std.mem.startsWith(u8, reqs[k + 1], before));
+}
+
+/// ~4 KiB of numbered lines that also quote someone else's recall id.
+fn quotingBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "see output_recall id=r12 for the earlier run\n");
+    for (0..60) |i| try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+test "history compression: a result that quotes a recall id is stored under its own" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.startWith(h, true, &quotingBash);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const first = resultBlock(h.provider.all.items[6], "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "id=r12 to read it again") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "id=r1 to read it again") != null);
+}
+
+test "too long: with a router, a refusal that shortening cannot cure moves to the next rung" {
+    const script = [_][]const u8{ too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rw = try startRouter(h,
+        \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "small-window" },
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "big-window" },
+        \\} } } }
+    );
+    defer rw.stop();
+    const res = try h.runTurnCall(routed_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 2), h.provider.all.items.len);
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[0], "small-window") != null);
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[1], "big-window") != null);
+}
+
+test "too long: the resend is marked in the trace" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{dir});
+    defer testing.allocator.free(tpath);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator, compress_request_head ++
+        \\ "history_keep_steps":1,"turn_id":"tr","trace_path":TRACEPATH,
+    ++ bash_and_recall_tools ++ "}", "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"retry\":\"context_too_long\""));
 }
