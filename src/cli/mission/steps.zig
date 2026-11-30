@@ -367,3 +367,49 @@ test "resolving again after the definition file changed pins the new hash (what 
     try testing.expect(pipeline.samePipeline(first, first));
     try testing.expect(!pipeline.samePipeline(first, second));
 }
+
+test "a .command step resolves without touching a file, and its command is pinned by hash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const got = try resolve(testing.allocator, arena, "/nowhere/zygos.zon",
+        \\.{ .steps = .{
+        \\    .{ .id = "executor" },
+        \\    .{ .id = "check", .command = "zig build test", .timeout_ms = 120000 },
+        \\    .{ .id = "verifier" },
+        \\} }
+    );
+    const steps = got.ok;
+    try testing.expectEqual(pipeline.Kind.check, steps[1].kind);
+    try testing.expectEqualStrings("zig build test", steps[1].command.?);
+    try testing.expectEqual(@as(?u32, 120_000), steps[1].timeout_ms);
+    const want = pipeline.sha256Hex("zig build test");
+    try testing.expectEqualStrings(&want, steps[1].command_sha256.?);
+    try testing.expect(steps[1].system == null);
+
+    // Changing the command changes the pin a resume compares.
+    const other = try resolve(testing.allocator, arena, "/nowhere/zygos.zon",
+        \\.{ .steps = .{ .{ .id = "executor" }, .{ .id = "check", .command = "zig build" }, .{ .id = "verifier" } } }
+    );
+    try testing.expect(!pipeline.samePipeline(steps, other.ok));
+}
+
+test "a misspelled or mixed-up key in a step refuses boot instead of skipping the check" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { entry: []const u8, want: []const u8 }{
+        .{ .entry = ".{ .id = \"check\", .comand = \"zig build test\" }", .want = "steps[1]: unknown key \"comand\"" },
+        .{ .entry = ".{ .id = \"check\", .command = \"x\", .definition = \"a.md\" }", .want = "steps[1]: command with definition" },
+        .{ .entry = ".{ .id = \"check\", .command = \"x\", .tools = false }", .want = "steps[1]: command with tools" },
+        .{ .entry = ".{ .id = \"check\", .command = 5 }", .want = "steps[1]: bad command" },
+        .{ .entry = ".{ .id = \"check\", .command = \"x\", .timeout_ms = 0 }", .want = "steps[1]: bad timeout" },
+        .{ .entry = ".{ .id = \"check\", .command = \"x\", .timeout_ms = \"9\" }", .want = "steps[1]: bad timeout" },
+        .{ .entry = ".{ .id = \"check\", .timeout_ms = 9 }", .want = "steps[1]: timeout without command" },
+    };
+    for (cases) |c| {
+        const zon = try std.fmt.allocPrintSentinel(arena, ".{{ .steps = .{{ .{{ .id = \"executor\" }}, {s} }} }}", .{c.entry}, 0);
+        try expectRefused(c.want, try resolve(testing.allocator, arena, "/nowhere/zygos.zon", zon));
+    }
+}

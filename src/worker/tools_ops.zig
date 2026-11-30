@@ -191,6 +191,12 @@ pub const read_numbered_function = "zygos::files::read_file";
 pub const write_contained_function = "zygos::files::write_file";
 pub const edit_function = "zygos::files::edit_file";
 
+/// Bus id of the mission's command-step runner (`.command` in `.steps`). It is
+/// in no tool list, so no model can name it, and the driver calls it with the
+/// operator's command and no policy or approval ask (docs/specs/mission.md
+/// "Command steps"). Unlike `bash` it takes its time limit from the caller.
+pub const check_function = "zygos::checks::run";
+
 /// Lines `readNumbered` returns when the caller names no `limit`. Chosen so a
 /// default read plus its note stays inside the mission's trim budget (400
 /// lines): a default read is never elided by the output trim.

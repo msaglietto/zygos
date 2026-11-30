@@ -37,8 +37,9 @@ disk.
   `executor`, `verifier`, with built-in definitions and tools on the
   executor only. A file with no `.steps` behaves exactly as today.
 - **Entry keys:** `.id` (required), `.definition` (optional path), `.tools`
-  (optional bool). `.steps` has its own strict parser, so an unknown key
-  refuses boot. The router's lenient parse of the same file keeps ignoring
+  (optional bool), and, for a command step, `.command` and `.timeout_ms`
+  (see "Command steps"). `.steps` has its own strict parser, so an unknown
+  key refuses boot, a misspelled `.comand` included. The router's lenient parse of the same file keeps ignoring
   `.steps`.
 - **`.routes` stays model ladders only.** A step routes by its id
   (`zygos::models::resolve(id, attempt)`), falling back to `.default`. Every
@@ -48,6 +49,8 @@ disk.
   with its own `.definition` and `.tools`.
 - **Kinds.** The id decides the step kind: `product-owner`, `planner`,
   `executor` and `verifier` are the known kinds; any other id is `custom`.
+  An entry with `.command` is the `check` kind whatever its id (the id must
+  not be a known kind).
 - **`zygos task --config`** refuses a file carrying `.steps`
   (`UnsupportedSetting`, as for every non-routing setting).
 
@@ -67,6 +70,13 @@ naming the entry, when:
 | custom id without `.definition` | `steps[i]: no definition` |
 | `.definition` absolute, containing a `..` component, or resolving (after `realpath`) outside the `.zon` file's directory | `steps[i]: definition path` |
 | `.definition` file missing, empty after trim, or over 64 KiB | `steps[i]: definition unreadable` |
+| `.command` next to `.definition` | `steps[i]: command with definition` |
+| `.command` next to `.tools` (either value) | `steps[i]: command with tools` |
+| `.command` on a known role id (`executor`, `verifier`, ...) | `steps[i]: command on a role id` |
+| `.command` not a string, or blank | `steps[i]: bad command` |
+| `.timeout_ms` not an integer in 1..3600000 | `steps[i]: bad timeout` |
+| `.timeout_ms` without `.command` | `steps[i]: timeout without command` |
+| `.command` with no `executor` before it in the list | `steps[i]: command before any executor` |
 
 ### Definitions (agent prompts)
 
@@ -159,7 +169,7 @@ transition, as today.
 Pure, std-only, no bus and no I/O. It owns every rule that depends on the
 step list, so `mission.zig` does not grow `if step == ...` branches.
 
-- **`Pipeline`**: `[]Step`, where `Step` is `{ id, kind, system, definition_sha256: ?[]const u8, tools: bool }`.
+- **`Pipeline`**: `[]Step`, where `Step` is `{ id, kind, system, definition_sha256: ?[]const u8, tools: bool, command, command_sha256, timeout_ms }` (the last three are null except on a command step).
   `tools` defaults to `true` for `executor` and `false` for every other kind.
   `definition_sha256` is null for a built-in.
 - **`validate(entries) → Pipeline | Refusal`**: the boot-refusal table above,
@@ -259,6 +269,96 @@ caveat.
   the effective list as `policy`, so the trace records it. See
   `docs/specs/policy-config.md`.
 
+## Command steps
+
+Status: pending GOAL.md ratification (draft 2026-11-30). Amends V3, V4 and V5
+and the M3 tools note; see "GOAL Amendment Drafts 2026-11-30", Step 9. Until
+the operator ratifies it, this section is the proposed contract and the code
+on branch `parked/plan-9-check-step` is its implementation.
+
+```zig
+.steps = .{
+    .{ .id = "executor" },
+    .{ .id = "check", .command = "zig build test" },
+    .{ .id = "verifier" },
+},
+```
+
+A verifier is a model reading summaries, so no test run and no build can
+make it say "this is broken". A command step runs the operator's command and
+lets its exit code decide.
+
+- **Shape.** An entry with `.command` (a non-blank string) is a command step
+  (kind `check`). It runs that command once per pass, in the workspace, and
+  calls no model. It has no `.definition` and no `.tools`; its id must not be
+  a known role id. `.timeout_ms` (optional, 1 to 3 600 000, default 600 000
+  = 10 minutes) is its time limit. The ceiling is the bus invoke timeout
+  (`ZYGOS_INVOKE_TIMEOUT_MS`, one hour by default); a longer limit would be cut by
+  it.
+- **Run.** The driver calls the bus function `zygos::checks::run`
+  (`{"command","timeout_ms"}`), registered by the tools worker next to
+  `bash`. It is the same shell as `bash`: `/bin/sh -c` with the workspace as
+  cwd (the executor's worktree when `ZYGOS_WORKTREE=1`), the same scrubbed
+  environment, stdin from `/dev/null`, stderr folded into stdout, output
+  truncated at the same 1 MiB. The only difference is the limit, which comes
+  from the step, not from the model. The function is in no tool list, so no
+  model can call it.
+- **No ask, no jail.** The command is operator config from `zygos.zon`, and
+  the model cannot change it. It makes **no policy call and no approval ask**,
+  and it is not jailed (it is as powerful as the operator's own shell). This
+  is the one place the mission runs a shell command that skips the policy
+  call; the turn driver's policy call for model-requested `bash` is untouched.
+  A mission with no tools worker on the bus cannot run a check: that is a
+  failed check, never a pass.
+- **Exit 0** passes: the cursor advances. **Anything else fails**: a nonzero
+  exit (a command that is not found exits 127), a signal, a command that
+  cannot start, a command past its time limit (the process group is killed),
+  a shell function missing from the bus, or a reply the driver cannot read.
+  Only a clean exit 0 passes.
+- **Output.** Every run writes `step-<id>-<n>.md` (`n` = `step_runs[id]`) as
+  `# Check <id>`, `command:`, `result: passed (exit 0)` / `failed (exit N)` /
+  `failed (timed out or could not start: ...)`, a blank line, then the output.
+  The command and the output are scrubbed with the AG-UI redaction rules (the
+  rules the trace uses) before they are written or sent anywhere. Like every
+  `step-*.md`, it reaches every later step, so the verifier reads it. A run
+  that timed out has no output (the shell reports the limit, not the partial
+  text).
+- **Failure = rework.** A failed check reworks like a failed verify: the
+  cursor returns to the last `executor` before it, one fix task is appended,
+  and every step after the target runs again. Unlike a verifier there is no
+  fallback to the first executor in the list: a check with no executor before
+  it is refused at boot, because sending its failure to a later executor would
+  move the cursor forward past the check and on to the gate (a check that
+  failed would then reach `done`). A pinned list that somehow has none (a
+  hand-edited `mission.json`) ends `failed`, stop `escalated`, never reworks
+  forward. The fix task's text names the check and its verdict, points at the
+  artifact, and carries the **last 200 lines** of the redacted output, and at
+  most 32 KiB of them (cut at a line start, else at a UTF-8 boundary), so a
+  few very long lines cannot make a task the context assembler cannot fit. The
+  artifact keeps the whole output (up to the shell's 1 MiB), and the context
+  strategy's budget clips it like any `step-*.md`.
+- **Counter.** A failed check adds to `fail_count`, the same consecutive
+  counter verify failures use; at `fail_threshold` the mission ends
+  `failed`, stop `escalated`, detail `check <id> failed; N consecutive
+  failures; last: <verdict>`. A check that never passes can therefore never
+  reach the gate. A passing check does not reset `fail_count`; a passing
+  verifier does.
+- **Not a role turn.** A check does not count against `max_role_turns`, adds
+  no `role_start`/`role_end` trace events, and no `tool_*` events. Its mark in
+  the trace is the `mission` event moving the cursor; on failure a `[check]`
+  line goes to `DECISIONS.md`. (A new trace event for it is not part of this
+  step.)
+- **Pin (V4).** `command_sha256` (sha256 of the command text) is persisted in
+  `mission.json` for a command step, next to `definition_sha256`; the command
+  text and the limit are not. A resume whose steps differ in any command (or
+  lose one, or turn a plain step into a command step) is refused with
+  `pipeline_changed`, nothing run or persisted. `.timeout_ms` is not pinned.
+  A file with no command step is byte-identical to what earlier versions
+  wrote, and a `mission.json` without the field loads as before.
+- **Wire.** The start request carries a command step as
+  `{"id","command"[,"timeout_ms"]}` and nothing else (no `tools`, `system`
+  or `definition_sha256`). The worker applies the same refusals as the CLI.
+
 ## Store (V2) — `src/worker/mission_store.zig`
 
 libc-backed (std.Io stays out of worker modules per Z-02), no bus code.
@@ -278,7 +378,8 @@ libc-backed (std.Io stays out of worker modules per Z-02), no bus code.
 
 `Mission` gains these persisted fields:
 
-- `pipeline`: the pinned list `[{"id","definition_sha256","tools"}]`;
+- `pipeline`: the pinned list `[{"id","definition_sha256","tools"}]`, plus
+  `"command_sha256"` on a command step;
 - `step_index`;
 - `step_runs`, an id → count map;
 - `mission_versions` and `plan_versions`, the counters behind
@@ -479,6 +580,7 @@ Driver (scripted fake provider, or a request-recording provider where prompts mu
 29. `the policy request carries step_id`, a turn-level test in `turn.zig`
 30. `resume with a changed pipeline refuses; a legacy state file resumes under the default pipeline`
 31. `status reports state, step and step_index`
+33. Command steps (pending GOAL.md ratification): `a check that fails once puts its output in a fix task, the executor re-runs, the check passes and the mission reaches the gate`; `a check that always fails ends the mission failed (escalated), never done, and the verifier never runs`; `check failures and verify failures share one consecutive-failure counter`; `a command that is not found is a failed check`; `a command past its time limit is a failed check, and the suite does not wait for it`; `with no shell worker a check fails closed instead of passing`; `a check's output is redacted before the artifact and the fix task, and the fix task carries only the last 200 lines`; `a check step runs without a policy or approval ask`; `a step entry with a misspelled key refuses the start before anything runs`; `resume refuses when a check's command changed, and resumes when it did not`; `a check with no executor before it cannot send work back, so it never lets a failing check reach the gate`; `a persisted pipeline whose check has no executor before it fails closed instead of reworking forward`. Pure and store tests: `.command` refusals, `samePipeline`, `parseZon`, `tailLines`, `parseCheckReply`, `checkFeedback`, the store round-trip and corrupt pin, the start-request round trip, and the `zygos::checks::run` handler.
 32. The M3 driver tests carried over: no gate function ⇒ failed, never done; unreachable gate ⇒ gate_failed; gate_threshold denials ⇒ gate_failed; malformed planner output ⇒ role_failed; provider error mid-step ⇒ role_failed; abort ⇒ aborted; max_role_turns ⇒ role_turns_exhausted; unknown mission_id errors; terminal resume runs no turn; no leaks across a full mission (testing.allocator)
 
 ## Post-M3 additions (present in code, carried forward)

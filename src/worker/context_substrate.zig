@@ -119,7 +119,8 @@ pub fn assembleContent(
                 try std.fmt.allocPrint(arena, "Every task above has been executed. Verify the objective is met.\n{s}", .{tail}),
             );
         },
-        .custom => return finish(arena, step, budget, m.objective, &.{}, tail),
+        // `check` never comes out of `kindOf`: a command step runs no turn.
+        .custom, .check => return finish(arena, step, budget, m.objective, &.{}, tail),
     }
 }
 

@@ -68,6 +68,7 @@ pub const Mission = struct {
         for (self.pipeline) |st| {
             gpa.free(st.id);
             if (st.definition_sha256) |h| gpa.free(h);
+            if (st.command_sha256) |h| gpa.free(h);
         }
         gpa.free(self.pipeline);
         for (self.step_runs.items) |r| gpa.free(r.id);

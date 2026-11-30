@@ -8,7 +8,9 @@
 const std = @import("std");
 const Zoir = std.zig.Zoir;
 
-pub const Kind = enum { product_owner, planner, executor, verifier, custom };
+/// `check` is a command step (`.command` in `.steps`): it runs a command and
+/// calls no model. It is never derived from an id; `validate` sets it.
+pub const Kind = enum { product_owner, planner, executor, verifier, custom, check };
 
 pub fn kindOf(id: []const u8) Kind {
     const known = [_]struct { id: []const u8, kind: Kind }{
@@ -30,7 +32,20 @@ pub const Step = struct {
     /// Lowercase hex sha256 of `system`; null for a built-in.
     definition_sha256: ?[]const u8,
     tools: bool,
+    /// A command step's command (operator config). Not persisted: the store
+    /// keeps `command_sha256` and the resume request re-supplies the text.
+    command: ?[]const u8 = null,
+    /// Lowercase hex sha256 of `command`; the pin a resume compares.
+    command_sha256: ?[]const u8 = null,
+    /// A command step's time limit; null means `default_check_timeout_ms`.
+    timeout_ms: ?u32 = null,
 };
+
+/// A command step's limit when `.timeout_ms` is absent.
+pub const default_check_timeout_ms: u32 = 600_000;
+/// The longest limit a configuration may ask for: the bus invoke ceiling
+/// (`ZYGOS_INVOKE_TIMEOUT_MS`, one hour by default) would cut a longer one.
+pub const max_check_timeout_ms: u32 = 3_600_000;
 
 /// One configured entry before validation. The CLI fills `definition_path`
 /// (the file is loaded after validation); the worker fills `system` and
@@ -41,6 +56,10 @@ pub const Entry = struct {
     system: ?[]const u8 = null,
     definition_sha256: ?[]const u8 = null,
     tools: ?bool = null,
+    command: ?[]const u8 = null,
+    timeout_ms: ?u32 = null,
+    /// A `.timeout_ms` that is not an integer in 1..max_check_timeout_ms.
+    bad_timeout: bool = false,
     unknown_key: ?[]const u8 = null,
 };
 
@@ -82,6 +101,18 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
         for (reserved_ids) |r| {
             if (std.mem.eql(u8, id, r)) return refuse(arena, "steps[{d}]: reserved id", .{i});
         }
+        if (e.command) |command| {
+            switch (try commandStep(arena, e, i, id, command)) {
+                .refused => |reason| return .{ .refused = reason },
+                // Nothing before it could take a failure back: fail closed here
+                // rather than let a failing check advance to the gate.
+                .ok => |step| if (has_executor) {
+                    out.* = step;
+                } else return refuse(arena, "steps[{d}]: command before any executor", .{i}),
+            }
+            continue;
+        }
+        if (e.bad_timeout or e.timeout_ms != null) return refuse(arena, "steps[{d}]: timeout without command", .{i});
         const kind = kindOf(id);
         const tools = e.tools orelse (kind == .executor);
         if (kind == .verifier and tools) {
@@ -114,6 +145,36 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
     return .{ .ok = steps };
 }
 
+const CommandStep = union(enum) { ok: Step, refused: []const u8 };
+
+/// A `.command` entry: runs the command, calls no model. It carries no
+/// definition and no tools, and its id must not be a role id (a command that
+/// shared `executor` would be read as the executor).
+fn commandStep(arena: std.mem.Allocator, e: Entry, i: usize, id: []const u8, command: []const u8) error{OutOfMemory}!CommandStep {
+    if (kindOf(id) != .custom) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command on a role id", .{i}) };
+    if (e.definition_path != null or e.system != null or e.definition_sha256 != null) {
+        return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command with definition", .{i}) };
+    }
+    if (e.tools != null) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command with tools", .{i}) };
+    if (std.mem.trim(u8, command, &std.ascii.whitespace).len == 0) {
+        return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad command", .{i}) };
+    }
+    if (e.bad_timeout) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad timeout", .{i}) };
+    if (e.timeout_ms) |t| {
+        if (t == 0 or t > max_check_timeout_ms) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad timeout", .{i}) };
+    }
+    return .{ .ok = .{
+        .id = id,
+        .kind = .check,
+        .system = null,
+        .definition_sha256 = null,
+        .tools = false,
+        .command = command,
+        .command_sha256 = try arena.dupe(u8, &sha256Hex(command)),
+        .timeout_ms = e.timeout_ms,
+    } };
+}
+
 pub const default_pipeline = [_]Step{
     .{ .id = "product-owner", .kind = .product_owner, .system = null, .definition_sha256 = null, .tools = false },
     .{ .id = "planner", .kind = .planner, .system = null, .definition_sha256 = null, .tools = false },
@@ -126,7 +187,8 @@ pub fn defaultSteps(arena: std.mem.Allocator) error{OutOfMemory}![]Step {
 }
 
 /// Resume's pin check: the pipeline a mission started under against the one
-/// the resume request carries. Ids, definition hashes and tools, in order.
+/// the resume request carries. Ids, definition hashes, command hashes and
+/// tools, in order. A command step's `timeout_ms` is not pinned.
 /// The kind derives from the id and the definition text is not persisted,
 /// so neither is compared. Any difference is a different pipeline.
 pub fn samePipeline(pinned: []const Step, requested: []const Step) bool {
@@ -137,6 +199,10 @@ pub fn samePipeline(pinned: []const Step, requested: []const Step) bool {
         if (a.definition_sha256 == null or b.definition_sha256 == null) {
             if (a.definition_sha256 != null or b.definition_sha256 != null) return false;
         } else if (!std.mem.eql(u8, a.definition_sha256.?, b.definition_sha256.?)) return false;
+        // A command step pins its command the way a definition is pinned.
+        if (a.command_sha256 == null or b.command_sha256 == null) {
+            if (a.command_sha256 != null or b.command_sha256 != null) return false;
+        } else if (!std.mem.eql(u8, a.command_sha256.?, b.command_sha256.?)) return false;
     }
     return true;
 }
@@ -215,6 +281,23 @@ pub fn parseZon(scratch: std.mem.Allocator, arena: std.mem.Allocator, text: [:0]
                     .string_literal => |str| try arena.dupe(u8, str),
                     else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: definition path", .{i}) },
                 };
+            } else if (std.mem.eql(u8, name, "command")) {
+                entry.command = switch (val) {
+                    .string_literal => |str| try arena.dupe(u8, str),
+                    else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad command", .{i}) },
+                };
+            } else if (std.mem.eql(u8, name, "timeout_ms")) {
+                switch (val) {
+                    .int_literal => |n| switch (n) {
+                        .small => |v| if (v > 0 and v <= max_check_timeout_ms) {
+                            entry.timeout_ms = @intCast(v);
+                        } else {
+                            entry.bad_timeout = true;
+                        },
+                        .big => entry.bad_timeout = true,
+                    },
+                    else => entry.bad_timeout = true,
+                }
             } else if (std.mem.eql(u8, name, "tools")) {
                 entry.tools = switch (val) {
                     .true => true,
@@ -318,7 +401,7 @@ pub fn fixedArtifact(kind: Kind) ?[]const u8 {
         .planner => "PLAN.md",
         .executor => "EXEC.md",
         .verifier => "VERIFY.md",
-        .custom => null,
+        .custom, .check => null,
     };
 }
 
@@ -415,7 +498,7 @@ pub fn artifactsSoFar(arena: std.mem.Allocator, steps: []const Step, runs: StepR
 pub fn stepArtifactsSoFar(arena: std.mem.Allocator, steps: []const Step, runs: StepRuns) error{OutOfMemory}![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     for (steps, 0..) |s, i| {
-        if (s.kind != .custom or idSeenBefore(steps, i, s.id)) continue;
+        if ((s.kind != .custom and s.kind != .check) or idSeenBefore(steps, i, s.id)) continue;
         try appendRuns(arena, &list, s, 1, runs.get(s.id));
     }
     return list.items;
@@ -617,6 +700,15 @@ pub fn gateReworkTarget(steps: []const Step) ?usize {
     return lastExecutorBefore(steps, steps.len);
 }
 
+/// `check` failed at `check_index`: the last executor before it, and only
+/// that. Unlike a verifier there is no fallback to a later executor, which
+/// would move the cursor forward past the check and on to the gate. Null must
+/// fail closed (`validate` refuses such a list, so only a hand-edited state
+/// file gets here).
+pub fn checkReworkTarget(steps: []const Step, check_index: usize) ?usize {
+    return lastExecutorBefore(steps, check_index);
+}
+
 pub const Rework = struct {
     tasks: []Task,
     /// The step the cursor returns to (`verifyReworkTarget` / `gateReworkTarget`).
@@ -630,6 +722,99 @@ pub const Rework = struct {
 pub fn rework(arena: std.mem.Allocator, tasks: []const Task, target: usize, feedback: []const u8) error{OutOfMemory}!Rework {
     const grown = try appendTask(arena, tasks, try feedbackTask(arena, feedback));
     return .{ .tasks = grown, .step_index = target, .task_index = firstUnfinished(grown) orelse tasks.len };
+}
+
+// -- command steps -----------------------------------------------------------------
+
+/// Output lines a check failure carries into its fix task.
+pub const check_fix_lines: usize = 200;
+
+/// The last `n` lines of `text`; a trailing newline does not start a line.
+pub fn tailLines(text: []const u8, n: usize) []const u8 {
+    if (n == 0) return "";
+    const body = std.mem.trimEnd(u8, text, "\n");
+    var seen: usize = 0;
+    var i = body.len;
+    while (i > 0) {
+        i -= 1;
+        if (body[i] != '\n') continue;
+        seen += 1;
+        if (seen == n) return body[i + 1 ..];
+    }
+    return body;
+}
+
+/// What running a command step came to. Anything but a clean exit 0 has
+/// `passed == false`: a reply that cannot be read fails the check.
+pub const CheckRun = struct {
+    passed: bool,
+    /// "passed (exit 0)", "failed (exit 1)", or why it never got an exit code.
+    verdict: []const u8,
+    output: []const u8,
+};
+
+/// Reads the shell tool's reply (`{"exit_code":N,"output":"..."}`, or
+/// `{"error":"ExecFailed"}` when the command timed out or could not start).
+pub fn parseCheckReply(arena: std.mem.Allocator, payload: []const u8) error{OutOfMemory}!CheckRun {
+    const unreadable: CheckRun = .{ .passed = false, .verdict = "failed (unreadable reply from the shell)", .output = "" };
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return unreadable,
+    };
+    if (parsed != .object) return unreadable;
+    if (parsed.object.get("error")) |e| {
+        const what = if (e == .string) e.string else "unknown";
+        return .{
+            .passed = false,
+            .verdict = try std.fmt.allocPrint(arena, "failed (timed out or could not start: {s})", .{what}),
+            .output = "",
+        };
+    }
+    const code = parsed.object.get("exit_code") orelse return unreadable;
+    const output = parsed.object.get("output") orelse return unreadable;
+    if (code != .integer or output != .string) return unreadable;
+    if (code.integer == 0) return .{ .passed = true, .verdict = "passed (exit 0)", .output = try arena.dupe(u8, output.string) };
+    return .{
+        .passed = false,
+        .verdict = try std.fmt.allocPrint(arena, "failed (exit {d})", .{code.integer}),
+        .output = try arena.dupe(u8, output.string),
+    };
+}
+
+/// `step-<id>-<n>.md`'s text; the caller redacts `command` and `run.output`.
+pub fn checkArtifactText(arena: std.mem.Allocator, id: []const u8, command: []const u8, run: CheckRun) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "# Check {s}\n\ncommand: {s}\nresult: {s}\n\n{s}\n", .{ id, command, run.verdict, run.output });
+}
+
+/// Bytes of output a fix task carries at most: 200 long lines would otherwise
+/// make a task the context assembler cannot fit (and never clips).
+pub const check_fix_max_bytes: usize = 32 * 1024;
+
+/// The tail a fix task carries: the last `check_fix_lines` lines, and no more
+/// than `check_fix_max_bytes` bytes of them (cut at a line start when one
+/// follows the cut, else at a UTF-8 boundary).
+pub fn fixTail(output: []const u8) []const u8 {
+    const lines = tailLines(output, check_fix_lines);
+    if (lines.len <= check_fix_max_bytes) return lines;
+    var start = lines.len - check_fix_max_bytes;
+    if (std.mem.indexOfScalarPos(u8, lines, start, '\n')) |nl| return lines[nl + 1 ..];
+    while (start < lines.len and (lines[start] & 0xC0) == 0x80) start += 1;
+    return lines[start..];
+}
+
+/// The fix task text for a failed check: the last `check_fix_lines` lines.
+pub fn checkFeedback(
+    arena: std.mem.Allocator,
+    id: []const u8,
+    command: []const u8,
+    run: CheckRun,
+    artifact: []const u8,
+) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "The check `{s}` ({s}) {s}. Fix what it reports. The last {d} lines of its output (all of it is in {s}):\n\n{s}",
+        .{ id, command, run.verdict, check_fix_lines, artifact, fixTail(run.output) },
+    );
 }
 
 // -- EXEC.md and step inputs ---------------------------------------------------------
@@ -710,7 +895,7 @@ pub fn builtInPrompt(kind: Kind) ?[]const u8 {
         .planner => builtin_planner,
         .executor => builtin_executor,
         .verifier => builtin_verifier,
-        .custom => null,
+        .custom, .check => null,
     };
 }
 
@@ -722,7 +907,7 @@ pub fn replyContract(kind: Kind) ?[]const u8 {
             "{\"objective\": <one precise sentence>, \"acceptance\": <how completion is judged>}.",
         .planner => "Reply with ONLY a JSON object: {\"tasks\": [<task description>, ...]}.",
         .verifier => "Reply with ONLY a JSON object: {\"passed\": true|false, \"reason\": <one sentence>}.",
-        .executor, .custom => null,
+        .executor, .custom, .check => null,
     };
 }
 
@@ -1645,4 +1830,228 @@ test "samePipeline compares ids, definition hashes and tools in order" {
     try testing.expect(!samePipeline(&a, a[0..1]));
     try testing.expect(!samePipeline(a[0..1], &a));
     try testing.expect(!samePipeline(&a, &default_pipeline));
+}
+
+// -- command steps (docs/specs/mission.md "Command steps") --------------------------
+
+test "a check's default time limit is ten minutes" {
+    try testing.expectEqual(@as(u32, 600_000), default_check_timeout_ms);
+}
+
+test "a .command entry is a check step: no definition, no tools, the command pinned by hash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try expectOk(arena, &.{
+        .{ .id = "executor" },
+        .{ .id = "check", .command = "zig build test", .timeout_ms = 90_000 },
+        .{ .id = "verifier" },
+    });
+    try testing.expectEqual(Kind.check, steps[1].kind);
+    try testing.expectEqualStrings("zig build test", steps[1].command.?);
+    const want = sha256Hex("zig build test");
+    try testing.expectEqualStrings(&want, steps[1].command_sha256.?);
+    try testing.expectEqual(@as(?u32, 90_000), steps[1].timeout_ms);
+    try testing.expect(!steps[1].tools);
+    try testing.expect(steps[1].system == null and steps[1].definition_sha256 == null);
+    // The other entries are untouched.
+    try testing.expectEqual(Kind.executor, steps[0].kind);
+    try testing.expect(steps[0].command == null and steps[0].command_sha256 == null);
+    // No timeout key: the default applies at run time, nothing is pinned.
+    const plain = try expectOk(arena, &.{ .{ .id = "executor" }, .{ .id = "check", .command = "true" } });
+    try testing.expectEqual(@as(?u32, null), plain[1].timeout_ms);
+}
+
+test "a .command entry refuses a definition, tools, a role id, a blank command and a bad limit" {
+    const cases = [_]struct { entry: Entry, want: []const u8 }{
+        .{ .entry = .{ .id = "check", .command = "true", .definition_path = "x.md" }, .want = "steps[1]: command with definition" },
+        .{ .entry = .{ .id = "check", .command = "true", .system = "x" }, .want = "steps[1]: command with definition" },
+        .{ .entry = .{ .id = "check", .command = "true", .tools = false }, .want = "steps[1]: command with tools" },
+        .{ .entry = .{ .id = "check", .command = "true", .tools = true }, .want = "steps[1]: command with tools" },
+        .{ .entry = .{ .id = "verifier", .command = "true" }, .want = "steps[1]: command on a role id" },
+        .{ .entry = .{ .id = "executor", .command = "true" }, .want = "steps[1]: command on a role id" },
+        .{ .entry = .{ .id = "check", .command = " \t\n" }, .want = "steps[1]: bad command" },
+        .{ .entry = .{ .id = "check", .command = "" }, .want = "steps[1]: bad command" },
+        .{ .entry = .{ .id = "check", .command = "true", .timeout_ms = 0 }, .want = "steps[1]: bad timeout" },
+        .{ .entry = .{ .id = "check", .command = "true", .timeout_ms = max_check_timeout_ms + 1 }, .want = "steps[1]: bad timeout" },
+        .{ .entry = .{ .id = "check", .command = "true", .bad_timeout = true }, .want = "steps[1]: bad timeout" },
+        .{ .entry = .{ .id = "check", .timeout_ms = 5 }, .want = "steps[1]: timeout without command" },
+        .{ .entry = .{ .id = "check", .bad_timeout = true }, .want = "steps[1]: timeout without command" },
+        .{ .entry = .{ .id = "check", .command = "true", .unknown_key = "comand" }, .want = "steps[1]: unknown key \"comand\"" },
+    };
+    for (cases) |c| try expectRefusal(&.{ .{ .id = "executor" }, c.entry }, c.want);
+}
+
+test "samePipeline: a changed or lost command is a different pipeline, a changed limit is not" {
+    var a = [_]Step{
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command_sha256 = "aa", .timeout_ms = 10 },
+    };
+    try testing.expect(samePipeline(&a, &a));
+    var other = a;
+    other[1].command_sha256 = "bb";
+    try testing.expect(!samePipeline(&a, &other));
+    var lost = a;
+    lost[1].command_sha256 = null;
+    try testing.expect(!samePipeline(&a, &lost));
+    try testing.expect(!samePipeline(&lost, &a));
+    var slower = a;
+    slower[1].timeout_ms = 20;
+    try testing.expect(samePipeline(&a, &slower));
+}
+
+test "parseZon: .command and .timeout_ms are read; a typo or a wrong type is refused or flagged" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ok = try parseZon(testing.allocator, arena,
+        \\.{ .steps = .{ .{ .id = "executor" }, .{ .id = "check", .command = "zig build test", .timeout_ms = 5000 } } }
+    );
+    try testing.expectEqualStrings("zig build test", ok.entries[1].command.?);
+    try testing.expectEqual(@as(?u32, 5000), ok.entries[1].timeout_ms);
+    try testing.expect(!ok.entries[1].bad_timeout);
+
+    // `.comand`: the entry carries the unknown key, and validation refuses it.
+    const typo = try parseZon(testing.allocator, arena,
+        \\.{ .steps = .{ .{ .id = "executor" }, .{ .id = "check", .comand = "zig build test" } } }
+    );
+    try testing.expectEqualStrings("comand", typo.entries[1].unknown_key.?);
+    try expectRefusal(typo.entries, "steps[1]: unknown key \"comand\"");
+
+    const bad_type = try parseZon(testing.allocator, arena,
+        \\.{ .steps = .{ .{ .id = "executor" }, .{ .id = "check", .command = 3 } } }
+    );
+    try testing.expectEqualStrings("steps[1]: bad command", bad_type.refused);
+
+    for ([_][]const u8{ "0", "-5", "3600001", "99999999999", "\"5\"", "1.5" }) |t| {
+        const zon = try std.fmt.allocPrintSentinel(arena, ".{{ .steps = .{{ .{{ .id = \"executor\" }}, .{{ .id = \"check\", .command = \"x\", .timeout_ms = {s} }} }} }}", .{t}, 0);
+        const flagged = try parseZon(testing.allocator, arena, zon);
+        try expectRefusal(flagged.entries, "steps[1]: bad timeout");
+    }
+}
+
+test "tailLines keeps the last n lines and ignores a trailing newline" {
+    try testing.expectEqualStrings("c\nd", tailLines("a\nb\nc\nd\n", 2));
+    try testing.expectEqualStrings("c\nd", tailLines("a\nb\nc\nd", 2));
+    try testing.expectEqualStrings("a\nb", tailLines("a\nb\n", 5));
+    try testing.expectEqualStrings("only", tailLines("only", 1));
+    try testing.expectEqualStrings("", tailLines("", 3));
+    try testing.expectEqualStrings("", tailLines("a\nb", 0));
+    try testing.expectEqualStrings("b", tailLines("a\n\nb\n", 1));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var big: std.ArrayList(u8) = .empty;
+    for (0..300) |i| try big.print(arena_state.allocator(), "line {d}\n", .{i});
+    const tail = tailLines(big.items, check_fix_lines);
+    try testing.expect(std.mem.startsWith(u8, tail, "line 100\n"));
+    try testing.expect(std.mem.endsWith(u8, tail, "line 299"));
+}
+
+test "parseCheckReply: only a clean exit 0 passes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ok = try parseCheckReply(arena, "{\"exit_code\":0,\"output\":\"fine\\n\"}");
+    try testing.expect(ok.passed);
+    try testing.expectEqualStrings("fine\n", ok.output);
+
+    const bad = try parseCheckReply(arena, "{\"exit_code\":3,\"output\":\"boom\"}");
+    try testing.expect(!bad.passed);
+    try testing.expectEqualStrings("failed (exit 3)", bad.verdict);
+    try testing.expectEqualStrings("boom", bad.output);
+
+    const timeout = try parseCheckReply(arena, "{\"error\":\"ExecFailed\"}");
+    try testing.expect(!timeout.passed);
+    try testing.expect(std.mem.indexOf(u8, timeout.verdict, "timed out or could not start") != null);
+
+    for ([_][]const u8{ "not json", "[]", "{}", "{\"exit_code\":\"0\",\"output\":\"\"}", "{\"exit_code\":0}", "{\"exit_code\":0,\"output\":7}" }) |junk| {
+        try testing.expect(!(try parseCheckReply(arena, junk)).passed);
+    }
+}
+
+test "checkFeedback names the check and carries only the last 200 lines" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (0..250) |i| try out.print(arena, "out {d}\n", .{i});
+    const run: CheckRun = .{ .passed = false, .verdict = "failed (exit 1)", .output = out.items };
+    const text = try checkFeedback(arena, "check", "zig build test", run, "step-check-2.md");
+    try testing.expect(std.mem.indexOf(u8, text, "`check` (zig build test) failed (exit 1)") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "step-check-2.md") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "out 49\n") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "out 50\n") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "out 249"));
+
+    const art = try checkArtifactText(arena, "check", "zig build test", run);
+    try testing.expect(std.mem.indexOf(u8, art, "out 0\n") != null); // the artifact keeps all of it
+    try testing.expect(std.mem.indexOf(u8, art, "result: failed (exit 1)") != null);
+}
+
+test "step artifacts of a check step reach later steps like a custom step's" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = [_]Step{
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false },
+        .{ .id = "verifier", .kind = .verifier, .system = null, .definition_sha256 = null, .tools = false },
+    };
+    const runs = try runsOf(arena, &.{ .{ .id = "executor", .count = 1 }, .{ .id = "check", .count = 2 } });
+    try expectNames(&.{ "step-check-1.md", "step-check-2.md" }, try stepArtifactsSoFar(arena, &steps, runs));
+    try expectNames(&.{ "step-check-1.md", "step-check-2.md" }, try inputArtifacts(arena, &steps, 2, runs, null));
+}
+
+test "a command step before any executor is refused: it could not send a failure back" {
+    try expectRefusal(&.{ .{ .id = "check", .command = "true" }, .{ .id = "executor" } }, "steps[0]: command before any executor");
+    try expectRefusal(&.{ .{ .id = "planner" }, .{ .id = "check", .command = "true" }, .{ .id = "executor" } }, "steps[1]: command before any executor");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    // After an executor, anywhere: a second check, or one after the verifier, is fine.
+    _ = try expectOk(arena_state.allocator(), &.{
+        .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "verifier" }, .{ .id = "lint", .command = "true" },
+    });
+}
+
+test "checkReworkTarget is the last executor before the check, never a later one" {
+    const steps = [_]Step{
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false },
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "verifier", .kind = .verifier, .system = null, .definition_sha256 = null, .tools = false },
+        .{ .id = "lint", .kind = .check, .system = null, .definition_sha256 = null, .tools = false },
+    };
+    try testing.expectEqual(@as(?usize, null), checkReworkTarget(&steps, 0));
+    try testing.expectEqual(@as(?usize, 1), checkReworkTarget(&steps, 3));
+    // A verifier would fall back to the later executor; a check must not.
+    try testing.expectEqual(@as(?usize, 1), verifyReworkTarget(&steps, 0));
+}
+
+test "fixTail keeps at most 200 lines and 32 KiB, from a line start when it can" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("a\nb", fixTail("a\nb\n"));
+
+    // 200 lines of 1000 bytes: over the byte cap, so the cut lands on a line start.
+    var wide: std.ArrayList(u8) = .empty;
+    for (0..200) |i| {
+        try wide.print(arena, "{d:0>4}", .{i});
+        try wide.appendNTimes(arena, 'x', 995);
+        try wide.append(arena, '\n');
+    }
+    const tail = fixTail(wide.items);
+    try testing.expect(tail.len <= check_fix_max_bytes);
+    try testing.expect(std.mem.endsWith(u8, tail, "xxx"));
+    try testing.expect(std.mem.startsWith(u8, tail, "01") or std.mem.startsWith(u8, tail, "02")); // a whole line
+    try testing.expectEqual(@as(usize, 0), (tail.len + 1) % 1000); // whole lines only
+
+    // One enormous line: cut on a UTF-8 boundary, never mid-character.
+    var one: std.ArrayList(u8) = .empty;
+    for (0..40_000) |_| try one.appendSlice(arena, "é");
+    const cut = fixTail(one.items);
+    try testing.expect(cut.len <= check_fix_max_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut));
 }
