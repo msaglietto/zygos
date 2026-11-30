@@ -599,7 +599,7 @@ pub const BashResult = struct {
 pub fn bash(gpa: std.mem.Allocator, ws: Workspace, command: []const u8) OpsError!BashResult {
     const quoted_root = try shQuote(gpa, ws.root);
     defer gpa.free(quoted_root);
-    const full = std.fmt.allocPrint(gpa, "cd {s} && ( {s} ) 2>&1", .{ quoted_root, command }) catch
+    const full = std.fmt.allocPrint(gpa, "cd {s} && ( {s}\n) 2>&1", .{ quoted_root, command }) catch
         return error.OutOfMemory;
     defer gpa.free(full);
     const full_z = gpa.dupeZ(u8, full) catch return error.OutOfMemory;
@@ -1588,4 +1588,14 @@ fn lowFdCdFailureBody() bool {
 
 test "bash: pipe write end landing on fd 2 still becomes the shell's stderr (a failing cd reaches the output)" {
     try testing.expect(fork_guard.runInChildWithClosed(&.{ 0, 2 }, &lowFdCdFailureBody));
+}
+
+test "bash: a trailing comment in the command does not swallow the wrapper's closing paren" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const res = try bash(testing.allocator, ws, "echo hi # all");
+    defer testing.allocator.free(res.output);
+    try testing.expectEqual(@as(i32, 0), res.exit_code);
+    try testing.expectEqualStrings("hi\n", res.output);
 }

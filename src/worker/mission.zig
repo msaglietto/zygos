@@ -513,6 +513,9 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                     .text = try trace_mod.clip(arena, m.steer),
                 } });
             }
+            // A check runs no role turn, so a steer taken here waits for the next one.
+            const keep_steer = m.state == .running and m.step_index < m.pipeline.len and
+                m.pipeline[m.step_index].kind == .check;
             switch (m.state) {
                 .running => try runStep(self, arena, cfg, &m),
                 .gating => if (try gate(self, arena, cfg, &m)) {
@@ -524,7 +527,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                 },
                 .done, .failed => unreachable,
             }
-            m.steer = "";
+            if (!keep_steer) m.steer = "";
         }
         try self.persist(cfg.store, ctl, &m);
         if (m.state != prev_state or m.step_index != prev_index) {
@@ -1192,7 +1195,7 @@ fn stepCheck(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfi
         m.stop = .escalated;
         m.detail = try std.fmt.allocPrint(
             arena,
-            "check {s} failed; {d} consecutive failures; last: {s}",
+            "check {s} failed; {d} failures counted with verify failures; last: {s}",
             .{ step.id, m.fail_count, run.verdict },
         );
         m.state = try Fsm.apply(m.state, .escalate);
@@ -4284,7 +4287,7 @@ test "a check that always fails ends the mission failed (escalated), never done,
     var tr = try runTraced(h, try checkSteps(arena, "echo still broken; exit 2", ",\"fail_threshold\":3"));
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "failed", "escalated");
-    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "check check failed; 3 consecutive failures; last: failed (exit 2)") != null);
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "check check failed; 3 failures counted with verify failures; last: failed (exit 2)") != null);
     try expectSeq(&.{ "executor", "executor", "executor" }, try traceField(arena, tr.trace, "role_start", "role"));
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"done\"") == null);
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"gating\"") == null);
@@ -4548,4 +4551,36 @@ test "a persisted pipeline whose check has no executor before it fails closed in
     try testing.expectEqual(State.failed, m.state);
     try testing.expectEqual(StopReason.escalated, m.stop);
     try testing.expect(std.mem.indexOf(u8, m.detail, "no executor") != null);
+}
+
+test "an operator steer taken at a check's boundary rides the next role turn" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    h.provider.park_at = 0; // park the executor turn
+    const ctl_worker = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "test-control");
+    defer ctl_worker.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const req = try h.startReq(testing.allocator, try checkSteps(arena_state.allocator(), "true # all", ""));
+    defer testing.allocator.free(req);
+    var ctx: StartCtx = .{ .h = h, .req = req };
+    const t = try std.Thread.spawn(.{}, StartCtx.run, .{&ctx});
+
+    h.provider.entered.wait();
+    const sres = try ctl_worker.call("zygos::missions::steer", "{\"mission_id\":\"m-1\",\"text\":\"mind the docs\"}");
+    defer sres.deinit(testing.allocator);
+    h.provider.release.set();
+    t.join();
+    defer ctx.res.deinit(testing.allocator);
+    // `true # all` passes (the comment cannot eat the closing paren) ...
+    try expectTerminal(ctx.res.ok, "done", "completed");
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    // ... and the verifier, the next role turn after the check, carries the steer.
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[1], "mind the docs") != null);
 }

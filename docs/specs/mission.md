@@ -292,9 +292,11 @@ lets its exit code decide.
   (kind `check`). It runs that command once per pass, in the workspace, and
   calls no model. It has no `.definition` and no `.tools`; its id must not be
   a known role id. `.timeout_ms` (optional, 1 to 3 600 000, default 600 000
-  = 10 minutes) is its time limit. The ceiling is the bus invoke timeout
-  (`ZYGOS_INVOKE_TIMEOUT_MS`, one hour by default); a longer limit would be cut by
-  it.
+  = 10 minutes) is its time limit. `zygos::checks::*` has its own bus invoke timeout of
+  the longest limit plus 60 s (`mission_boot.check_invoke_timeout_ms`), so
+  `ZYGOS_INVOKE_TIMEOUT_MS` never answers while the command is still running.
+  A check is not interruptible: abort and Ctrl-C take effect when it ends,
+  at the latest at its limit.
 - **Run.** The driver calls the bus function `zygos::checks::run`
   (`{"command","timeout_ms"}`), registered by the tools worker next to
   `bash`. It is the same shell as `bash`: `/bin/sh -c` with the workspace as
@@ -315,6 +317,12 @@ lets its exit code decide.
   cannot start, a command past its time limit (the process group is killed),
   a shell function missing from the bus, or a reply the driver cannot read.
   Only a clean exit 0 passes.
+- **Steer.** A check runs no role turn, so an operator steer taken at its
+  boundary is kept and rides the next role turn.
+- **Shell wrapper.** The command is wrapped as `( <command>` newline `) 2>&1`
+  (also for `bash`), so a trailing `# comment` cannot swallow the closing
+  parenthesis. Output with invalid UTF-8 reaches the driver with U+FFFD in
+  place of the bad bytes, and the exit code is read on its own.
 - **Output.** Every run writes `step-<id>-<n>.md` (`n` = `step_runs[id]`) as
   `# Check <id>`, `command:`, `result: passed (exit 0)` / `failed (exit N)` /
   `failed (timed out or could not start: ...)`, a blank line, then the output.
@@ -337,10 +345,11 @@ lets its exit code decide.
   few very long lines cannot make a task the context assembler cannot fit. The
   artifact keeps the whole output (up to the shell's 1 MiB), and the context
   strategy's budget clips it like any `step-*.md`.
-- **Counter.** A failed check adds to `fail_count`, the same consecutive
-  counter verify failures use; at `fail_threshold` the mission ends
-  `failed`, stop `escalated`, detail `check <id> failed; N consecutive
-  failures; last: <verdict>`. A check that never passes can therefore never
+- **Counter.** A failed check adds to `fail_count`, the counter verify
+  failures use; at `fail_threshold` the mission ends
+  `failed`, stop `escalated`, detail `check <id> failed; N failures counted
+  with verify failures; last: <verdict>` (only a passing verifier resets the
+  count, so these are not necessarily consecutive). A check that never passes can therefore never
   reach the gate. A passing check does not reset `fail_count`; a passing
   verifier does.
 - **Not a role turn.** A check does not count against `max_role_turns`, adds

@@ -954,6 +954,20 @@ mutate "check: a failed check never reworks forward to a later executor" "$PL" \
 
 mutate "check: the fix task output is capped in bytes" "$PL" \
   "s#if \\(lines\\.len <= check_fix_max_bytes\\) return lines;#return lines;#"
+mutate "check: a trailing comment cannot swallow the wrapper's closing paren" "$OPS" \
+  "s#\\( \{s\}\\\\n\\) 2>&1#( {s} ) 2>&1#"
+
+mutate "check: the shell reply is lossy UTF-8" "$TL" \
+  "s#const text = try lossyUtf8\\(arena, result\\.output\\);#const text = result.output;#"
+
+mutate "check: the exit code is read without the output" "$PL" \
+  "s#\\(if \\(o == \\.string\\) (try arena\\.dupe\\(u8, o\\.string\\)) else \x22\x22\\)#\$1#"
+
+mutate "check: a steer survives a check step" "$M" \
+  "s#if \\(!keep_steer\\) m\\.steer = \x22\x22;#m.steer = \x22\x22;#"
+
+mutate "check: the check bus timeout outlasts the longest limit" "src/worker/mission_boot.zig" \
+  "s#max_check_timeout_ms\\) \\+ 60_000#max_check_timeout_ms) - 60_000#"
 # --- end command steps ---
 
 if [ "$fail" -ne 0 ]; then

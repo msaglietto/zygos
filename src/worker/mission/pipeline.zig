@@ -771,13 +771,14 @@ pub fn parseCheckReply(arena: std.mem.Allocator, payload: []const u8) error{OutO
         };
     }
     const code = parsed.object.get("exit_code") orelse return unreadable;
-    const output = parsed.object.get("output") orelse return unreadable;
-    if (code != .integer or output != .string) return unreadable;
-    if (code.integer == 0) return .{ .passed = true, .verdict = "passed (exit 0)", .output = try arena.dupe(u8, output.string) };
+    if (code != .integer) return unreadable;
+    // The exit code decides on its own; an output of another type is only lost.
+    const text: []const u8 = if (parsed.object.get("output")) |o| (if (o == .string) try arena.dupe(u8, o.string) else "") else "";
+    if (code.integer == 0) return .{ .passed = true, .verdict = "passed (exit 0)", .output = text };
     return .{
         .passed = false,
         .verdict = try std.fmt.allocPrint(arena, "failed (exit {d})", .{code.integer}),
-        .output = try arena.dupe(u8, output.string),
+        .output = text,
     };
 }
 
@@ -1967,9 +1968,23 @@ test "parseCheckReply: only a clean exit 0 passes" {
     try testing.expect(!timeout.passed);
     try testing.expect(std.mem.indexOf(u8, timeout.verdict, "timed out or could not start") != null);
 
-    for ([_][]const u8{ "not json", "[]", "{}", "{\"exit_code\":\"0\",\"output\":\"\"}", "{\"exit_code\":0}", "{\"exit_code\":0,\"output\":7}" }) |junk| {
+    for ([_][]const u8{ "not json", "[]", "{}", "{\"exit_code\":\"0\",\"output\":\"\"}" }) |junk| {
         try testing.expect(!(try parseCheckReply(arena, junk)).passed);
     }
+}
+
+test "parseCheckReply: the exit code decides even when the output is missing or not text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "{\"exit_code\":0}", "{\"exit_code\":0,\"output\":[111,107]}" }) |ok| {
+        const run = try parseCheckReply(arena, ok);
+        try testing.expect(run.passed);
+        try testing.expectEqualStrings("", run.output);
+    }
+    const bad = try parseCheckReply(arena, "{\"exit_code\":2,\"output\":7}");
+    try testing.expect(!bad.passed);
+    try testing.expectEqualStrings("failed (exit 2)", bad.verdict);
 }
 
 test "checkFeedback names the check and carries only the last 200 lines" {
