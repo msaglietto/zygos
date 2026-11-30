@@ -31,6 +31,8 @@ pub const Parsed = struct {
     budget_scope: ?[]const u8,
     budget_fn: []const u8,
     trace_path: ?[]const u8,
+    /// Where this turn writes its full transcript (worker/transcript.zig); null keeps none.
+    transcript_path: ?[]const u8,
     /// Tool name → route; keys/values point into the arena-parsed request.
     routes: std.StringHashMap(ToolRoute),
     /// Raw JSON of the request's tools array ("[]" when absent) — spliced
@@ -100,6 +102,7 @@ pub fn parse(arena: std.mem.Allocator, request_json: []const u8) error{ OutOfMem
         .budget_scope = strField(obj, "budget_scope"),
         .budget_fn = strField(obj, "budget_function") orelse "zygos::budget::check",
         .trace_path = strField(obj, "trace_path"),
+        .transcript_path = strField(obj, "transcript_path"),
         .routes = routes,
         .tools_json = tools_json,
         .transcript = transcript,

@@ -29,6 +29,7 @@ pub const Req = struct {
     budget_scope: ?[]const u8 = null,
     tools_json: ?[]const u8 = null,
     trace_path: ?[]const u8 = null,
+    transcript_path: ?[]const u8 = null,
 };
 
 pub fn buildRequest(arena: std.mem.Allocator, r: Req) error{OutOfMemory}![]const u8 {
@@ -56,6 +57,8 @@ pub fn buildRequest(arena: std.mem.Allocator, r: Req) error{OutOfMemory}![]const
         w.print(",\"tools\":{s}", .{t}) catch return error.OutOfMemory;
     if (r.trace_path) |v|
         w.print(",\"trace_path\":{f}", .{json.fmt(v, .{})}) catch return error.OutOfMemory;
+    if (r.transcript_path) |v|
+        w.print(",\"transcript_path\":{f}", .{json.fmt(v, .{})}) catch return error.OutOfMemory;
     w.writeAll("}") catch return error.OutOfMemory;
     return req.written();
 }
@@ -222,11 +225,13 @@ test "buildRequest: optionals appear when set, tools_json is spliced raw" {
         .budget_scope = "m1",
         .tools_json = "[{\"name\":\"read_file\"}]",
         .trace_path = "/tmp/t.jsonl",
+        .transcript_path = "/tmp/transcripts/t001-executor.jsonl",
     });
     const parsed = try json.parseFromSliceLeaky(json.Value, arena, req, .{});
     try testing.expectEqualStrings("p::f", parsed.object.get("provider_function").?.string);
     try testing.expectEqualStrings("m1", parsed.object.get("budget_scope").?.string);
     try testing.expectEqualStrings("/tmp/t.jsonl", parsed.object.get("trace_path").?.string);
+    try testing.expectEqualStrings("/tmp/transcripts/t001-executor.jsonl", parsed.object.get("transcript_path").?.string);
     try testing.expectEqualStrings("read_file", parsed.object.get("tools").?.array.items[0].object.get("name").?.string);
     try testing.expectEqual(@as(?json.Value, null), parsed.object.get("router_function"));
 }

@@ -22,6 +22,7 @@ pub const provider_fake = @import("worker/provider_fake.zig");
 pub const context_limit = @import("worker/context_limit.zig");
 pub const turn = @import("worker/turn.zig");
 pub const trace = @import("worker/trace.zig");
+pub const transcript = @import("worker/transcript.zig");
 pub const trace_event = @import("worker/trace_event.zig");
 pub const agui = @import("worker/agui.zig");
 pub const stream_tap = @import("worker/stream_tap.zig");

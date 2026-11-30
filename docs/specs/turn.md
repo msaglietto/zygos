@@ -111,7 +111,8 @@ New optional request fields — every one absent ⇒ exact M1 behavior:
  "budget_function":"zygos::budget::check",       // U5 (record goes to ::record)
  "budget_scope":"turn-1",                        // U5 counter scope
  "wall_clock_ms":540000,                         // turn wall clock (headless task)
- "turn_id":"t-1"}                                 // U2 abort/steer handle
+ "turn_id":"t-1",                                // U2 abort/steer handle
+ "transcript_path":"/p/transcripts/t-1.jsonl"}   // full transcript file (see "Transcript")
 ```
 
 - **Wall clock.** With `wall_clock_ms`, no step starts once that much time
@@ -390,6 +391,17 @@ tool reads as unknown. `anthropic.zig` / `openai.zig`
 (assemblers): the flagged call and the dropped count for both dialects.
 `mission.zig`: an executor turn cut once continues and the step passes; three
 cuts in a row fail the step.
+
+## Transcript
+
+A request may carry `transcript_path`. The driver then writes the turn's full
+transcript to it as the turn goes: one line per message as first sent (before
+history compression rewrites it), the system prompt and tool list, the reply
+of a cut-off step, the cut-off note, compression jumps, and a closing `end`
+line. The format, redaction and size cap are in `trace.md`, "Transcripts".
+Fail-open, and a request without the field writes nothing. The mission driver
+sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` beside
+`events.jsonl`; `zygos task run` does not set it.
 
 ## Out of scope
 

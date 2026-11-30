@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [6.2.0] - 2026-11-30
+
+### Added
+
+- Every role turn of a mission now keeps its full transcript in `<planning>/transcripts/<turn_id>.jsonl`, with turn ids like `t003-executor` (the third role turn; the number is the `role_turn` of the `role_start` event). One JSON line per record: the system prompt and tool list, every message the model was sent, each reply, tool results as the model saw them (with the recall id of the full text when the output trim shortened one), a note when a cut-off was continued, and a line each time history compression rewrote old results (the file keeps each message as first sent). Lines are written as the turn goes, so a killed run leaves them, and pass through the same secret redaction as the AG-UI view; at most 8 MiB per file, after which a `truncated` line replaces the rest. `events.jsonl` still clips long payloads. `zygos task run` writes none. See `docs/specs/trace.md`, "Transcripts".
+- `zygos mission trace <planning-dir> --transcript <turn_id>` prints one, with terminal controls removed. An unknown or malformed id prints the error and exits 2; the flag cannot be combined with `--format`.
+- The turn request on the bus gains an optional `transcript_path`; a request without it writes nothing.
+
 ## [6.1.0] - 2026-11-30
 
 ### Added

@@ -601,6 +601,65 @@ mutate "retry: an HTTP-date year out of range is refused" "src/net/retry.zig" \
 mutate "retry: a clock far from the date cannot overflow the wait" "src/net/retry.zig" \
   "s#std\\.math\\.sub\\(i64, at, now_wall_ms\\) catch return null#at - now_wall_ms#"
 
+X=src/worker/transcript.zig
+
+mutate "transcript: every line is redacted before it is written" "$X" \
+  "s#try agui\\.redact\\(arena, (try std\\.fmt\\.allocPrint\\(arena, \"\\{\\{\\{s\\}\\}\\}\\\\n\", \\.\\{body\\}\\))\\)#\$1#"
+
+mutate "transcript: a line past the size cap is dropped" "$X" \
+  "s#if \\(!closing and self\\.written \\+ line\\.len > self\\.cap\\) \\{#if (false) {#"
+
+mutate "transcript: after the cap only the end line is written" "$X" \
+  "s#if \\(self\\.truncated and !closing\\) return;#if (self.truncated and false) return;#"
+
+mutate "transcript: a turn id cannot climb out of the folder" "$X" \
+  "s#return std\\.mem\\.indexOf\\(u8, id, \"\\.\\.\"\\) == null;#return true;#"
+
+mutate "transcript: a leading dot is not a turn id" "$X" \
+  "s# or id\\[0\\] == '\\.'##"
+
+mutate "transcript: the printed text has terminal controls removed" "$X" \
+  "s#try scrub\\.appendScrubbed\\(gpa, &out, raw\\);#try out.appendSlice(gpa, raw);#"
+
+mutate "transcript: a result names the recall id of its full text" "$X" \
+  "s#const id = p\\.recall_id orelse continue;#const id = \\\"\\\";#"
+
+mutate "turn: the transcript starts with the system prompt, tools and seed messages" "$U" \
+  "s#    try tx\\.start\\([^\n]*\n##"
+
+mutate "turn: the model's reply is written to the transcript" "$U" \
+  "s#                try tx\\.message\\(arena, steps, stop_reason[^\n]*\n##"
+
+mutate "turn: the tool results are written to the transcript" "$U" \
+  "s#                try tx\\.results\\([^\n]*\n##"
+
+mutate "turn: a history compression jump is written to the transcript" "$U" \
+  "s#                try tx\\.compressed\\(arena, steps \\+ 1, saved, \"high_water\"\\);\n##"
+
+mutate "turn: a cut-off reply and its note are written to the transcript" "$U" \
+  "s#                        try tx\\.cutOffReply\\([^\n]*\n##"
+
+mutate "turn: the cut-off note is written to the transcript" "$U" \
+  "s#                        try tx\\.note\\([^\n]*\n##"
+
+mutate "turn: a too-long shortening is written to the transcript" "$U" \
+  "s#                    try tx\\.compressed\\(arena, steps \\+ 1, saved, \"context_too_long\"\\);\n##"
+
+mutate "turn: a failed turn still ends the transcript" "$U" \
+  "s#                        try tx\\.end\\(arena, \"failed\", steps, \"context_too_long\"\\);\n##"
+
+mutate "turn: the transcript ends with an end line" "$U" \
+  "s#    try tx\\.end\\(arena, stop, steps, null\\);\n##"
+
+mutate "mission: a role turn is given a transcript path" "src/worker/mission.zig" \
+  "s#\\.transcript_path = if \\(cfg\\.trace_path\\) \\|tp\\|#.transcript_path = if (\\@as(?[]const u8, null)) |tp|#"
+
+mutate "mission_boot: --transcript and --format together are usage" "src/worker/mission_boot.zig" \
+  "s#    if \\(out\\.transcript != null and format_set\\) return error\\.Usage;\n##"
+
+mutate "mission_boot: --transcript belongs to trace only" "src/worker/mission_boot.zig" \
+  "s#if \\(out\\.verb != \\.trace or i >= argv\\.len\\) return error\\.Usage;\n            out\\.transcript#if (i >= argv.len) return error.Usage;\n            out.transcript#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

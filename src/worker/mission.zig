@@ -54,6 +54,7 @@ const start_mod = start;
 
 const out_mod = @import("mission/out.zig");
 const role_turn_mod = @import("mission/role_turn.zig");
+const transcript_mod = @import("transcript.zig");
 const RoleOut = role_turn_mod.RoleOut;
 const replyTerminal = out_mod.replyTerminal;
 const replyParked = out_mod.replyParked;
@@ -757,6 +758,12 @@ fn runRoleTurn(
         .budget_scope = cfg.budget_scope,
         .tools_json = if (with_tools) cfg.tools_json else null,
         .trace_path = cfg.trace_path,
+        // Beside events.jsonl: the planning root.
+        .transcript_path = if (cfg.trace_path) |tp| try transcript_mod.pathFor(
+            arena,
+            std.fs.path.dirname(tp) orelse ".",
+            try transcript_mod.roleTurnId(arena, m.role_turns_used, step.id),
+        ) else null,
     });
 
     const res = self.worker.call("zygos::turns::run", req) catch |err| switch (err) {
@@ -1591,6 +1598,37 @@ test "trace_path threads through role turns: role, mission and turn events land 
         var p = try json.parseFromSlice(json.Value, testing.allocator, line, .{});
         defer p.deinit();
         try testing.expect(p.value == .object);
+    }
+}
+
+test "every role turn of a traced mission leaves its transcript in the planning root" {
+    var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{h.root});
+    defer testing.allocator.free(tpath);
+    const extra = try std.fmt.allocPrint(
+        testing.allocator,
+        seed_and_gate ++ ",\"trace_path\":{f}",
+        .{json.fmt(tpath, .{})},
+    );
+    defer testing.allocator.free(extra);
+    const req = try h.startReq(testing.allocator, extra);
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try expectTerminal(res.ok, "done", "completed");
+
+    const ids = [_][]const u8{ "t001-product-owner", "t002-planner", "t003-executor", "t004-verifier" };
+    for (ids) |id| {
+        const text = try transcript_mod.read(testing.allocator, h.root, id);
+        defer testing.allocator.free(text);
+        const head = try std.fmt.allocPrint(testing.allocator, "{{\"kind\":\"start\",\"turn_id\":\"{s}\"", .{id});
+        defer testing.allocator.free(head);
+        try testing.expect(std.mem.startsWith(u8, text, head));
+        try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\",\"stop\":\"end_turn\"") != null);
     }
 }
 

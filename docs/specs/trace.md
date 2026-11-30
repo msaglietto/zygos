@@ -139,3 +139,74 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   so `zygos mission trace <jobs>/<trial>/agent --format html > run.html`
   views one trial. The thread id is `mission_id` from `mission.json`, else
   `task_id` from `trial.json`, else the directory name.
+
+## Transcripts (`src/worker/transcript.zig`)
+
+`events.jsonl` clips every payload at 2048 bytes. The transcript is the
+other record: what the model was sent and what it answered, whole, so a run
+can be read afterwards ("why did seven trials write 8192 tokens in their
+first reply?").
+
+- **Where.** `<planning>/transcripts/<turn_id>.jsonl`, one file per turn. The
+  mission gives each role turn the id `t<role_turn, 3 digits>-<step id>`
+  (`t003-executor`): the number is the `role_turn` of that role's
+  `role_start` event, persisted across resumes, so ids are unique per
+  mission. The number is saved with the mission state at the next
+  transition, so a turn killed before that is replayed on resume under the
+  same id and its file then holds a second `start` block. The `start` line's
+  `turn_id` is the file's stem (a mission role turn is not bus-tracked and
+  carries no `turn_id` of its own). The turn driver writes the file only
+  when its request carries `transcript_path`. `zygos task run` shares the
+  driver and would need only that one field in its request
+  (`src/worker/task.zig`); it is left off on purpose, so bench trials write
+  none. The folder is created on the first line (mode 0700).
+- **When.** One append per line, closed before the turn goes on, so a killed
+  run keeps every line written so far. Fail-open like the trace: an
+  unwritable file never changes a turn's outcome.
+- **Lines.** Each is one JSON object with a `kind`:
+  - `start`: `turn_id`, `model`, `max_steps`, `system` (the full system
+    prompt), `tools` (the request's tool list, raw). Followed by one
+    `message` line per message the turn was seeded with (`step` 0).
+  - `step`: `step`, `provider`, `model`, `attempt` (router rung), `retry`
+    (why this call is a resend: `cut_off`, `context_too_long`, or null).
+  - `message`: `step`, `stop_reason` (assistant messages only), `message`
+    (the transcript message, as appended). An assistant message is the
+    model's reply; a user message after a step holds that step's tool
+    results, with the extra field `recalls`: `[{tool_use_id, recall_id,
+    full_bytes}]` for each result the output trim shortened.
+  - `reply`: a reply cut off at the output limit, as the provider returned
+    it (`content`, `dropped_tool_calls`). The assistant message the turn
+    then keeps (the non-empty text only) is not written again.
+  - `note`: the cut-off note the model was sent next.
+  - `compressed`: `step`, `saved_bytes`, `reason` (`high_water` or
+    `context_too_long`): history compression rewrote old results from here on.
+  - `truncated`: `cap_bytes`; see below.
+  - `end`: `stop`, `steps`, `error`. Written for a turn that stops and for
+    one that fails with a provider, routing or context error. A killed run
+    and a turn that dies structurally (bus shutdown, malformed reply) have
+    none.
+- **What the model saw.** A tool result is the text after the trim seam
+  (`output::compress`), the same text the request carried. The raw output of a
+  trimmed result is not in the file: it lives in `output_recall`'s memory for
+  the run, and the `recalls` entry names its id and size. `recall_id` is
+  absent for a result that was not trimmed.
+- **First sent, once.** Each message is written when it is appended and never
+  again. History compression later rewrites old results in the requests the
+  provider receives; the file keeps the original text, and a `compressed`
+  line marks each jump. For a turn that never compressed or got cut off, the
+  `message` lines are, in order, exactly the `messages` of the last request
+  the provider received plus the reply it returned (tested). The cut-off note
+  may ride in the last user message of a request; the file keeps it as its
+  own `note` line.
+- **Redaction.** Every line passes through `agui.redact` (the same name rule
+  and shape rule as the AG-UI projection, see "Redaction" above) before it
+  is written. The scrub is best effort: it does not know a secret that has
+  no key-like name or prefix, and it works on the serialized line, so it can
+  replace a value that is not a JSON string (`"token_offset":-1234567`) and
+  leave a line that does not parse; a reader skips such a line. The system
+  prompt is redacted like the rest.
+- **Size.** At most 8 MiB per file (`transcript.max_bytes`). The line that
+  would cross it is dropped, one `truncated` line is written in its place,
+  and from then on only the `end` line is written. No other limit.
+- **Reading.** `zygos mission trace <planning-dir> --transcript <turn_id>`
+  prints the file with terminal controls removed (see `mission-cli.md`).

@@ -52,6 +52,8 @@ pub const Args = struct {
     run_stamp: bool = false,
     no_tui: bool = false,
     format: TraceFormat = .text,
+    /// `trace --transcript <turn_id>`: print that turn's transcript instead of the event log.
+    transcript: ?[]const u8 = null,
 };
 
 pub const ArgsError = error{Usage};
@@ -75,6 +77,7 @@ pub fn parseArgs(argv: []const []const u8) ArgsError!Args {
         return error.Usage;
     }
     var positional: ?[]const u8 = null;
+    var format_set = false;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
@@ -92,6 +95,11 @@ pub fn parseArgs(argv: []const []const u8) ArgsError!Args {
             i += 1;
             if (out.verb != .trace or i >= argv.len) return error.Usage;
             out.format = std.meta.stringToEnum(TraceFormat, argv[i]) orelse return error.Usage;
+            format_set = true;
+        } else if (std.mem.eql(u8, a, "--transcript")) {
+            i += 1;
+            if (out.verb != .trace or i >= argv.len) return error.Usage;
+            out.transcript = argv[i];
         } else if (positional == null) {
             positional = a;
             if (out.verb == .queue) {
@@ -104,6 +112,8 @@ pub fn parseArgs(argv: []const []const u8) ArgsError!Args {
         }
     }
     out.brief_path = positional orelse return error.Usage;
+    // A transcript is printed as it is: no render format applies to it.
+    if (out.transcript != null and format_set) return error.Usage;
     return out;
 }
 
@@ -374,6 +384,18 @@ test "parseArgs: an unknown, missing, or misplaced --format is usage" {
     try t.expectError(error.Usage, parseArgs(&.{ "trace", "x", "--format", "nope" }));
     try t.expectError(error.Usage, parseArgs(&.{ "trace", "x", "--format" }));
     try t.expectError(error.Usage, parseArgs(&.{ "start", "b.md", "--format", "html" }));
+}
+
+test "parseArgs: trace --transcript names a turn, and takes no --format" {
+    const a = try parseArgs(&.{ "trace", ".planning", "--transcript", "t003-executor" });
+    try t.expectEqualStrings("t003-executor", a.transcript.?);
+    try t.expectEqualStrings(".planning", a.brief_path);
+    try t.expectEqualStrings("t1", (try parseArgs(&.{ "trace", "--transcript", "t1", "p" })).transcript.?);
+    try t.expectEqual(@as(?[]const u8, null), (try parseArgs(&.{ "trace", "p" })).transcript);
+    try t.expectError(error.Usage, parseArgs(&.{ "trace", "p", "--transcript" }));
+    try t.expectError(error.Usage, parseArgs(&.{ "trace", "p", "--transcript", "t1", "--format", "html" }));
+    try t.expectError(error.Usage, parseArgs(&.{ "trace", "p", "--format", "text", "--transcript", "t1" }));
+    try t.expectError(error.Usage, parseArgs(&.{ "start", "b.md", "--transcript", "t1" }));
 }
 
 test "parseArgs: queue takes flags then one-or-more briefs" {
