@@ -28,9 +28,9 @@ pub const Offered = struct {
 /// variant (numbered, paged) of the bench tool of the same name.
 pub const base_offered = [_]Offered{
     .{ .name = "bash", .function_id = "zygos::tools::bash" },
-    .{ .name = "read_file", .function_id = "zygos::tools::read_file_numbered" },
-    .{ .name = "write_file", .function_id = "zygos::tools::write_file" },
-    .{ .name = "edit_file", .function_id = "zygos::tools::edit_file" },
+    .{ .name = "read_file", .function_id = "zygos::files::read_file" },
+    .{ .name = "write_file", .function_id = "zygos::files::write_file" },
+    .{ .name = "edit_file", .function_id = "zygos::files::edit_file" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
     .{ .name = "output_recall", .function_id = "zygos::output::recall" },
@@ -351,6 +351,40 @@ test "absent policy yields today's seed" {
     for (bare.rules) |r| try testing.expectEqual(policy.Verdict.allow, r.verdict);
 }
 
+test "file tools live outside zygos::tools::*: an older prefix rule cannot allow them" {
+    // A pre-5.10 policy that allows the whole `zygos::tools::*` namespace (and
+    // denies bash) must not start allowing the mission file tools.
+    const old_rules = [_]policy.Rule{
+        .{ .tool = "bash", .verdict = .deny },
+        .{ .tool = "zygos::tools::*", .verdict = .allow },
+    };
+    for (base_offered) |o| {
+        const hit = policy.firstMatch(&old_rules, o.name, o.function_id, "executor");
+        if (std.mem.eql(u8, o.name, "read_file") or std.mem.eql(u8, o.name, "write_file") or std.mem.eql(u8, o.name, "edit_file")) {
+            try testing.expect(std.mem.startsWith(u8, o.function_id, "zygos::files::"));
+            try testing.expect(hit == null);
+        }
+    }
+    // The bench's own ids keep matching that prefix (task run is unchanged).
+    try testing.expect(policy.firstMatch(&old_rules, "read_file", "zygos::tools::read_file", "executor") != null);
+    // Naming the tool, a `zygos::files::*` prefix, or `*` allows them.
+    const named = [_]policy.Rule{.{ .tool = "edit_file", .verdict = .allow }};
+    try testing.expect(policy.firstMatch(&named, "edit_file", "zygos::files::edit_file", "executor") != null);
+    const files_ns = [_]policy.Rule{.{ .tool = "zygos::files::*", .verdict = .allow }};
+    try testing.expect(policy.firstMatch(&files_ns, "read_file", "zygos::files::read_file", "executor") != null);
+    const star = [_]policy.Rule{.{ .tool = "*", .verdict = .allow }};
+    try testing.expect(policy.firstMatch(&star, "write_file", "zygos::files::write_file", "executor") != null);
+}
+
+test "a mission rule naming a bench file-tool id refuses the boot; the prefix and the tool names are accepted" {
+    // The mission does not offer `zygos::tools::read_file`, so the rule is dead.
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::tools::read_file\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::tools::read_file\" matches no offered tool");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::tools::write_file\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::tools::write_file\" matches no offered tool");
+    // `zygos::tools::*` is accepted (it matches bash) but allows no file tool.
+    try expectAccepted(".{ .policy = .{ .{ .tool = \"zygos::tools::*\", .verdict = .allow } } }", &default_ids, &.{});
+    try expectAccepted(".{ .policy = .{ .{ .tool = \"zygos::files::*\", .verdict = .allow } } }", &default_ids, &.{});
+}
+
 test "recallAllowed: the seed, a listed allow and a wildcard enable ids; a deny, an omission and another step do not" {
     const steps = [_][]const u8{ "executor", "verifier" };
     const seeded = [_]policy.Rule{.{ .tool = "output_recall", .verdict = .allow }};
@@ -589,7 +623,7 @@ test "policy step matching no configured step refuses" {
 test "policy tool matching no offered tool refuses" {
     try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow }, .{ .tool = \"grep\", .verdict = .allow } } }", &default_ids, &.{}, "policy[1]: tool \"grep\" matches no offered tool");
     // The file tools are offered, by name and by bus function id.
-    try expectAccepted(".{ .policy = .{ .{ .tool = \"read_file\", .verdict = .allow }, .{ .tool = \"edit_*\", .verdict = .allow }, .{ .tool = \"zygos::tools::write_file\", .verdict = .ask } } }", &default_ids, &.{});
+    try expectAccepted(".{ .policy = .{ .{ .tool = \"read_file\", .verdict = .allow }, .{ .tool = \"edit_*\", .verdict = .allow }, .{ .tool = \"zygos::files::write_file\", .verdict = .ask } } }", &default_ids, &.{});
     try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::mcp::*\", .verdict = .allow } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::mcp::*\" matches no offered tool");
     try expectRefusal(".{ .policy = .{ .{ .tool = \"delete_*\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"delete_*\" matches no offered tool");
     // a refused list is never an allow: no rules come back

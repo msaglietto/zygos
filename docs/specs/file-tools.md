@@ -13,47 +13,66 @@ does not change (`docs/adr/001-bench-allowlist.md`).
 | Model-facing name | Bus function | Offered to |
 |---|---|---|
 | `read_file` | `zygos::tools::read_file` | `zygos task run` only. Raw `{"content":...}`, no paging. Extra fields (`offset`, `limit`) are ignored. |
-| `read_file` | `zygos::tools::read_file_numbered` | mission steps with tools |
-| `write_file` | `zygos::tools::write_file` | both |
-| `edit_file` | `zygos::tools::edit_file` | mission steps with tools |
+| `write_file` | `zygos::tools::write_file` | `zygos task run` only. Lexical path rule only. |
+| `read_file` | `zygos::files::read_file` | mission steps with tools |
+| `write_file` | `zygos::files::write_file` | mission steps with tools |
+| `edit_file` | `zygos::files::edit_file` | mission steps with tools |
 
-The two `read_file` functions are separate on purpose: the bench tool's
-output is a recorded contract (trial `source_lines_read`, the bench trim path)
-and must stay byte-identical. A `.policy` rule names the tool (`read_file`),
-not the bus id. The verifier step gets no tools.
+The bench functions' output is a recorded contract (trial `source_lines_read`,
+the bench trim path) and stays byte-identical. The mission functions have their
+own namespace so that a `.policy` rule written before they existed
+(`zygos::tools::*`) cannot match them by prefix. A `.policy` rule names the
+tool (`read_file`), `zygos::files::*` or `*`. A rule naming the bench ids is a
+dead rule in a mission and refuses the boot. The verifier step gets no tools.
 
-Every path goes through `Workspace.resolve`: absolute, empty and lexical `..`
-escapes are `{"error":"PathEscapesWorkspace"}`. Symlinks are not re-checked
-(see `documentation/architecture.md`).
+## Path rules
+
+Every path goes through `Workspace.resolve` first (unchanged): absolute, empty
+and lexical `..` escapes are `{"error":"PathEscapesWorkspace"}`. The mission
+functions then check what `resolve` cannot (the bench functions do not):
+
+- Symlinks are followed (`realpath`) and the real target must sit inside the
+  real workspace root, else `<path>: path resolves outside the workspace
+  (through a symbolic link).` For a file that does not exist yet (`write_file`)
+  the nearest existing ancestor must be inside, and a dangling link as the
+  first missing component is refused (writing through it would create its
+  target). A link that stays inside works; `edit_file` edits its target and the
+  link remains.
+- Files are opened `O_NONBLOCK` and `fstat`ed: a FIFO, device or directory is
+  `<path> is not a regular file.` (an unread FIFO would block the run).
+- Open failures say what happened: a missing path is `does not exist`, a
+  permission error is `permission denied ...`, anything else `could not be opened`.
 
 ## `read_file` (mission)
 
 Input `{path, offset?, limit?}`. `offset` is the first line, 1-based (default
 1; 0 or a non-integer means the default). `limit` is the most lines (default
-2000; same fallback). Reply `{"content": TEXT}`.
+300, chosen so a default read plus its note stays inside the mission trim
+budget of 400 lines and is never elided; same fallback). Reply
+`{"content": TEXT}`.
 
 - Each line is `{number right-aligned in 6 columns}\t{text}\n`, like `cat -n`.
   A trailing `\r` is not shown; a last line without a newline is still a line.
 - A line over 2000 bytes is cut on a UTF-8 boundary and ends
-  ` [... line cut at 2000 bytes; N more bytes ...]`.
+  ` [... line cut at N bytes; M more bytes ...]` with the real counts.
 - A window that stops before the end ends with
   `[... N more lines; continue with offset=K ...]` (no trailing newline).
 - `offset` past the end: `[... offset 9 is past the end: the file has 2 lines ...]`.
   Empty file: `[... the file is empty ...]`.
 - Binary content (a NUL byte) or invalid UTF-8: `{"error":"<path> is not UTF-8 text, so read_file cannot show it. ..."}`.
-- Files over `tools_ops.read_cap` (4 MiB): `{"error":"TooLarge"}`. A missing or
-  unreadable file: `{"error":"NotFound"}`.
+- Files over `tools_ops.read_cap` (4 MiB): `{"error":"TooLarge"}`.
 - Not counted in `ToolsWorker.linesRead` (the bench's source-line record).
 
 The trim seam treats the reply as a read (exact bytes, head/tail elision) but
 never applies the lockfile collapse to it; see "Numbered mission reads" in
-`docs/specs/filter.md`. A reply the trim shortens gets the usual
-`output_recall` id.
+`docs/specs/filter.md`. When an explicit large `limit` is elided, the marker
+names the first elided file line and a `limit` that fits. A reply the trim
+shortens gets the usual `output_recall` id.
 
-## `write_file`
+## `write_file` (mission)
 
-Unchanged: `{path, content}`, creates parent directories, creates or truncates.
-For new files, or a deliberate full rewrite.
+`{path, content}`, creates parent directories, creates or truncates. For new
+files, or a deliberate full rewrite. Not atomic (as the bench's).
 
 ## `edit_file`
 
@@ -65,31 +84,38 @@ as it was and is `{"error": MESSAGE}`:
 |---|---|
 | `old` empty | `"old" is empty. To create a file or replace all of it, use write_file.` |
 | `old == new` | `"old" and "new" are identical, so there is nothing to change.` |
+| same after line endings | `No change: "old" and "new" are identical once their line endings match the file's, so nothing was written.` |
 | no match | `"<old>" appears 0 times in <path>. Copy "old" exactly from the file, whitespace included and without the line-number prefix read_file adds.` |
 | several, no `replace_all` | `"<old>" appears 3 times in <path>. Add surrounding lines to "old", or set replace_all.` |
 | missing file | `<path> does not exist. Use write_file to create it.` |
 | binary / non-UTF-8 | `<path> is not UTF-8 text, so edit_file will not change it. Use bash for binary files.` |
-| escape | `PathEscapesWorkspace` |
+| lexical escape | `PathEscapesWorkspace` |
+| symlink out, FIFO | see "Path rules" |
 | result or file over 4 MiB | `TooLarge` |
 
 `<old>` is shortened to 60 bytes (`...`). Matches do not overlap; `replace_all`
 replaces them all. An empty `new` deletes the text.
 
-- Line endings: a file whose every newline is CRLF stays CRLF. An `old` or
-  `new` that has `\n` and no `\r` is converted to CRLF before matching and
-  writing. A file with mixed endings, or an LF file, is matched literally.
-- The file is rewritten in place (open without create, truncate, write), so its
-  mode and owner are kept. `write_file` is not atomic either, and neither is
-  this: a failed write can leave a truncated file. The new content is built in
-  memory first, so a refusal never touches the file.
-- `edit_file` counts as a mutating tool for the trim dedup cache.
+- Line endings: a file whose every newline is CRLF is CRLF; a file with
+  newlines and no `\r` is LF. `old` and `new` are converted to the file's style
+  before matching and writing (a `\r\n` sent for an LF file loses its `\r`). A
+  mixed file, or one without newlines, is matched literally.
+- Atomic: the new content is built in memory, written to a temp file in the
+  same directory (`.<name>.zygos-edit-N`, mode 0600), `fchmod`ed to the
+  original's mode, and `rename`d over the resolved target. Any failure removes
+  the temp file and leaves the original untouched (a read-only directory is
+  `permission denied`). Owner and hard links are not preserved.
+- `edit_file` counts as a mutating tool for the trim dedup cache. A call with
+  `"raw":true` skips the seam, so it does not clear the cache, as for
+  `write_file`.
 
 ## Policy
 
 The absent-config seed allows all three (they are in `base_offered`, so the
 seed and the offered list cannot drift). An existing `.policy` replaces the
 seed and denies anything it does not list: add a rule for each of `read_file`,
-`write_file` and `edit_file`. This is in the 5.10.0 CHANGELOG entry.
+`write_file` and `edit_file`, or `*`, or `zygos::files::*`; `zygos::tools::*`
+does not match them. This is in the 5.10.0 CHANGELOG entry.
 
 ## Tests
 

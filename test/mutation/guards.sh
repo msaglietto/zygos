@@ -703,8 +703,50 @@ mutate "file tools: edit_file refuses an unchanged text" "$OPS" \
 mutate "file tools: edit_file refuses a binary or non-UTF-8 file" "$OPS" \
   "s|    if \(!isText\(content\)\) \{\n        return reject|    if (false) {\n        return reject|"
 
-mutate "file tools: edit_file keeps a CRLF file CRLF" "$OPS" \
-  "s|    const crlf = isCrlf\(content\);|    const crlf = false;|"
+mutate "file tools: edit_file matches old in the file's line endings" "$OPS" \
+  "s|const old_eff = try withEol\(gpa, old, eol\);|const old_eff = old;|"
+
+mutate "file tools: edit_file writes new in the file's line endings" "$OPS" \
+  "s|const new_eff = try withEol\(gpa, new, eol\);|const new_eff = new;|"
+
+mutate "file tools: a line-ending-only edit reports no change" "$OPS" \
+  "s|    if \(std\.mem\.eql\(u8, old_eff, new_eff\)\) \{|    if (false) {|"
+
+mutate "file tools: a symlink to a file outside the workspace is refused" "$OPS" \
+  "s|        if \(!isInside\(root_real, real\)\) return error\.OutsideWorkspace;\n||"
+
+mutate "file tools: a new file under a symlinked directory outside is refused" "$OPS" \
+  "s|    if \(!isInside\(root_real, anc\)\) return error\.OutsideWorkspace;\n||"
+
+mutate "file tools: a dangling symlink is not written through" "$OPS" \
+  "s|    if \(readlink\(first_z, &link_buf, link_buf\.len\) >= 0\) return error\.OutsideWorkspace;\n||"
+
+mutate "file tools: a read of a FIFO or directory is refused" "$OPS" \
+  "s|    if \(!isRegular\(st\)\) return error\.NotRegular;\n||"
+
+mutate "file tools: a write to a FIFO or directory is refused" "$OPS" \
+  "s|\} else if \(errnoIs\(\.NXIO\) or errnoIs\(\.ISDIR\)\) \{|} else if (false) {|"
+
+mutate "file tools: edit_file renames the temp file over the original" "$OPS" \
+  "s|        if \(c\.rename\(tmp, real_z\) != 0\) return error\.AccessDenied;\n||"
+
+mutate "file tools: edit_file keeps the original's mode" "$OPS" \
+  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) return error\.AccessDenied;\n||"
+
+mutate "file tools: a failed edit removes its temp file" "$OPS" \
+  "s|_ = c\.unlink\(tmp\);|_ = tmp;|"
+
+mutate "file tools: the mission read default fits the trim budget" "$OPS" \
+  "s|pub const read_default_limit: usize = 300;|pub const read_default_limit: usize = 2000;|"
+
+mutate "file tools: the mission file tools stay out of zygos::tools::" "$PC" \
+  "s|\.function_id = \x22zygos::files::read_file\x22|.function_id = \x22zygos::tools::read_file\x22|"
+
+mutate "file tools: mission write_file stays out of zygos::tools::" "$PC" \
+  "s|\.function_id = \x22zygos::files::write_file\x22|.function_id = \x22zygos::tools::write_file\x22|"
+
+mutate "file tools: a numbered elision marker names a limit that fits" "src/worker/trim/text.zig" \
+  "s|\.limit = \@min\(last - first \+ 1, \@max\(1, limits\.max_lines / 2\)\)|.limit = last - first + 1|"
 
 mutate "file tools: edit_file refuses a result over the read cap" "$OPS" \
   "s|    if \(new_len > read_cap\) return error\.TooLarge;\n||"
@@ -722,16 +764,19 @@ mutate "file tools: the bench read_file keeps its raw reply" "$TL" \
   "s|registerFunction\(\x22zygos::tools::read_file\x22, self, &readHandler\)|registerFunction(\x22zygos::tools::read_file\x22, self, &readNumberedHandler)|"
 
 mutate "file tools: edit_file is registered on the bus" "$TL" \
-  "s|        try self\.worker\.registerFunction\(\x22zygos::tools::edit_file\x22, self, &editHandler\);\n||"
+  "s|        try self\.worker\.registerFunction\(ops\.edit_function, self, &editHandler\);\n||"
+
+mutate "file tools: the mission write_file is the contained one" "$TL" \
+  "s|registerFunction\(ops\.write_contained_function, self, &writeContainedHandler\)|registerFunction(ops.write_contained_function, self, &writeHandler)|"
 
 mutate "file tools: a mission is offered edit_file" "$ST" \
   "s|\{\{\x22name\x22:\x22edit_file\x22,|{{\x22name\x22:\x22edit_fil\x22,|"
 
 mutate "file tools: a mission is offered read_file (numbered)" "$ST" \
-  "s|\x22function_id\x22:\x22zygos::tools::read_file_numbered\x22|\x22function_id\x22:\x22zygos::tools::read_file\x22|"
+  "s|\x22function_id\x22:\x22zygos::files::read_file\x22|\x22function_id\x22:\x22zygos::tools::read_file\x22|"
 
 mutate "file tools: the seed and the offered list name edit_file" "$PC" \
-  "s|    \.\{ \.name = \x22edit_file\x22, \.function_id = \x22zygos::tools::edit_file\x22 \},\n||"
+  "s|    \.\{ \.name = \x22edit_file\x22, \.function_id = \x22zygos::files::edit_file\x22 \},\n||"
 
 mutate "file tools: a numbered read is never collapsed as a lockfile" "$T" \
   "s| and !numbered_read\) dispatch\.selectRead| ) dispatch.selectRead|"

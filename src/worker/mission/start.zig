@@ -185,18 +185,18 @@ pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
         \\   "description":{f},
         \\   "input_schema":{{"type":"object","properties":{{"command":{{"type":"string",
         \\    "description":"the shell command to run"}}}},"required":["command"]}}}},
-        \\  {{"name":"read_file","function_id":"zygos::tools::read_file_numbered",
-        \\   "description":"Read a text file in the workspace and return it as numbered lines: the line number, a tab, then the text. Prefer it to cat, head, tail or sed -n through bash: the reply is exact, shows line numbers, and a long file is paged instead of dumped. It returns the first 2000 lines by default; pass `offset` (the 1-based line to start at) and `limit` (the most lines to return) to read another part, and a reply that stops early says which `offset` continues. A line over 2000 bytes is cut and marked. The line-number prefix is not part of the file: leave it out of the `old` text you give edit_file. A binary or non-UTF-8 file is refused; use bash for those. Read a file before you change it.",
+        \\  {{"name":"read_file","function_id":"zygos::files::read_file",
+        \\   "description":"Read a text file in the workspace and return it as numbered lines: the line number, a tab, then the text. Prefer it to cat, head, tail or sed -n through bash: the reply is exact, shows line numbers, and a long file is paged instead of dumped. It returns the first 300 lines by default; pass `offset` (the 1-based line to start at) and `limit` (the most lines to return) to read another part, and a reply that stops early says which `offset` continues. A line over 2000 bytes is cut and marked. The line-number prefix is not part of the file: leave it out of the `old` text you give edit_file. A binary or non-UTF-8 file is refused; use bash for those. Read a file before you change it.",
         \\   "input_schema":{{"type":"object","properties":{{
         \\    "path":{{"type":"string","description":"the file, relative to the workspace root"}},
         \\    "offset":{{"type":"integer","description":"first line to return, 1-based (default 1)"}},
-        \\    "limit":{{"type":"integer","description":"most lines to return (default 2000)"}}}},"required":["path"]}}}},
-        \\  {{"name":"write_file","function_id":"zygos::tools::write_file",
+        \\    "limit":{{"type":"integer","description":"most lines to return (default 300)"}}}},"required":["path"]}}}},
+        \\  {{"name":"write_file","function_id":"zygos::files::write_file",
         \\   "description":"Create a file with the given content, or replace a file completely; missing parent directories are created. Use it for new files. To change part of an existing file use edit_file instead: write_file sends the whole file again, which is slow, can hit the output limit on a large file, and silently drops anything you did not re-read. Paths are relative to the workspace root.",
         \\   "input_schema":{{"type":"object","properties":{{
         \\    "path":{{"type":"string","description":"the file, relative to the workspace root"}},
         \\    "content":{{"type":"string","description":"the complete new content of the file"}}}},"required":["path","content"]}}}},
-        \\  {{"name":"edit_file","function_id":"zygos::tools::edit_file",
+        \\  {{"name":"edit_file","function_id":"zygos::files::edit_file",
         \\   "description":"Replace an exact piece of text in an existing file. Use it instead of sed, awk, a bash heredoc, or rewriting the file with write_file: only the text you name changes, while the rest of the file, its line endings and its mode stay as they are, and a wrong guess is refused instead of silently applied. `old` must match the file exactly, whitespace included, and must be unique: when it appears more than once the call fails and says how many times, so add surrounding lines to `old`, or set `replace_all` to change every occurrence (a rename, for example). `old` must not be empty and must differ from `new`; an empty `new` deletes the text. Copy `old` from read_file output without its line-number prefix. The file must exist and be UTF-8 text; use write_file to create one.",
         \\   "input_schema":{{"type":"object","properties":{{
         \\    "path":{{"type":"string","description":"the file, relative to the workspace root"}},
@@ -479,21 +479,21 @@ test "mission start offers bash, read_file, write_file, edit_file, web_search, w
         if (std.mem.eql(u8, name, "read_file")) {
             saw_read = true;
             // The mission variant (numbered, paged) under the bench tool's name.
-            try testing.expectEqualStrings("zygos::tools::read_file_numbered", function_id);
+            try testing.expectEqualStrings("zygos::files::read_file", function_id);
             for ([_][]const u8{ "path", "offset", "limit" }) |prop| try testing.expect(props.get(prop) != null);
             try testing.expectEqual(@as(usize, 1), required.len);
             try testing.expectEqualStrings("path", required[0].string);
             try testing.expect(std.mem.indexOf(u8, description, "Prefer it to cat") != null);
-            try testing.expect(std.mem.indexOf(u8, description, "2000") != null);
+            try testing.expect(std.mem.indexOf(u8, description, "first 300 lines") != null);
         } else if (std.mem.eql(u8, name, "write_file")) {
             saw_write = true;
-            try testing.expectEqualStrings("zygos::tools::write_file", function_id);
+            try testing.expectEqualStrings("zygos::files::write_file", function_id);
             for ([_][]const u8{ "path", "content" }) |prop| try testing.expect(props.get(prop) != null);
             try testing.expectEqual(@as(usize, 2), required.len);
             try testing.expect(std.mem.indexOf(u8, description, "use edit_file instead") != null);
         } else if (std.mem.eql(u8, name, "edit_file")) {
             saw_edit = true;
-            try testing.expectEqualStrings("zygos::tools::edit_file", function_id);
+            try testing.expectEqualStrings("zygos::files::edit_file", function_id);
             for ([_][]const u8{ "path", "old", "new", "replace_all" }) |prop| try testing.expect(props.get(prop) != null);
             try testing.expectEqual(@as(usize, 3), required.len);
             try testing.expectEqualStrings("boolean", props.get("replace_all").?.object.get("type").?.string);

@@ -135,7 +135,11 @@ fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode: Mode)
                     "[... zygos elided lines {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]\n",
                     .{ limits.head_lines + 1, starts.items.len - limits.tail_lines, starts.items.len, tail_start - head_end },
                 ),
-                .read_numbered => try std.fmt.allocPrint(
+                .read_numbered => if (numberedRange(text, starts.items, limits)) |r| try std.fmt.allocPrint(
+                    arena,
+                    "[... zygos elided lines {d}-{d} ({d} lines, {d} bytes); read them with offset={d} limit={d}, or \"raw\":true for the whole reply ...]\n",
+                    .{ r.first, r.last, dropped_lines, tail_start - head_end, r.first, r.limit },
+                ) else try std.fmt.allocPrint(
                     arena,
                     "[... zygos elided {d} of {d} lines ({d} bytes); " ++ read_numbered_warning ++ " ...]\n",
                     .{ dropped_lines, starts.items.len, tail_start - head_end },
@@ -149,6 +153,28 @@ fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode: Mode)
         }
     }
     return byteFallback(arena, text, limits, mode);
+}
+
+/// The `cat -n` number at the start of a line: spaces, digits, a tab.
+fn leadingNumber(line: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < line.len and line[i] == ' ') i += 1;
+    const start = i;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') i += 1;
+    if (i == start or i >= line.len or line[i] != '\t') return null;
+    return std.fmt.parseInt(usize, line[start..i], 10) catch null;
+}
+
+/// The file line numbers of the first and last elided line of a numbered read,
+/// and a `limit` that keeps a re-read of the gap inside the line budget.
+fn numberedRange(text: []const u8, starts: []const usize, limits: Limits) ?struct { first: usize, last: usize, limit: usize } {
+    const first_idx = limits.head_lines;
+    if (starts.len < limits.tail_lines + 1 or starts.len - limits.tail_lines <= first_idx + 1) return null;
+    const last_idx = starts.len - limits.tail_lines - 1;
+    const first = leadingNumber(text[starts[first_idx]..]) orelse return null;
+    const last = leadingNumber(text[starts[last_idx]..]) orelse return null;
+    if (last < first) return null;
+    return .{ .first = first, .last = last, .limit = @min(last - first + 1, @max(1, limits.max_lines / 2)) };
 }
 
 /// Middle-out byte cut for line-poor oversized text (one giant line, or
@@ -312,7 +338,31 @@ test "trimRead marker names the exact dropped line range" {
     try testing.expect(std.mem.indexOf(u8, out, want) != null);
 }
 
-test "trimReadNumbered keeps the kept lines exact and points at offset and limit" {
+fn numberedFile(alloc: std.mem.Allocator, n: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    for (1..n + 1) |i| try buf.print(alloc, "{d: >6}\tL{d}\n", .{ i, i });
+    return buf.toOwnedSlice(alloc);
+}
+
+test "trimReadNumbered keeps the kept lines exact and names the first elided line and a limit that fits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Mission limits: 400 lines, 120 head, 80 tail, 2000 numbered lines.
+    const mission: Limits = .{ .max_bytes = 65536, .max_lines = 400, .head_lines = 120, .tail_lines = 80 };
+    const input = try numberedFile(a, 2000);
+    const out = try trimReadNumbered(a, input, mission);
+    try testing.expect(std.mem.startsWith(u8, out, "     1\tL1\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "   120\tL120\n[... zygos elided lines 121-1920 (1800 lines, ") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "read them with offset=121 limit=200, or \"raw\":true for the whole reply ...]\n  1921\tL1921\n") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "  2000\tL2000\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "write_file") == null);
+    // The advertised window fits the line budget it is meant for.
+    try testing.expect(200 <= mission.max_lines);
+}
+
+test "trimReadNumbered falls back to a plain marker when the lines carry no numbers" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -320,8 +370,7 @@ test "trimReadNumbered keeps the kept lines exact and points at offset and limit
     const input = try numbered(a, 1000, true);
     const out = try trimReadNumbered(a, input, read_lim);
     try testing.expectStringStartsWith(out, "L1\nL2\nL3\nL4\nL5\n[... zygos elided 991 of 1000 lines (");
-    try testing.expect(std.mem.indexOf(u8, out, "); read the missing lines with offset and limit, or \"raw\":true for the whole reply ...]\nL997\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "write_file") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "read the missing lines with offset and limit") != null);
     const fb = try trimReadNumbered(a, "x" ** 500, tiny);
     try testing.expect(std.mem.indexOf(u8, fb, "[... zygos elided bytes 100-400 of 500 (300 bytes); read the missing lines with offset and limit") != null);
     try testing.expectEqualStrings(input[0..20], (try trimReadNumbered(a, input[0..20], .{}))[0..20]);

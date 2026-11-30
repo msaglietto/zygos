@@ -2628,15 +2628,15 @@ test "mission read_file: numbered text is elided exactly, and a lockfile is not 
     const numbered_fn = tools_ops.read_numbered_function;
 
     // Numbered lines: the head and tail survive byte for byte, the marker
-    // points at offset/limit, and it does not talk about write_file.
+    // names the first elided line and an offset/limit, and it does not talk about write_file.
     var body: std.ArrayList(u8) = .empty;
     for (1..66) |i| try body.print(arena, "{d: >6}\t\x1b[31mrow {d}\x1b[0m\n", .{ i, i });
     const raw = try envelopeOf(arena, "content", body.items);
     const content = try seamCall(h, arena, raw, "read_file", numbered_fn, try readInput(arena, "src/main.zig"));
     const text = (try json.parseFromSliceLeaky(json.Value, arena, content, .{})).object.get("content").?.string;
     try testing.expect(std.mem.startsWith(u8, text, "     1\t\x1b[31mrow 1\x1b[0m\n     2\t"));
-    try testing.expect(std.mem.indexOf(u8, text, "[... zygos elided 60 of 65 lines (") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "read the missing lines with offset and limit") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[... zygos elided lines 4-63 (60 lines, ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "read them with offset=4 limit=5") != null);
     try testing.expect(std.mem.indexOf(u8, text, "write_file") == null);
     try testing.expect(std.mem.indexOf(u8, text, "zygos trimmed") == null);
 
@@ -2654,6 +2654,36 @@ test "mission read_file: numbered text is elided exactly, and a lockfile is not 
     const s = tw.stats;
     tw.mutex.unlock();
     try testing.expectEqual(@as(usize, 0), s.matched);
+}
+
+test "mission read_file under the mission trim limits: a default read passes whole, a 2000-line read names where to continue" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{ .max_bytes = 65536, .max_lines = 400, .head_lines = 120, .tail_lines = 80 }, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const numbered_fn = tools_ops.read_numbered_function;
+
+    // What a default read of a 2500-line file sends: 300 numbered lines and the note.
+    var def: std.ArrayList(u8) = .empty;
+    for (1..tools_ops.read_default_limit + 1) |i| try def.print(arena, "{d: >6}\tline {d}\n", .{ i, i });
+    try def.appendSlice(arena, "[... 2200 more lines; continue with offset=301 ...]");
+    const same = try seamCall(h, arena, try envelopeOf(arena, "content", def.items), "read_file", numbered_fn, try readInput(arena, "big.txt"));
+    const same_text = (try json.parseFromSliceLeaky(json.Value, arena, same, .{})).object.get("content").?.string;
+    try testing.expectEqualStrings(def.items, same_text);
+
+    // An explicit limit=2000 read is elided, and the marker names the first
+    // elided line and a window that fits, not a skip past the gap.
+    var wide: std.ArrayList(u8) = .empty;
+    for (1..2001) |i| try wide.print(arena, "{d: >6}\tline {d}\n", .{ i, i });
+    const cut = try seamCall(h, arena, try envelopeOf(arena, "content", wide.items), "read_file", numbered_fn, try readInput(arena, "big.txt"));
+    const cut_text = (try json.parseFromSliceLeaky(json.Value, arena, cut, .{})).object.get("content").?.string;
+    try testing.expect(std.mem.indexOf(u8, cut_text, "elided lines 121-1920 (1800 lines, ") != null);
+    try testing.expect(std.mem.indexOf(u8, cut_text, "read them with offset=121 limit=200") != null);
+    try testing.expect(std.mem.indexOf(u8, cut_text, "   120\tline 120\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cut_text, "  1921\tline 1921\n") != null);
 }
 
 test "mcp tool named read_file gets no read treatment" {

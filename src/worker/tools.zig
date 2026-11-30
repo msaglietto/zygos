@@ -1,8 +1,8 @@
 //! Agent-tools worker (T5) — bus glue over tools_ops.zig's pure operations.
-//! Registers `zygos::tools::{bash,read_file,read_file_numbered,write_file,
-//! edit_file}`, all confined to the workspace root. `read_file` is the bench
-//! tool (raw content); a mission is offered the numbered, paged variant under
-//! the same model-facing name. Operational failures reply as structured payloads
+//! Registers `zygos::tools::{bash,read_file,write_file}` (the bench's) and
+//! `zygos::files::{read_file,write_file,edit_file}` (a mission's: numbered,
+//! paged reads, symlink-contained, regular files only), all confined to the
+//! workspace root. The two sets share model-facing names, not function ids. Operational failures reply as structured payloads
 //! (`{"error":"PathEscapesWorkspace"}`) so the model sees them as tool
 //! results; only malformed requests fail the bus call.
 
@@ -44,7 +44,8 @@ pub const ToolsWorker = struct {
         try self.worker.registerFunction("zygos::tools::read_file", self, &readHandler);
         try self.worker.registerFunction(ops.read_numbered_function, self, &readNumberedHandler);
         try self.worker.registerFunction("zygos::tools::write_file", self, &writeHandler);
-        try self.worker.registerFunction("zygos::tools::edit_file", self, &editHandler);
+        try self.worker.registerFunction(ops.write_contained_function, self, &writeContainedHandler);
+        try self.worker.registerFunction(ops.edit_function, self, &editHandler);
         return self;
     }
 
@@ -109,7 +110,7 @@ pub const ToolsWorker = struct {
 
         const content = ops.readNumbered(self.gpa, self.ws, path, offset, limit) catch |err| switch (err) {
             error.NotText => return errorMessage(arena, "{s} is not UTF-8 text, so read_file cannot show it. Use bash (for example `file` or `xxd`).", .{path}),
-            else => return opError(arena, err),
+            else => return fileError(arena, err, path, "read_file"),
         };
         defer self.gpa.free(content);
         return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(content, .{})});
@@ -123,10 +124,8 @@ pub const ToolsWorker = struct {
         const new = strField(obj, "new") orelse return error.Failed;
         const replace_all = if (obj.get("replace_all")) |v| (v == .bool and v.bool) else false;
 
-        const outcome = ops.editFile(self.gpa, self.ws, path, old, new, replace_all) catch |err| switch (err) {
-            error.NotFound => return errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
-            else => return opError(arena, err),
-        };
+        const outcome = ops.editFile(self.gpa, self.ws, path, old, new, replace_all) catch |err|
+            return fileError(arena, err, path, "edit_file");
         switch (outcome) {
             .replaced => |n| return std.fmt.allocPrint(arena, "{{\"ok\":true,\"replacements\":{d}}}", .{n}),
             .rejected => |msg| {
@@ -134,6 +133,16 @@ pub const ToolsWorker = struct {
                 return errorMessage(arena, "{s}", .{msg});
             },
         }
+    }
+
+    fn writeContainedHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        const path = strField(obj, "path") orelse return error.Failed;
+        const content = strField(obj, "content") orelse return error.Failed;
+
+        ops.writeFileContained(self.gpa, self.ws, path, content) catch |err| return fileError(arena, err, path, "write_file");
+        return arena.dupe(u8, "{\"ok\":true}");
     }
 
     fn writeHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
@@ -156,6 +165,22 @@ fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemo
 fn errorMessage(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}![]const u8 {
     const msg = try std.fmt.allocPrint(arena, fmt, args);
     return std.fmt.allocPrint(arena, "{{\"error\":{f}}}", .{json.fmt(msg, .{})});
+}
+
+/// A mission file tool's failure as a message that says what happened.
+/// `PathEscapesWorkspace` keeps its bare name, as for the bench tools.
+fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    return switch (err) {
+        error.NotFound => if (std.mem.eql(u8, tool, "read_file"))
+            errorMessage(arena, "{s} does not exist.", .{path})
+        else
+            errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
+        error.OutsideWorkspace => errorMessage(arena, "{s}: path resolves outside the workspace (through a symbolic link).", .{path}),
+        error.NotRegular => errorMessage(arena, "{s} is not a regular file.", .{path}),
+        error.AccessDenied => errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path}),
+        error.OpenFailed => errorMessage(arena, "{s} could not be opened.", .{path}),
+        else => opError(arena, err),
+    };
 }
 
 fn parseObject(arena: std.mem.Allocator, request_json: []const u8) error{Failed}!json.ObjectMap {
@@ -346,19 +371,19 @@ test "edit_file over the bus replaces text and reports a rejection as an error m
     defer h.deinit();
     try writeVia(h, "src/app.py", "timeout = 5\nx\ntimeout = 5\ny = 1\n");
 
-    var amb = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\"}");
+    var amb = try callParsed(h, "zygos::files::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\"}");
     defer amb.deinit();
     try testing.expectEqualStrings(
         "\"timeout = 5\" appears 2 times in src/app.py. Add surrounding lines to \"old\", or set replace_all.",
         amb.value.object.get("error").?.string,
     );
 
-    var one = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"y = 1\",\"new\":\"y = 2\"}");
+    var one = try callParsed(h, "zygos::files::edit_file", "{\"path\":\"src/app.py\",\"old\":\"y = 1\",\"new\":\"y = 2\"}");
     defer one.deinit();
     try testing.expect(one.value.object.get("ok").?.bool);
     try testing.expectEqual(@as(i64, 1), one.value.object.get("replacements").?.integer);
 
-    var all = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\",\"replace_all\":true}");
+    var all = try callParsed(h, "zygos::files::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\",\"replace_all\":true}");
     defer all.deinit();
     try testing.expectEqual(@as(i64, 2), all.value.object.get("replacements").?.integer);
 
@@ -366,11 +391,11 @@ test "edit_file over the bus replaces text and reports a rejection as an error m
     defer read.deinit();
     try testing.expectEqualStrings("timeout = 30\nx\ntimeout = 30\ny = 2\n", read.value.object.get("content").?.string);
 
-    var gone = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"nope.py\",\"old\":\"a\",\"new\":\"b\"}");
+    var gone = try callParsed(h, "zygos::files::edit_file", "{\"path\":\"nope.py\",\"old\":\"a\",\"new\":\"b\"}");
     defer gone.deinit();
     try testing.expectEqualStrings("nope.py does not exist. Use write_file to create it.", gone.value.object.get("error").?.string);
 
-    var esc = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"../x\",\"old\":\"a\",\"new\":\"b\"}");
+    var esc = try callParsed(h, "zygos::files::edit_file", "{\"path\":\"../x\",\"old\":\"a\",\"new\":\"b\"}");
     defer esc.deinit();
     try testing.expectEqualStrings("PathEscapesWorkspace", esc.value.object.get("error").?.string);
 }
@@ -378,7 +403,62 @@ test "edit_file over the bus replaces text and reports a rejection as an error m
 test "edit_file without old or new is a malformed request" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
-    const res = try h.caller.call("zygos::tools::edit_file", "{\"path\":\"a.txt\",\"old\":\"a\"}");
+    const res = try h.caller.call("zygos::files::edit_file", "{\"path\":\"a.txt\",\"old\":\"a\"}");
     defer res.deinit(testing.allocator);
     try testing.expect(res != .ok);
+}
+
+extern "c" fn symlink(target: [*:0]const u8, link: [*:0]const u8) c_int;
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "mission file tools over the bus: write creates files, and a symlink out of the workspace is a message" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+
+    var made = try callParsed(h, ops.write_contained_function, "{\"path\":\"deep/dir/n.txt\",\"content\":\"hi\\n\"}");
+    defer made.deinit();
+    try testing.expect(made.value.object.get("ok").?.bool);
+    var read = try callParsed(h, ops.read_numbered_function, "{\"path\":\"deep/dir/n.txt\"}");
+    defer read.deinit();
+    try testing.expectEqualStrings("     1\thi\n", read.value.object.get("content").?.string);
+
+    // link.txt -> a real file outside the workspace (never written: refused first).
+    const outside = "/etc/hosts";
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/link.txt", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    try testing.expectEqual(@as(c_int, 0), symlink(outside, link));
+    inline for (.{
+        .{ ops.read_numbered_function, "{\"path\":\"link.txt\"}" },
+        .{ ops.write_contained_function, "{\"path\":\"link.txt\",\"content\":\"x\"}" },
+        .{ ops.edit_function, "{\"path\":\"link.txt\",\"old\":\"a\",\"new\":\"b\"}" },
+    }) |call| {
+        var r = try callParsed(h, call[0], call[1]);
+        defer r.deinit();
+        try testing.expectEqualStrings(
+            "link.txt: path resolves outside the workspace (through a symbolic link).",
+            r.value.object.get("error").?.string,
+        );
+    }
+
+    // The bench write_file is untouched: lexical only, as before.
+    var bench = try callParsed(h, "zygos::tools::write_file", "{\"path\":\"bench.txt\",\"content\":\"b\"}");
+    defer bench.deinit();
+    try testing.expect(bench.value.object.get("ok").?.bool);
+}
+
+test "mission file tools over the bus: a FIFO is a message, not a hang" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const fifo = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/pipe", .{h.tools.root}, 0);
+    defer testing.allocator.free(fifo);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo, 0o600));
+    var r = try callParsed(h, ops.read_numbered_function, "{\"path\":\"pipe\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings("pipe is not a regular file.", r.value.object.get("error").?.string);
+    var e = try callParsed(h, ops.edit_function, "{\"path\":\"pipe\",\"old\":\"a\",\"new\":\"b\"}");
+    defer e.deinit();
+    try testing.expectEqualStrings("pipe is not a regular file.", e.value.object.get("error").?.string);
+    var missing = try callParsed(h, ops.read_numbered_function, "{\"path\":\"nope.txt\"}");
+    defer missing.deinit();
+    try testing.expectEqualStrings("nope.txt does not exist.", missing.value.object.get("error").?.string);
 }

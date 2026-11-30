@@ -174,7 +174,7 @@ To add MCP tools, list servers in the same file. Zygos spawns each one over stdi
 
 ### Policy
 
-Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 5.10.0 does not list the three file tools, so it denies them: add a rule for each. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
+Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 5.10.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
 
 ```zon
 .policy = .{

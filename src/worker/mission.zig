@@ -4069,8 +4069,8 @@ const tools_ops_mod = @import("tools_ops.zig");
 const policy_config_mod = @import("policy_config.zig");
 
 const file_tools = ",\"tools\":[" ++
-    "{\"name\":\"read_file\",\"function_id\":\"zygos::tools::read_file_numbered\",\"input_schema\":{\"type\":\"object\"}}," ++
-    "{\"name\":\"edit_file\",\"function_id\":\"zygos::tools::edit_file\",\"input_schema\":{\"type\":\"object\"}}]";
+    "{\"name\":\"read_file\",\"function_id\":\"zygos::files::read_file\",\"input_schema\":{\"type\":\"object\"}}," ++
+    "{\"name\":\"edit_file\",\"function_id\":\"zygos::files::edit_file\",\"input_schema\":{\"type\":\"object\"}}]";
 const read_use =
     \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_r","name":"read_file","input":{"path":"app.py"}}]}
 ;

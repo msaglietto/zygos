@@ -129,8 +129,8 @@ Decisions in that table:
   "Offered" means the tools a mission step can be handed: the base list
   (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`,
   `output_recall`, with function ids `zygos::tools::bash`,
-  `zygos::tools::read_file_numbered`, `zygos::tools::write_file`,
-  `zygos::tools::edit_file`, `zygos::tools::web_fetch`,
+  `zygos::files::read_file`, `zygos::files::write_file`,
+  `zygos::files::edit_file`, `zygos::tools::web_fetch`,
   `zygos::tools::web_search`, `zygos::output::recall`) plus every MCP tool's name and function id.
   The MCP names exist only after the MCP children have spawned and
   answered `tools/list`, which needs the kernel up. So this row refuses
@@ -139,11 +139,13 @@ Decisions in that table:
   store is not written (a resume's existing `mission.json` is left as it
   was). Consequences, accepted:
   - `read_file`, `write_file` and `edit_file` are offered to mission steps
-    (docs/specs/file-tools.md), so a rule naming them is accepted. An
-    existing `.policy` that does not list them (or `*`) denies them: add a
-    rule per tool. A rule naming the bench's bus id `zygos::tools::read_file`
-    refuses, since a mission is offered `zygos::tools::read_file_numbered`
-    under the name `read_file`; name the tool, not that id.
+    (docs/specs/file-tools.md), so a rule naming them, or `zygos::files::*`,
+    is accepted. They live in the `zygos::files::` namespace on purpose: a
+    pre-5.10 rule such as `zygos::tools::*` (allow) matches the bash id and
+    is accepted, but does not match the file tools, which stay denied until a
+    rule lists them (or `*`). A rule naming `zygos::tools::read_file` or
+    `zygos::tools::write_file` (the bench's ids, not offered in a mission)
+    refuses the boot: name the tool, not the id.
   - `zygos::mcp::*` refuses when the file has no `.mcp_servers`. The
     policy block is coupled to the MCP block it governs. A rule that can
     never match is a typo or a stale leftover, and either way the operator

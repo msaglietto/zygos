@@ -333,15 +333,19 @@ numbered, see "Numbered mission reads" below.)
   that the file lacks.
 - `head` and `tail` get no filter: the agent picked the window.
 - **Numbered mission reads.** A mission's `read_file` is the bus function
-  `zygos::tools::read_file_numbered` (docs/specs/file-tools.md): its payload is
+  `zygos::files::read_file` (docs/specs/file-tools.md): its payload is
   numbered lines, not the file's text. The seam treats it as a read (exact-slice
   elision, no ANSI strip, no blank-run collapse) but never as a lockfile: the
   collapse parses the file's own bytes and would misread the number prefixes,
-  so `selectRead` is not consulted for that id. The elision marker counts
-  reply lines (`[... zygos elided N of M lines (B bytes); read the missing
-  lines with offset and limit, or "raw":true for the whole reply ...]`) and
-  does not mention `write_file`; the kept lines carry their own file line
-  numbers. The bench function id `zygos::tools::read_file` is unchanged.
+  so `selectRead` is not consulted for that id. The elision marker reads
+  the file line numbers off the number prefixes at the cut: `[... zygos elided
+  lines 121-1920 (1800 lines, B bytes); read them with offset=121 limit=200,
+  or "raw":true for the whole reply ...]`, where `limit` is half the line
+  budget at most. Lines without a number prefix get a plain marker (`elided N
+  of M lines ...; read the missing lines with offset and limit ...`). It does
+  not mention `write_file`. A default mission read (300 lines and its note) is
+  inside the 400-line mission budget, so only an explicit large `limit` is
+  elided. The bench function id `zygos::tools::read_file` is unchanged.
 - `cat FILE` with exactly one operand and no flags shares the `read_file` path
   (same read table, same read-mode elision and marker). Like `read_file`, the
   read mode is gated on the bus function id (`zygos::tools::bash`), not the tool
