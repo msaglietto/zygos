@@ -433,12 +433,13 @@ const StepParts = struct {
     list: std.ArrayList(compact_mod.Part) = .empty,
 
     fn result(self: *StepParts, arena: std.mem.Allocator, tool_id: []const u8, content: []const u8, is_error: bool) error{OutOfMemory}!void {
-        // An error result is never rewritten, so its text is not kept (a
-        // tool's error code is freed right after this call).
+        // `eligible` alone keeps an error result whole, so the part holds the
+        // text like any other (copied: a tool's error code is freed right
+        // after this call).
         try self.list.append(arena, .{
             .raw = try toolResult(arena, tool_id, content, is_error),
             .tool_use_id = tool_id,
-            .content = if (is_error) "" else content,
+            .content = try arena.dupe(u8, content),
             .eligible = !is_error,
         });
     }
