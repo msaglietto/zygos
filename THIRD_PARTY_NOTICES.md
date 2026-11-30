@@ -44,3 +44,21 @@ file of that commit). Zygos made changes: the filters are compiled into a Zig
 table, matched by a small std-only regex engine, and guarded as described in
 `docs/specs/filter.md` S8.7. Nothing from rtk's `engine/` or `proxy/`
 directories (BUSL-1.1) was read or used.
+
+## rtk (gh, docker, kubectl filters and the log summary)
+
+`src/worker/filter/gh.zig`, `src/worker/filter/container.zig` and
+`src/worker/filter/logs.zig` port ideas and code from rtk
+(https://github.com/rtk-ai/rtk), commit
+`1c6fe07c82acff1ef703fc9b750a91776583c5e3`: `format_pr_checks`,
+`format_run_view` and `filter_markdown_body` from `src/cmds/git/gh_cmd.rs`, the
+container, compose and kubectl formatters from `src/cmds/cloud/container.rs`,
+and the log normalisation and severity buckets of `src/cmds/system/log_cmd.rs`.
+These parts of rtk are licensed under the Apache License, Version 2.0,
+Copyright 2026 RTK AI Labs (license text:
+https://www.apache.org/licenses/LICENSE-2.0 and the `LICENSE` file of that
+commit). Zygos made changes: the filters parse the default non-TTY output of
+the commands instead of the JSON rtk requests, are matched against column
+offsets taken from the header row, and are guarded as described in
+`docs/specs/filter.md` S8.8. Nothing from rtk's `engine/` or `proxy/`
+directories (BUSL-1.1) was read or used.

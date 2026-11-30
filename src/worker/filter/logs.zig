@@ -1,0 +1,355 @@
+//! Log summary filter (S8.8, docs/specs/filter.md).
+//!
+//! For `docker logs`, `docker compose logs` and `kubectl logs`. Ported in
+//! spirit from rtk's log analyser (https://github.com/rtk-ai/rtk, commit
+//! 1c6fe07c82acff1ef703fc9b750a91776583c5e3, `src/cmds/system/log_cmd.rs`,
+//! Apache-2.0; see THIRD_PARTY_NOTICES.md): normalise timestamps, UUIDs, hex
+//! and long numbers so repeated lines fold, bucket by severity, keep counts.
+//!
+//! Unlike rtk's, this summary is built so that nothing is dropped silently:
+//! every unique error line survives with its count (no top-N cap), warnings
+//! beyond the shown ones are counted, every other line is counted, the last
+//! lines are kept verbatim, and the marker says the output was summarised and
+//! that `raw:true` returns it whole. It is lossy by design, so it applies only
+//! to a log long enough to be worth it.
+
+const std = @import("std");
+const guard = @import("guard.zig");
+const longtail = @import("longtail.zig");
+
+/// Below this many lines the raw log is cheaper to read than the summary.
+pub const min_lines: usize = 100;
+/// Most distinct warnings shown, by count; the rest are counted.
+const max_warnings: usize = 10;
+/// Last lines of the log kept verbatim: the state the process ended in.
+const tail_lines: usize = 5;
+/// Longest line shown, in bytes; the full line is one `raw:true` away.
+const max_line: usize = 240;
+
+const Kind = enum { error_line, warn_line, other };
+
+const Group = struct {
+    /// First original line of the group, shown to the reader.
+    first: []const u8,
+    count: usize,
+};
+
+const Groups = std.StringArrayHashMapUnmanaged(Group);
+
+pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (guard.shouldSkip(text)) return null;
+    if (guard.countLines(text) < min_lines) return null;
+    // Structured logs (one JSON object per line) are data: folding them would
+    // hand back text no parser reads.
+    if (try longtail.parsesAsJson(arena, text)) return null;
+    if (firstLineIsJsonObject(text)) return null;
+
+    var errors: Groups = .empty;
+    var warnings: Groups = .empty;
+    var total: usize = 0;
+    var n_errors: usize = 0;
+    var n_warnings: usize = 0;
+    var n_other: usize = 0;
+
+    var it = guard.lines(text);
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        total += 1;
+        switch (classify(line)) {
+            .error_line => {
+                n_errors += 1;
+                try note(arena, &errors, line);
+            },
+            .warn_line => {
+                n_warnings += 1;
+                try note(arena, &warnings, line);
+            },
+            .other => n_other += 1,
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "Log summary: {d} lines, {d} errors ({d} unique), {d} warnings ({d} unique), {d} other\n", .{
+        total, n_errors, errors.count(), n_warnings, warnings.count(), n_other,
+    });
+
+    if (errors.count() > 0) {
+        try out.appendSlice(arena, "[errors]\n");
+        for (errors.values()) |g| try writeGroup(arena, &out, g);
+    }
+    if (warnings.count() > 0) {
+        try out.appendSlice(arena, "[warnings]\n");
+        const order = try arena.alloc(usize, warnings.count());
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, warnings.values(), moreFrequent);
+        const shown = @min(order.len, max_warnings);
+        for (order[0..shown]) |i| try writeGroup(arena, &out, warnings.values()[i]);
+        if (order.len > shown) {
+            var hidden: usize = 0;
+            for (order[shown..]) |i| hidden += warnings.values()[i].count;
+            try out.print(arena, "  ... {d} more distinct warnings ({d} lines) not shown\n", .{ order.len - shown, hidden });
+        }
+    }
+
+    try out.print(arena, "[last {d} lines]\n", .{@min(tail_lines, total)});
+    try writeLastLines(arena, &out, text);
+
+    try out.appendSlice(arena, try guard.marker(
+        arena,
+        "log summary: {d} lines summarised, repeats folded and {d} other lines left out; pass raw:true for the full log",
+        .{ total, n_other },
+    ));
+    try out.append(arena, '\n');
+    return guard.keepIfSmaller(text, out.items);
+}
+
+fn moreFrequent(groups: []const Group, a: usize, b: usize) bool {
+    if (groups[a].count != groups[b].count) return groups[a].count > groups[b].count;
+    return a < b;
+}
+
+fn firstLineIsJsonObject(text: []const u8) bool {
+    var it = guard.lines(text);
+    while (it.next()) |l| {
+        const t = std.mem.trim(u8, l, " \t\r");
+        if (t.len == 0) continue;
+        return t[0] == '{';
+    }
+    return false;
+}
+
+fn note(arena: std.mem.Allocator, groups: *Groups, line: []const u8) error{OutOfMemory}!void {
+    const key = try normalise(arena, line);
+    const slot = try groups.getOrPut(arena, key);
+    if (slot.found_existing) {
+        slot.value_ptr.count += 1;
+    } else {
+        slot.value_ptr.* = .{ .first = line, .count = 1 };
+    }
+}
+
+fn writeGroup(arena: std.mem.Allocator, out: *std.ArrayList(u8), g: Group) error{OutOfMemory}!void {
+    try out.print(arena, "  [\u{d7}{d}] {s}\n", .{ g.count, try shorten(arena, std.mem.trim(u8, g.first, " \t")) });
+}
+
+fn writeLastLines(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
+    var ring: [tail_lines][]const u8 = undefined;
+    var n: usize = 0;
+    var it = guard.lines(text);
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        ring[n % tail_lines] = line;
+        n += 1;
+    }
+    const count = @min(n, tail_lines);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const line = ring[(n - count + i) % tail_lines];
+        try out.print(arena, "  {s}\n", .{try shorten(arena, std.mem.trim(u8, line, " \t"))});
+    }
+}
+
+/// A line cut at `max_line` bytes on a UTF-8 boundary, with `...` appended.
+fn shorten(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
+    if (line.len <= max_line) return line;
+    var end = max_line;
+    while (end > 0 and (line[end] & 0xC0) == 0x80) end -= 1;
+    return std.fmt.allocPrint(arena, "{s}...", .{line[0..end]});
+}
+
+/// Severity of a line. The error bucket is wide on purpose: a line wrongly
+/// filed as an error is shown, a line wrongly left out is not.
+fn classify(line: []const u8) Kind {
+    inline for (.{ "error", "fatal", "panic", "critical", "alert", "emerg", "severe", "exception", "traceback", "fail" }) |w| {
+        if (std.ascii.indexOfIgnoreCase(line, w) != null) return .error_line;
+    }
+    inline for (.{ "warn", "notice", "deprecat" }) |w| {
+        if (std.ascii.indexOfIgnoreCase(line, w) != null) return .warn_line;
+    }
+    return .other;
+}
+
+/// The folding key: the line with the parts that vary per occurrence (a
+/// timestamp, a UUID, a hex value, a number of four or more digits) replaced.
+/// Short numbers stay, so `status 500` and `status 502` remain two lines.
+fn normalise(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < line.len) {
+        const prev_word = i > 0 and isWord(line[i - 1]);
+        if (!prev_word) {
+            if (timestampLen(line[i..])) |n| {
+                try out.appendSlice(arena, "<ts>");
+                i += n;
+                continue;
+            }
+            if (uuidLen(line[i..])) |n| {
+                try out.appendSlice(arena, "<uuid>");
+                i += n;
+                continue;
+            }
+            if (hexLen(line[i..])) |n| {
+                try out.appendSlice(arena, "<hex>");
+                i += n;
+                continue;
+            }
+            if (std.ascii.isDigit(line[i])) {
+                var j = i;
+                while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
+                if (j - i >= 4 and (j == line.len or !isWord(line[j]))) {
+                    try out.appendSlice(arena, "<n>");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        try out.append(arena, line[i]);
+        i += 1;
+    }
+    return std.mem.trim(u8, out.items, " \t");
+}
+
+fn isWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn digitsAt(s: []const u8, at: usize, n: usize) bool {
+    if (at + n > s.len) return false;
+    for (s[at .. at + n]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// `2026-11-30T12:34:56.789Z`, `2026/11/30 12:34:56,789`, `12:34:56.789`.
+fn timestampLen(s: []const u8) ?usize {
+    var i: usize = 0;
+    if (digitsAt(s, 0, 4) and s.len > 10 and (s[4] == '-' or s[4] == '/') and digitsAt(s, 5, 2) and
+        s[7] == s[4] and digitsAt(s, 8, 2) and (s[10] == 'T' or s[10] == ' '))
+    {
+        i = 11;
+    }
+    if (!(digitsAt(s, i, 2) and s.len > i + 7 and s[i + 2] == ':' and digitsAt(s, i + 3, 2) and s[i + 5] == ':' and digitsAt(s, i + 6, 2))) return null;
+    i += 8;
+    if (i < s.len and (s[i] == '.' or s[i] == ',')) {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    }
+    if (i < s.len and s[i] == 'Z') {
+        i += 1;
+    } else if (i + 6 <= s.len and (s[i] == '+' or s[i] == '-') and digitsAt(s, i + 1, 2) and s[i + 3] == ':' and digitsAt(s, i + 4, 2)) {
+        i += 6;
+    }
+    return i;
+}
+
+fn uuidLen(s: []const u8) ?usize {
+    if (s.len < 36) return null;
+    for (s[0..36], 0..) |c, k| {
+        const dash = k == 8 or k == 13 or k == 18 or k == 23;
+        if (dash) {
+            if (c != '-') return null;
+        } else if (!std.ascii.isHex(c)) return null;
+    }
+    return 36;
+}
+
+fn hexLen(s: []const u8) ?usize {
+    if (s.len < 3 or s[0] != '0' or s[1] != 'x' or !std.ascii.isHex(s[2])) return null;
+    var i: usize = 2;
+    while (i < s.len and std.ascii.isHex(s[i])) i += 1;
+    return i;
+}
+
+// ===========================================================================
+// Tests (S8.8)
+// ===========================================================================
+
+const testing = std.testing;
+
+fn build(arena: std.mem.Allocator, comptime head: []const u8, comptime n: usize, comptime line_fmt: []const u8) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(arena, head);
+    var i: usize = 0;
+    while (i < n) : (i += 1) try b.print(arena, line_fmt, .{ i, i * 7919 });
+    return b.items;
+}
+
+test "S8.8 logs: repeated errors fold into one counted line and info lines are counted" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 120, "2026-11-30T10:00:{d:0>2}Z INFO request {d} served in 12ms path=/health\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}2026-11-30T10:01:00Z ERROR db: connection refused (attempt 10001)\n2026-11-30T10:01:05Z ERROR db: connection refused (attempt 10002)\n2026-11-30T10:01:09Z WARN slow query 2300ms\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "Log summary: 123 lines, 2 errors (1 unique), 1 warnings (1 unique), 120 other") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[\u{d7}2] 2026-11-30T10:01:00Z ERROR db: connection refused (attempt 10001)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[\u{d7}1] 2026-11-30T10:01:09Z WARN slow query 2300ms") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "pass raw:true for the full log") != null);
+    try testing.expect(got.len < text.len);
+}
+
+test "S8.8 logs: every unique error survives, distinct short numbers stay distinct" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 150) : (i += 1) try b.print(a.allocator(), "2026-11-30T10:00:00Z INFO tick {d} heartbeat ok and quiet for now\n", .{i});
+    try b.appendSlice(a.allocator(), "ERROR upstream returned 500\nERROR upstream returned 502\nFATAL out of memory\n");
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "upstream returned 500") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "upstream returned 502") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "FATAL out of memory") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "3 errors (3 unique)") != null);
+}
+
+test "S8.8 logs: the last lines are kept verbatim" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 140, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}server listening on :8080\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "[last 5 lines]") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "  server listening on :8080\n") != null);
+}
+
+test "S8.8 logs: warnings beyond the shown ones are counted, not dropped" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 14) : (i += 1) try b.print(a.allocator(), "WARN distinct warning number {c} about thing {c}{c} here\n", .{ @as(u8, 'a') + @as(u8, @intCast(i)), @as(u8, 'a') + @as(u8, @intCast(i)), @as(u8, 'a') + @as(u8, @intCast(i)) });
+    i = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "INFO ok {d}\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "14 warnings (14 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "... 4 more distinct warnings (4 lines) not shown") != null);
+}
+
+test "S8.8 logs: a short log, JSON logs and a summary that is not smaller pass through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    // Below the line threshold.
+    const short = try build(a.allocator(), "", 40, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    try testing.expect((try run(a.allocator(), short)) == null);
+    // One JSON object per line.
+    const jl = try build(a.allocator(), "", 150, "{{\"level\":\"info\",\"n\":{d},\"m\":{d}}}\n");
+    try testing.expect((try run(a.allocator(), jl)) == null);
+    // One JSON array per line is data too, though it does not open with `{`.
+    const arrays = try build(a.allocator(), "", 150, "[{d},{d}]\n");
+    try testing.expect((try run(a.allocator(), arrays)) == null);
+    // Structured logs with a stray plain line still pass through on the first line.
+    const mixed = try std.fmt.allocPrint(a.allocator(), "{s}plain line\n", .{jl});
+    try testing.expect((try run(a.allocator(), mixed)) == null);
+    // A log that is all distinct errors cannot be summarised smaller.
+    const errs = try build(a.allocator(), "", 150, "ERROR distinct failure {d} reason {d}x\n");
+    try testing.expect((try run(a.allocator(), errs)) == null);
+}
+
+test "S8.8 logs: normalise folds timestamps, uuids, hex and long numbers only" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const x = try normalise(a.allocator(), "2026-11-30T10:00:01.123Z req 8a1b2c3d-0000-4000-8000-0123456789ab at 0xdeadbeef took 12345 ms code 502");
+    try testing.expectEqualStrings("<ts> req <uuid> at <hex> took <n> ms code 502", x);
+    const y = try normalise(a.allocator(), "12:34:56,789 worker7 retry 3");
+    try testing.expectEqualStrings("<ts> worker7 retry 3", y);
+}

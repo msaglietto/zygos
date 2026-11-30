@@ -157,7 +157,7 @@ fn countNonBlank(lines: []const []const u8) usize {
 
 /// True when the whole text is one JSON value, or every non-blank line is one
 /// (`jq -c`). Such output is data: cutting it would hand the model invalid JSON.
-fn parsesAsJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+pub fn parsesAsJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return false;
     if (try std.json.validate(arena, t)) return true;
@@ -273,6 +273,20 @@ pub fn select(command: []const u8) ?dispatch.Filter {
         if (hasTool(&e, word) and commandMatches(&e, command)) return filterFor(i);
     }
     return null;
+}
+
+/// True when `filter` is a table entry that judges each line on its own: it
+/// strips or keeps lines and cuts long ones, but has no short-circuit
+/// message, no empty-output message and no head, tail or line cap (S8.8). Such
+/// an entry stays correct on a prefix or suffix of the output.
+pub fn isLineOriented(filter: dispatch.Filter) bool {
+    inline for (&table.entries, 0..) |e, i| {
+        if (filter == filterFor(i)) {
+            return e.match_output.len == 0 and e.on_empty == null and e.head_lines == null and
+                e.tail_lines == null and e.max_lines == null;
+        }
+    }
+    return false;
 }
 
 /// argv[0] must be one of the entry's tool words exactly: `make.sh` and

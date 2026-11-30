@@ -458,7 +458,7 @@ pub const TrimWorker = struct {
         // failing command must never read as "ok (already installed)" or as an
         // empty-output success, and a capped prefix is not the whole output.
         const selection: ?dispatch.Selection = if (call.selection) |sel|
-            (if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
+            (if (sel.family.needsCleanWholeOutput() and (capped or !(call.harness_bash and call.exit_zero))) null else if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
         else
             null;
         const read_mode = call.read_mode and !capped;
@@ -487,7 +487,7 @@ pub const TrimWorker = struct {
         var text = raw;
         var did_filter = false;
         if (selection) |sel| {
-            if (try sel.filter(arena, text)) |filtered| {
+            if (try dispatch.run(arena, sel, text)) |filtered| {
                 text = filtered;
                 did_filter = true;
             }
@@ -2720,4 +2720,136 @@ test "S8.7: a multi-package brew install keeps what was installed next to an alr
     try testing.expect(std.mem.indexOf(u8, got, "Cellar/ripgrep/14.1.0") != null);
     try testing.expect(std.mem.indexOf(u8, got, "==> Caveats") != null);
     try testing.expect(std.mem.indexOf(u8, got, "ok (already installed)") == null);
+}
+
+// -- S8.8: gh, docker, kubectl and cut pipelines through the seam ------------
+
+fn bashEnvelopeOf(arena: std.mem.Allocator, exit_code: i32, text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"output\":{f}}}", .{ exit_code, json.fmt(text, .{}) });
+}
+
+fn checksText(arena: std.mem.Allocator) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try b.print(arena, "build-and-test (shard {d})\tpass\t2m{d:0>2}s\thttps://github.com/o/r/actions/runs/1/job/{d}\t\n", .{ i, i, 100 + i });
+    }
+    return b.items;
+}
+
+test "S8.8: a successful gh pr checks is summarised through the seam" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = try checksText(arena);
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, text), "bash", "zygos::tools::bash", "{\"command\":\"gh pr checks 42\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "CI Checks Summary:") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[ok] Passed: 12") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "\"exit_code\":0") != null);
+}
+
+test "S8.8: a failing gh, docker or kubectl command is never summarised" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = try checksText(arena);
+    // gh pr checks exits 1 when a check failed and 8 while one is pending.
+    for ([_]i32{ 1, 8 }) |code| {
+        const got = try seamCall(h, arena, try bashEnvelopeOf(arena, code, text), "bash", "zygos::tools::bash", "{\"command\":\"gh pr checks 42\"}");
+        try testing.expect(std.mem.indexOf(u8, got, "CI Checks Summary") == null);
+        try testing.expect(std.mem.indexOf(u8, got, "build-and-test (shard 11)") != null);
+    }
+    var logs_text: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 150) : (i += 1) try logs_text.print(arena, "2026-11-30T10:00:00Z INFO tick {d} heartbeat ok and quiet for now, nothing to see\n", .{i});
+    const failed = try seamCall(h, arena, try bashEnvelopeOf(arena, 1, logs_text.items), "bash", "zygos::tools::bash", "{\"command\":\"docker logs api\"}");
+    try testing.expect(std.mem.indexOf(u8, failed, "Log summary") == null);
+    const ok = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, logs_text.items), "bash", "zygos::tools::bash", "{\"command\":\"docker logs api\"}");
+    try testing.expect(std.mem.indexOf(u8, ok, "Log summary: 150 lines") != null);
+    try testing.expect(std.mem.indexOf(u8, ok, "raw:true") != null);
+}
+
+test "S8.8: the summarising families need the harness bash, a known exit status and the whole output" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = try checksText(arena);
+    const input = "{\"command\":\"gh pr checks 42\"}";
+    const mcp = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, text), "bash", "mcp::other::bash", input);
+    try testing.expect(std.mem.indexOf(u8, mcp, "CI Checks Summary") == null);
+    const bare = try seamCall(h, arena, text, "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, bare, "CI Checks Summary") == null);
+    const no_status = try seamCall(h, arena, try std.fmt.allocPrint(arena, "{{\"output\":{f}}}", .{json.fmt(text, .{})}), "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, no_status, "CI Checks Summary") == null);
+}
+
+test "S8.8: a grep piped to head is grouped and says its input was cut" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 40) : (i += 1) try b.print(arena, "src/worker/filter/dispatch.zig:{d}:    const found = selectCommand(cmd); // match {d}\n", .{ 100 + i, i });
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"grep -rn selectCommand src | head -40\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "input was cut by `head -n 40`") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "src/worker/filter/dispatch.zig") != null);
+}
+
+test "S8.8: a test run piped to tail is not summarised, so a cut log never reads as a pass" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 40) : (i += 1) try b.print(arena, "test result: ok. {d} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", .{i});
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"cargo test 2>&1 | tail -40\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "cut by") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "test result: ok. 39 passed") != null);
+}
+
+test "S8.8: docker compose up clears the cache and a repeated docker ps is deduplicated" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ps = "CONTAINER ID   IMAGE         COMMAND   CREATED       STATUS         PORTS     NAMES\n" ++
+        "3f2a9c1d8e77   repo/api:1    \"run\"     2 hours ago   Up 2 hours               api\n" ++
+        "a1b2c3d4e5f6   postgres:16   \"run\"     2 hours ago   Up 2 hours               db\n";
+    const env = try bashEnvelopeOf(arena, 0, ps);
+    const input = "{\"command\":\"docker ps\"}";
+    _ = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    const again = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, again, "unchanged") != null);
+    _ = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, "Container api  Started\n"), "bash", "zygos::tools::bash", "{\"command\":\"docker compose up -d\"}");
+    const after = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, after, "unchanged") == null);
 }
