@@ -38,7 +38,17 @@ pub const Parsed = struct {
     tools_json: []const u8,
     /// Raw message JSON texts in request order; the turn appends to it.
     transcript: std.ArrayList([]const u8),
+    /// History compression thresholds (docs/specs/turn.md): null = the
+    /// default in `compact.Config`. Callers leave them out; tests set small.
+    history_high_water: ?usize,
+    history_low_water: ?usize,
+    history_keep_steps: ?usize,
 };
+
+fn posInt(obj: json.ObjectMap, key: []const u8) ?usize {
+    const v = obj.get(key) orelse return null;
+    return if (v == .integer and v.integer > 0) @intCast(v.integer) else null;
+}
 
 pub fn parse(arena: std.mem.Allocator, request_json: []const u8) error{ OutOfMemory, MalformedRequest }!Parsed {
     const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch
@@ -93,6 +103,9 @@ pub fn parse(arena: std.mem.Allocator, request_json: []const u8) error{ OutOfMem
         .routes = routes,
         .tools_json = tools_json,
         .transcript = transcript,
+        .history_high_water = posInt(obj, "history_high_water"),
+        .history_low_water = posInt(obj, "history_low_water"),
+        .history_keep_steps = posInt(obj, "history_keep_steps"),
     };
 }
 
@@ -135,6 +148,23 @@ test "parse: full request resolves fields, routes and transcript seed" {
     try testing.expect(!p.routes.get("read").?.requires_approval);
     try testing.expectEqual(@as(usize, 1), p.transcript.items.len);
     try testing.expectEqualStrings("{\"role\":\"user\",\"content\":\"hi\"}", p.transcript.items[0]);
+}
+
+test "parse: history thresholds are optional and must be positive" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const set = try parse(arena,
+        \\{"provider_function":"p::f","history_high_water":9000,"history_low_water":4000,"history_keep_steps":2}
+    );
+    try testing.expectEqual(@as(?usize, 9000), set.history_high_water);
+    try testing.expectEqual(@as(?usize, 4000), set.history_low_water);
+    try testing.expectEqual(@as(?usize, 2), set.history_keep_steps);
+    const bad = try parse(arena,
+        \\{"provider_function":"p::f","history_high_water":0,"history_keep_steps":-1}
+    );
+    try testing.expectEqual(@as(?usize, null), bad.history_high_water);
+    try testing.expectEqual(@as(?usize, null), bad.history_keep_steps);
 }
 
 test "parse: wall_clock_ms is optional and must be positive" {

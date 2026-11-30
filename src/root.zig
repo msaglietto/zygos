@@ -18,6 +18,7 @@ pub const provider_openai = @import("net/provider_openai.zig");
 pub const provider_boot = @import("net/provider_boot.zig");
 pub const web_tools = @import("net/web_tools.zig");
 pub const provider_fake = @import("worker/provider_fake.zig");
+pub const context_limit = @import("worker/context_limit.zig");
 pub const turn = @import("worker/turn.zig");
 pub const trace = @import("worker/trace.zig");
 pub const trace_event = @import("worker/trace_event.zig");

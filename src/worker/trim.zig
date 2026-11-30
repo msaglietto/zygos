@@ -89,6 +89,7 @@ pub const TrimWorker = struct {
         try self.worker.registerFunction("zygos::output::compress", self, &handler);
         try self.worker.registerFunction("zygos::output::stats", self, &statsHandler);
         try self.worker.registerFunction("zygos::output::recall", self, &recallHandler);
+        try self.worker.registerFunction("zygos::output::stash", self, &stashHandler);
         return self;
     }
 
@@ -450,6 +451,25 @@ pub const TrimWorker = struct {
         const content = try recall_mod.render(arena, id, text, win);
         self.stats.recalled_bytes += content.len;
         return recallReply(arena, "content", content);
+    }
+
+    /// `zygos::output::stash` — the turn driver's history compression puts the
+    /// full text of an old tool result here before shortening it. Request
+    /// `{"content":<str>}`; reply `{"id":"r7"}`, or `{"error":<why>}` (recall
+    /// off, entry over the store's cap): the driver then leaves the result
+    /// whole, since a marker without a way back is worse than the bytes.
+    fn stashHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *TrimWorker = @ptrCast(@alignCast(ctx.?));
+        const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch return error.Failed;
+        if (root != .object) return error.Failed;
+        const content = strField(root.object, "content") orelse return error.Failed;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.recall_on) return recallReply(arena, "error", "output recall is off");
+        if (!recall_mod.Store.fits(content.len)) return recallReply(arena, "error", "output too large to keep");
+        const seq = (self.recall.put(self.gpa, content) catch return error.OutOfMemory) orelse
+            return recallReply(arena, "error", "output too large to keep");
+        return recallReply(arena, "id", try recall_mod.formatId(arena, seq));
     }
 
     fn recallReply(arena: std.mem.Allocator, key: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {

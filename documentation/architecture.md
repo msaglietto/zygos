@@ -31,6 +31,7 @@ There are no user accounts, sessions, or row-level policies. Identity is the OS 
 | Bash → process | shell string | `cwd` is the workspace. The command itself is not jailed. |
 | web_fetch / web_search → network | URL or query | `http`/`https` only (`validateUrl`); fetch screens the literal host, every resolved address, and every redirect hop, then dials the screened address. Explicit override. Search endpoint and key are operator config. |
 | Model → output_recall | id, offset, limit, grep | Reads the in-memory store of text the output trim shortened; no filesystem, process or network. Policy gates it by tool name; the reply skips the trim seam. |
+| Turn → recall store (`zygos::output::stash`) | full text of an old tool result | In-memory only, same limits as the trim's entries; answers only while recall is on, so a turn without `output_recall` never shortens its history. |
 | MCP child → bus | JSON-RPC tools | Operator argv from `zygos.zon`. Spawn failure refuses boot. |
 | Mission → vault | notes under `ZYGOS_VAULT_ROOT` | Checkpoint before write; checkpoint failure refuses the run. |
 | Cron → CLI | a local command | Same binary, stdin from `/dev/null`. Approvals time out and deny. |

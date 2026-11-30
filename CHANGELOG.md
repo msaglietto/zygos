@@ -6,6 +6,15 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [5.10.0] - 2026-11-30
+
+### Added
+
+- History compression in a long turn. Every model step re-sends the whole conversation, so old tool results dominate the input bill, and a conversation that outgrows the model is refused by the provider. When the conversation crosses 400 KiB (about 100k tokens), the oldest tool results are replaced by their first 10 and last 10 lines (or first and last 1 KiB for text with few lines) and a marker, `[... zygos: older output removed (48112 bytes in all). Use output_recall id=r7 to read it again ...]`, until it is under 200 KiB. This happens in one jump, not a little on every step, and a shortened result is never changed again, so the provider's cached prefix stays valid between jumps. Never shortened: the system prompt, the task, assistant messages, tool calls, error results, results under 2 KiB, and the results of the last 3 steps. A tool's `{"exit_code":..,"output":".."}` reply keeps its shape; only the text inside is cut, and `output_recall` returns that text with its real line numbers. A result the output trim already shortened keeps its id; others are stored under a new one. It happens only where the model has `output_recall`: in a mission whose policy allows it. `zygos task run` and a mission without `output_recall` keep the whole history. No model is involved. `read_file` results are shortened like any other (recall brings them back).
+- A provider that refuses a request as too long (HTTP 413, or 400 with Anthropic's `prompt is too long` / `request_too_large`, OpenAI's `context_length_exceeded` / `maximum context length`) no longer ends the run as a generic API error. The turn shortens every eligible old result at once (all but the last 3 steps), then sends the same step again, once. A second refusal, or nothing left to shorten, stops the turn with `context_too_long`. The refused call is not a step and does not move the router to the next model.
+- New bus function `zygos::output::stash` on the trim worker, used by the turn to store a result's full text before shortening it. It answers only while recall is on.
+- Optional turn request fields `history_high_water`, `history_low_water` and `history_keep_steps` (bytes, bytes, steps) set the thresholds; callers leave them out.
+
 ## [5.9.0] - 2026-11-30
 
 ### Added
