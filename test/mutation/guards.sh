@@ -339,7 +339,7 @@ mutate "dispatch: kubectl get -L adds columns and bypasses the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"ow\"|"
 
 mutate "turn: an output_recall reply bypasses the trim seam" "$U" \
-  "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return arena\.dupe\(u8, out\);\n||"
+  "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return \.\{ \.text = try arena\.dupe\(u8, out\) \};\n||"
 
 mutate "trim: recall is off until a mission turns it on" "$T" \
   "s|if \\(!self\\.recall_on or !recall_mod|if (false or !recall_mod|"
