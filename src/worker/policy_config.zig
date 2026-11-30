@@ -352,7 +352,7 @@ test "absent policy yields today's seed" {
 }
 
 test "file tools live outside zygos::tools::*: an older prefix rule cannot allow them" {
-    // A pre-5.10 policy that allows the whole `zygos::tools::*` namespace (and
+    // A pre-6.3 policy that allows the whole `zygos::tools::*` namespace (and
     // denies bash) must not start allowing the mission file tools.
     const old_rules = [_]policy.Rule{
         .{ .tool = "bash", .verdict = .deny },

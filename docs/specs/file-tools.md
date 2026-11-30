@@ -1,6 +1,6 @@
 # File tools: `read_file`, `write_file`, `edit_file`
 
-Status: implemented (5.10.0). Owner: `src/worker/tools_ops.zig` (pure
+Status: implemented (6.3.0). Owner: `src/worker/tools_ops.zig` (pure
 operations), `src/worker/tools.zig` (bus handlers), `src/worker/mission/start.zig`
 (the tool list a mission step is handed), `src/worker/policy_config.zig`
 (`base_offered`).
@@ -115,7 +115,7 @@ The absent-config seed allows all three (they are in `base_offered`, so the
 seed and the offered list cannot drift). An existing `.policy` replaces the
 seed and denies anything it does not list: add a rule for each of `read_file`,
 `write_file` and `edit_file`, or `*`, or `zygos::files::*`; `zygos::tools::*`
-does not match them. This is in the 5.10.0 CHANGELOG entry.
+does not match them. This is in the 6.3.0 CHANGELOG entry.
 
 ## Tests
 
