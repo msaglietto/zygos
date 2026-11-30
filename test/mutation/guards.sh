@@ -823,10 +823,10 @@ mutate "pace: the sixth run stops the turn" "$P" \
   "s#return run >= stop_at;#return run > stop_at;#"
 
 mutate "pace: a reply without calls ends a run" "$P" \
-  "s#if \\(sig\\.calls == 0\\) \\{\\n            self\\.run = 0;#if (sig.calls == 0) {\\n            self.run = self.run;#"
+  "s#if \\(sig\\.calls == 0 or sig\\.broken\\) \\{#if (sig.broken) {#"
 
 mutate "turn: each call joins the step's identity" "$U" \
-  "s#results\\.sig\\.call\\(tool_name, try rawJson\\(arena, input\\)\\);##"
+  "s#results\\.sig\\.call\\(tool_name, input_json\\);##"
 
 mutate "turn: six equal steps end the turn" "$U" \
   "s#if \\(pace_mod\\.Pace\\.shouldStop\\(run\\)\\) repeat_stop = true;##"
