@@ -22,7 +22,7 @@ pub const StreamOptions = struct {
     messages_json: []const u8,
     /// Raw JSON array text of Anthropic-shaped tool definitions ("[]" = none).
     tools_json: []const u8 = "[]",
-    max_tokens: u32 = 1024,
+    max_tokens: u32,
     temperature: ?f64 = null,
     base_url: []const u8 = "https://api.anthropic.com",
     anthropic_version: []const u8 = "2023-06-01",
@@ -248,14 +248,17 @@ fn renderMessage(gpa: std.mem.Allocator, msg: assembler_mod.Message) error{OutOf
         blocks.appendSlice(gpa, rendered) catch return error.OutOfMemory;
     }
 
+    const extras = try assembler_mod.renderExtras(gpa, msg);
+    defer gpa.free(extras);
     return std.fmt.allocPrint(gpa,
-        \\{{"id":{f},"model":{f},"stop_reason":"{t}","usage":{f},"content":[{s}]}}
+        \\{{"id":{f},"model":{f},"stop_reason":"{t}","usage":{f},"content":[{s}]{s}}}
     , .{
         json.fmt(msg.id, .{}),
         json.fmt(msg.model, .{}),
         msg.stop_reason,
         json.fmt(msg.usage, .{ .emit_null_optional_fields = false }),
         blocks.items,
+        extras,
     });
 }
 
@@ -270,12 +273,14 @@ test "streamMessages distinguishes URL and request setup failures without networ
         .api_key = "offline-fixture",
         .model = "fixture",
         .messages_json = "[]",
+        .max_tokens = 64,
         .base_url = "invalid url",
     }, null));
     try testing.expectError(error.HttpRequestFailed, streamMessages(testing.allocator, .failing, .{
         .api_key = "offline-fixture",
         .model = "fixture",
         .messages_json = "[]",
+        .max_tokens = 64,
         .base_url = "ftp://fixture.invalid",
     }, null));
 }
@@ -566,16 +571,16 @@ test "cut-off and malformed tool input stop on the task bus with usage and trace
     const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const root = std.mem.span(C.realpath(rel, &root_buf) orelse return error.RealpathFailed);
 
-    const Case = struct { stop: []const u8, start: []const u8, fragments: []const []const u8, want: []const u8, turn: []const u8 };
+    const Case = struct { stop: []const u8, start: []const u8, fragments: []const []const u8, want: []const u8, turn: []const u8, blocks: usize };
     const cases = [_]Case{
         // Output limit inside the arguments.
-        .{ .stop = "max_tokens", .start = "{}", .fragments = &.{ "{\"command\":", "\"touch should-not-exist" }, .want = "max_tokens", .turn = "max_tokens" },
+        .{ .stop = "max_tokens", .start = "{}", .fragments = &.{ "{\"command\":", "\"touch should-not-exist" }, .want = "max_tokens", .turn = "max_steps", .blocks = 0 },
         // The same partial input reported as a tool call.
-        .{ .stop = "tool_use", .start = "{}", .fragments = &.{"{\"command\":\"touch should-not-exist"}, .want = "unknown", .turn = "failed" },
+        .{ .stop = "tool_use", .start = "{}", .fragments = &.{"{\"command\":\"touch should-not-exist"}, .want = "tool_use", .turn = "max_steps", .blocks = 1 },
         // Whitespace replaces a dispatchable start input.
-        .{ .stop = "tool_use", .start = "{\"command\":\"touch should-not-exist\"}", .fragments = &.{" "}, .want = "unknown", .turn = "failed" },
+        .{ .stop = "tool_use", .start = "{\"command\":\"touch should-not-exist\"}", .fragments = &.{" "}, .want = "tool_use", .turn = "max_steps", .blocks = 1 },
         // Valid JSON that is not an argument object.
-        .{ .stop = "tool_use", .start = "{}", .fragments = &.{"[\"touch should-not-exist\"]"}, .want = "unknown", .turn = "failed" },
+        .{ .stop = "tool_use", .start = "{}", .fragments = &.{"[\"touch should-not-exist\"]"}, .want = "tool_use", .turn = "max_steps", .blocks = 1 },
     };
     for (cases, 0..) |case, n| {
         var stream: std.ArrayList(u8) = .empty;
@@ -602,7 +607,7 @@ test "cut-off and malformed tool input stop on the task bus with usage and trace
         var parsed = try json.parseFromSlice(json.Value, testing.allocator, terminal, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings(case.want, parsed.value.object.get("stop_reason").?.string);
-        try testing.expectEqual(@as(usize, 0), parsed.value.object.get("content").?.array.items.len);
+        try testing.expectEqual(case.blocks, parsed.value.object.get("content").?.array.items.len);
 
         const events = try std.fmt.allocPrint(testing.allocator, "{s}/events-{d}.jsonl", .{ root, n });
         defer testing.allocator.free(events);

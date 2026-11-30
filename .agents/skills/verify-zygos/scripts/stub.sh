@@ -53,6 +53,7 @@ type     = "openai_compatible"
 key      = "stub-key"
 endpoint = "http://127.0.0.1:$PORT/v1"
 model    = "stub-model-a"
+max_tokens = 1024
 
 [[providers]]
 name     = "Stub Two"
@@ -60,6 +61,7 @@ type     = "openai_compatible"
 key      = "stub-key"
 endpoint = "http://127.0.0.1:$PORT/v1"
 model    = "stub-model-b"
+max_tokens = 1024
 EOF
 
 cat > "$S/zygos.zon" <<'EOF'

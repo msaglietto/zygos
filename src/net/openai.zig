@@ -25,7 +25,7 @@ pub const StreamOptions = struct {
     messages_json: []const u8,
     /// Raw JSON array text of NEUTRAL-shaped tool definitions ("[]" = none).
     tools_json: []const u8 = "[]",
-    max_tokens: u32 = 1024,
+    max_tokens: u32,
     /// Base URL including the version segment (e.g. `…/v1` or Gemini's
     /// `…/v1beta/openai`). `chatUrl` appends only `/chat/completions`.
     base_url: []const u8 = "https://api.openai.com/v1",
@@ -320,14 +320,17 @@ fn renderMessage(gpa: std.mem.Allocator, msg: assembler_mod.Message) error{OutOf
         blocks.appendSlice(gpa, rendered) catch return error.OutOfMemory;
     }
 
+    const extras = try assembler_mod.renderExtras(gpa, msg);
+    defer gpa.free(extras);
     return std.fmt.allocPrint(gpa,
-        \\{{"id":{f},"model":{f},"stop_reason":"{t}","usage":{f},"content":[{s}]}}
+        \\{{"id":{f},"model":{f},"stop_reason":"{t}","usage":{f},"content":[{s}]{s}}}
     , .{
         json.fmt(msg.id, .{}),
         json.fmt(msg.model, .{}),
         msg.stop_reason,
         json.fmt(msg.usage, .{ .emit_null_optional_fields = false }),
         blocks.items,
+        extras,
     });
 }
 
@@ -367,12 +370,14 @@ test "streamChat distinguishes URL and request setup failures without network" {
         .api_key = "offline-fixture",
         .model = "fixture",
         .messages_json = "[]",
+        .max_tokens = 64,
         .base_url = "invalid url",
     }, null));
     try testing.expectError(error.HttpRequestFailed, streamChat(testing.allocator, .failing, .{
         .api_key = "offline-fixture",
         .model = "fixture",
         .messages_json = "[]",
+        .max_tokens = 64,
         .base_url = "ftp://fixture.invalid",
     }, null));
 }
@@ -407,6 +412,7 @@ const DnsFailureFixture = struct {
             .api_key = "offline-fixture",
             .model = "fixture",
             .messages_json = "[]",
+            .max_tokens = 64,
             .base_url = "http://fixture.invalid",
         }, null);
     }
@@ -667,8 +673,8 @@ test "incomplete tool completion stops on the task bus and preserves usage" {
         var parsed = try json.parseFromSlice(json.Value, testing.allocator, terminal, .{});
         defer parsed.deinit();
         const limited = std.mem.eql(u8, finish, "length");
-        try testing.expectEqualStrings(if (limited) "max_tokens" else "unknown", parsed.value.object.get("stop_reason").?.string);
-        try testing.expectEqual(@as(usize, 0), parsed.value.object.get("content").?.array.items.len);
+        try testing.expectEqualStrings(if (limited) "max_tokens" else "tool_use", parsed.value.object.get("stop_reason").?.string);
+        try testing.expectEqual(@as(usize, if (limited) 0 else 1), parsed.value.object.get("content").?.array.items.len);
         const script = [_][]const u8{terminal};
         const result = try task.run(testing.allocator, .{
             .workspace = root,
@@ -690,7 +696,9 @@ test "incomplete tool completion stops on the task bus and preserves usage" {
         try testing.expectEqual(@as(?u64, 7296), record.cache_read_tokens);
         try testing.expectEqual(@as(u64, 0), record.trim.?.calls);
         const turn = try json.parseFromSliceLeaky(json.Value, arena.allocator(), result.turn_json, .{});
-        try testing.expectEqualStrings(if (limited) "max_tokens" else "failed", turn.object.get("stop").?.string);
+        // One step is allowed: a cut reply is answered and the turn goes on, so the
+        // cap is what ends it. The call itself never runs (checked below).
+        try testing.expectEqualStrings("max_steps", turn.object.get("stop").?.string);
         try testing.expectError(error.NotFound, ops.readFile(testing.allocator, ops.Workspace.init(root), "should-not-exist"));
     }
 }

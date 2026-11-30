@@ -23,6 +23,7 @@ pub const StopReason = core.StopReason;
 pub const Block = core.Block;
 pub const Usage = core.Usage;
 pub const Message = core.Message;
+pub const renderExtras = core.renderExtras;
 
 const ToolAcc = struct {
     id: std.ArrayList(u8) = .empty,
@@ -45,6 +46,8 @@ pub const Assembler = struct {
     done: bool = false,
     delta_buf: std.ArrayList(u8) = .empty,
     materialized: ?[]Block = null,
+    /// Tool calls removed because the reply was cut off (see `Message`).
+    dropped: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator) Assembler {
         return .{ .gpa = gpa };
@@ -156,13 +159,19 @@ pub const Assembler = struct {
     pub fn message(self: *Assembler) AssembleError!Message {
         if (!self.done) return error.Incomplete;
         if (self.materialized == null) {
-            // A length-limited completion cannot dispatch partial tool input.
-            // The net renderer embeds input_json, so validate before the bus.
-            var tool_count: usize = if (self.stop_reason == .max_tokens) 0 else self.tools.items.len;
-            validate: for (self.tools.items[0..tool_count]) |*t| {
+            // A length-limited completion cannot dispatch partial tool input:
+            // its tool calls are dropped (and counted, so the turn can say
+            // so). Any other call whose arguments are not a JSON object stays,
+            // flagged invalid with `{}` as its input: the turn driver answers
+            // it with an error result instead of running it. The net renderer
+            // embeds input_json, so validate before the bus.
+            const tool_count: usize = if (self.stop_reason == .max_tokens) 0 else self.tools.items.len;
+            if (self.stop_reason == .max_tokens) self.dropped = self.tools.items.len;
+            const valids = try self.gpa.alloc(bool, tool_count);
+            defer self.gpa.free(valids);
+            for (self.tools.items[0..tool_count], valids) |*t, *ok| {
                 canonicalizeDuplicateKeys(self.gpa, &t.args);
-                if (t.args.items.len == 0) continue;
-                const valid = parsed: {
+                ok.* = t.args.items.len == 0 or parsed: {
                     var value = json.parseFromSlice(json.Value, self.gpa, t.args.items, .{}) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         break :parsed false;
@@ -170,12 +179,7 @@ pub const Assembler = struct {
                     defer value.deinit();
                     break :parsed value.value == .object;
                 };
-                if (!valid) {
-                    std.log.scoped(.openai_assembler).warn("invalid tool arguments; stopped without dispatch", .{});
-                    self.stop_reason = .unknown;
-                    tool_count = 0;
-                    break :validate;
-                }
+                if (!ok.*) std.log.scoped(.openai_assembler).warn("invalid tool arguments; answered with an error, not dispatched", .{});
             }
             const has_text = self.text.items.len > 0;
             const out = try self.gpa.alloc(Block, tool_count + @intFromBool(has_text));
@@ -184,11 +188,12 @@ pub const Assembler = struct {
                 out[i] = .{ .text = self.text.items };
                 i += 1;
             }
-            for (self.tools.items[0..tool_count]) |t| {
+            for (self.tools.items[0..tool_count], valids) |t, ok| {
                 out[i] = .{ .tool_use = .{
                     .id = t.id.items,
                     .name = t.name.items,
-                    .input_json = t.args.items,
+                    .input_json = if (ok) t.args.items else "{}",
+                    .invalid = !ok,
                 } };
                 i += 1;
             }
@@ -200,6 +205,7 @@ pub const Assembler = struct {
             .stop_reason = self.stop_reason,
             .usage = self.usage,
             .content = self.materialized.?,
+            .dropped_tool_calls = self.dropped,
         };
     }
 };
@@ -537,6 +543,37 @@ test "two parallel tool_calls stay separate and ordered by index" {
     try testing.expectEqualStrings("read", msg.content[0].tool_use.name);
     try testing.expectEqualStrings("call_b", msg.content[1].tool_use.id);
     try testing.expectEqualStrings("{\"command\":\"id\"}", msg.content[1].tool_use.input_json);
+}
+
+test "invalid tool arguments are flagged, not dispatched and not dropped; a length cut drops and counts" {
+    // finish_reason tool_calls with half an object: the call stays, flagged.
+    {
+        var a = Assembler.init(testing.allocator);
+        defer a.deinit();
+        _ = try a.onEvent(
+            \\{"id":"c","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"command\":\"ls"}}]},"finish_reason":"tool_calls"}]}
+        );
+        _ = try a.onEvent("[DONE]");
+        const msg = try a.message();
+        try testing.expectEqual(StopReason.tool_use, msg.stop_reason);
+        try testing.expectEqual(@as(usize, 1), msg.content.len);
+        try testing.expect(msg.content[0].tool_use.invalid);
+        try testing.expectEqualStrings("{}", msg.content[0].tool_use.input_json);
+        try testing.expectEqual(@as(usize, 0), msg.dropped_tool_calls);
+    }
+    // finish_reason length: the same half call is dropped and counted.
+    {
+        var a = Assembler.init(testing.allocator);
+        defer a.deinit();
+        _ = try a.onEvent(
+            \\{"id":"c","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\"command\":\"ls"}}]},"finish_reason":"length"}]}
+        );
+        _ = try a.onEvent("[DONE]");
+        const msg = try a.message();
+        try testing.expectEqual(StopReason.max_tokens, msg.stop_reason);
+        try testing.expectEqual(@as(usize, 0), msg.content.len);
+        try testing.expectEqual(@as(usize, 1), msg.dropped_tool_calls);
+    }
 }
 
 test "finish_reason mapping: length is max_tokens, novelty is unknown" {

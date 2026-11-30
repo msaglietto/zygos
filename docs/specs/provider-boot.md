@@ -46,8 +46,10 @@ never boots, and never fails mid-mission.
   worker/function name plus optional default `model`/`max_tokens`/`temperature`.
   The existing `start()` keeps its signature and behavior (legacy fixed name,
   no defaults) as a thin wrapper. Handler: `model` = request's `model` else
-  the default (neither ⇒ `error.Failed`, as today); `max_tokens`/`temperature`
-  likewise. Extract the merge as a pure helper so tests never reach the
+  the default (neither ⇒ `error.Failed`, as today); `max_tokens` likewise
+  (neither ⇒ `error.Failed`: there is no silent default; the catalog parser
+  already refuses a row without it, so this only guards a direct caller);
+  `temperature` likewise but optional. Extract the merge as a pure helper so tests never reach the
   network.
 - `net/openai.zig`: `StreamOptions.base_url` now *includes* the version
   segment (default `https://api.openai.com/v1`) and the client appends only

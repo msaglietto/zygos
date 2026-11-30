@@ -37,7 +37,7 @@ Integer knobs go through `mission_boot.envInt`. A missing variable uses the defa
 
 | Path | Contents | Risk |
 |---|---|---|
-| `$HOME/.agents/providers.toml` | endpoints, models, `key_env`, optional inline `key` | Inline keys are secrets at rest. Never commit. |
+| `$HOME/.agents/providers.toml` | endpoints, models, `max_tokens` (required per row), `key_env`, optional inline `key` | Inline keys are secrets at rest. Never commit. |
 | `<planning>/events.jsonl` | tool name, input, clipped output, provider/model | Can contain page text and command output. Not a place for API keys by design; nothing strips them if a tool prints one. |
 | `<planning>/` artifacts | MISSION, PLAN, VERIFY, state | Mission content. |
 | `ZYGOS_VAULT_ROOT` | notes, `.zygos-shadow` git | Operator knowledge base. |

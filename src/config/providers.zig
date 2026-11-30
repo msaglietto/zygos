@@ -14,6 +14,14 @@ pub const Error = error{ OutOfMemory, ParseToml, InvalidCatalog };
 pub const Diag = struct {
     line: usize = 0,
     message: []const u8 = "",
+    /// The offending provider row's `name` (truncated to fit), copied because
+    /// the parse arena is gone by the time the caller reads this.
+    row_buf: [96]u8 = undefined,
+    row_len: u8 = 0,
+
+    pub fn row(self: *const Diag) []const u8 {
+        return self.row_buf[0..self.row_len];
+    }
 };
 
 pub const ProviderKind = enum { openai_compatible, anthropic_compatible, google, ollama };
@@ -357,12 +365,19 @@ fn validateProviders(arena: std.mem.Allocator, builds: []const ProviderBuild, di
             return fail(diag, b.line, "unknown provider 'type'", error.InvalidCatalog);
         if ((kind == .openai_compatible or kind == .anthropic_compatible or kind == .ollama) and b.endpoint == null)
             return fail(diag, b.line, "provider missing 'endpoint'", error.InvalidCatalog);
-        if (b.max_tokens) |mt| {
-            if (mt < 1) return fail(diag, b.line, "'max_tokens' must be >= 1", error.InvalidCatalog);
-            // Provider.max_tokens is u32; @intCast must stay in range.
-            if (mt > std.math.maxInt(u32))
-                return fail(diag, b.line, "'max_tokens' must be <= 4294967295", error.InvalidCatalog);
-        }
+        // No silent default: a reply limit nobody chose cut replies off at 1024.
+        const mt = b.max_tokens orelse {
+            const e = fail(diag, b.line, "provider missing 'max_tokens' (add max_tokens = N to this row)", error.InvalidCatalog);
+            if (diag) |d| {
+                d.row_len = @intCast(@min(name.len, d.row_buf.len));
+                @memcpy(d.row_buf[0..d.row_len], name[0..d.row_len]);
+            }
+            return e;
+        };
+        if (mt < 1) return fail(diag, b.line, "'max_tokens' must be >= 1", error.InvalidCatalog);
+        // Provider.max_tokens is u32; @intCast must stay in range.
+        if (mt > std.math.maxInt(u32))
+            return fail(diag, b.line, "'max_tokens' must be <= 4294967295", error.InvalidCatalog);
         if (b.temperature) |temp| if (temp < 0 or temp > 2)
             return fail(diag, b.line, "'temperature' must be in [0, 2]", error.InvalidCatalog);
         providers[i] = .{
@@ -372,7 +387,7 @@ fn validateProviders(arena: std.mem.Allocator, builds: []const ProviderBuild, di
             .key_env = b.key_env,
             .key = b.key,
             .endpoint = b.endpoint,
-            .max_tokens = if (b.max_tokens) |mt| @intCast(mt) else null,
+            .max_tokens = @intCast(mt),
             .temperature = b.temperature,
         };
         slugs[i] = try slug(arena, name);
@@ -564,6 +579,7 @@ test "parse: unknown keys and unknown array-of-table sections skipped" {
         \\name = "A"
         \\type = "google"
         \\model = "m"
+        \\max_tokens = 1
         \\future_knob = "ignored"
     ;
     var cat = try Catalog.parse(t.allocator, text, null);
@@ -578,6 +594,7 @@ test "parse: string escapes decoded; unsupported escape is ParseToml with line" 
         \\name = "A\"B\\C\nD\tE"
         \\type = "google"
         \\model = "m"
+        \\max_tokens = 1
     ;
     var cat = try Catalog.parse(t.allocator, good, null);
     defer cat.deinit();
@@ -588,6 +605,7 @@ test "parse: string escapes decoded; unsupported escape is ParseToml with line" 
         \\name = "bad\qescape"
         \\type = "google"
         \\model = "m"
+        \\max_tokens = 1
     ;
     var diag: Diag = .{};
     try t.expectError(error.ParseToml, Catalog.parse(t.allocator, bad, &diag));
@@ -617,13 +635,13 @@ test "parse: malformed input is ParseToml, no leaks" {
 }
 
 test "validate: missing name/type/model is InvalidCatalog, diag names the field" {
-    const missing_name = "[[providers]]\ntype = \"google\"\nmodel = \"m\"";
+    const missing_name = "[[providers]]\ntype = \"google\"\nmodel = \"m\"\nmax_tokens = 1";
     var diag: Diag = .{};
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, missing_name, &diag));
     try t.expectEqualStrings("provider missing 'name'", diag.message);
     try t.expectEqual(@as(usize, 1), diag.line); // entry header line
 
-    const missing_type = "[[providers]]\nname = \"a\"\nmodel = \"m\"";
+    const missing_type = "[[providers]]\nname = \"a\"\nmodel = \"m\"\nmax_tokens = 1";
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, missing_type, &diag));
     try t.expectEqualStrings("provider missing 'type'", diag.message);
 
@@ -633,40 +651,49 @@ test "validate: missing name/type/model is InvalidCatalog, diag names the field"
 }
 
 test "validate: openai_compatible, anthropic_compatible or ollama without endpoint is InvalidCatalog" {
-    const oa = "[[providers]]\nname = \"a\"\ntype = \"openai_compatible\"\nmodel = \"m\"";
+    const oa = "[[providers]]\nname = \"a\"\ntype = \"openai_compatible\"\nmodel = \"m\"\nmax_tokens = 1";
     var diag: Diag = .{};
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, oa, &diag));
     try t.expectEqualStrings("provider missing 'endpoint'", diag.message);
 
-    const an = "[[providers]]\nname = \"a\"\ntype = \"anthropic_compatible\"\nmodel = \"m\"";
+    const an = "[[providers]]\nname = \"a\"\ntype = \"anthropic_compatible\"\nmodel = \"m\"\nmax_tokens = 1";
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, an, &diag));
     try t.expectEqualStrings("provider missing 'endpoint'", diag.message);
 
-    const ol = "[[providers]]\nname = \"a\"\ntype = \"ollama\"\nmodel = \"m\"";
+    const ol = "[[providers]]\nname = \"a\"\ntype = \"ollama\"\nmodel = \"m\"\nmax_tokens = 1";
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, ol, &diag));
     try t.expectEqualStrings("provider missing 'endpoint'", diag.message);
 
     // google needs no endpoint
-    const g = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"";
+    const g = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\nmax_tokens = 1";
     var cat = try Catalog.parse(t.allocator, g, null);
     defer cat.deinit();
     try t.expectEqual(@as(usize, 1), cat.providers.len);
 }
 
 test "validate: unknown type enum is InvalidCatalog" {
-    const text = "[[providers]]\nname = \"a\"\ntype = \"anthropic\"\nmodel = \"m\"";
+    const text = "[[providers]]\nname = \"a\"\ntype = \"anthropic\"\nmodel = \"m\"\nmax_tokens = 1";
     var diag: Diag = .{};
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, text, &diag));
     try t.expectEqualStrings("unknown provider 'type'", diag.message);
 }
 
+test "validate: a provider row without max_tokens is refused and names the row" {
+    var diag: Diag = .{};
+    const text = "[[providers]]\nname = \"No Limit\"\ntype = \"google\"\nmodel = \"m\"";
+    try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, text, &diag));
+    try t.expectEqualStrings("No Limit", diag.row());
+    try t.expectEqual(@as(usize, 1), diag.line);
+    try t.expect(std.mem.indexOf(u8, diag.message, "max_tokens") != null);
+}
+
 test "validate: temperature out of [0,2] or max_tokens < 1 is InvalidCatalog" {
-    const hot = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\ntemperature = 2.1";
+    const hot = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\nmax_tokens = 1\ntemperature = 2.1";
     var diag: Diag = .{};
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, hot, &diag));
     try t.expectEqualStrings("'temperature' must be in [0, 2]", diag.message);
 
-    const cold = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\ntemperature = -1";
+    const cold = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\nmax_tokens = 1\ntemperature = -1";
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, cold, &diag));
 
     const zero = "[[providers]]\nname = \"a\"\ntype = \"google\"\nmodel = \"m\"\nmax_tokens = 0";
@@ -686,25 +713,29 @@ test "validate: duplicate provider name and slug-colliding names are InvalidCata
         \\name = "A"
         \\type = "google"
         \\model = "m"
+        \\max_tokens = 1
         \\[[providers]]
         \\name = "A"
         \\type = "google"
         \\model = "m2"
+        \\max_tokens = 1
     ;
     var diag: Diag = .{};
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, dup_name, &diag));
     try t.expectEqualStrings("duplicate provider 'name'", diag.message);
-    try t.expectEqual(@as(usize, 5), diag.line); // second entry's header
+    try t.expectEqual(@as(usize, 6), diag.line); // second entry's header
 
     const dup_slug =
         \\[[providers]]
         \\name = "GLM 5.2"
         \\type = "google"
         \\model = "m"
+        \\max_tokens = 1
         \\[[providers]]
         \\name = "glm 5-2"
         \\type = "google"
         \\model = "m2"
+        \\max_tokens = 1
     ;
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, dup_slug, &diag));
     try t.expectEqualStrings("duplicate provider slug", diag.message);
@@ -754,12 +785,14 @@ test "functionForModel maps the approved pilot model and refuses the rest" {
         \\name = "GLM Flash"
         \\type = "anthropic_compatible"
         \\model = "glm-5.3-flash"
+        \\max_tokens = 1
         \\endpoint = "https://api.z.ai/api/anthropic"
         \\
         \\[[providers]]
         \\name = "GLM 5.2"
         \\type = "openai_compatible"
         \\model = "glm-5.3"
+        \\max_tokens = 1
         \\endpoint = "https://example.invalid"
     ;
     var cat = try Catalog.parse(t.allocator, toml, null);
@@ -775,12 +808,14 @@ test "functionForModel maps the approved pilot model and refuses the rest" {
         \\name = "GLM Flash"
         \\type = "anthropic_compatible"
         \\model = "glm-5.3-flash"
+        \\max_tokens = 1
         \\endpoint = "https://api.z.ai/api/anthropic"
         \\
         \\[[providers]]
         \\name = "GLM Flash Copy"
         \\type = "anthropic_compatible"
         \\model = "glm-5.3-flash"
+        \\max_tokens = 1
         \\endpoint = "https://api.z.ai/api/anthropic"
     ;
     var two = try Catalog.parse(t.allocator, duped, null);
@@ -792,6 +827,7 @@ test "functionForModel maps the approved pilot model and refuses the rest" {
         \\name = "GLM Flash"
         \\type = "openai_compatible"
         \\model = "glm-5.3-flash"
+        \\max_tokens = 1
         \\endpoint = "https://example.invalid"
     ;
     var openai = try Catalog.parse(t.allocator, wrong_kind, null);

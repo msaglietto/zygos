@@ -704,6 +704,7 @@ const fixture_catalog =
     \\name = "Deepseek Flash"
     \\type = "openai_compatible"
     \\model = "deepseek/deepseek-v4.1-flash"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/v1"
     \\key_env = "DEEPSEEK_API_KEY"
     \\
@@ -711,6 +712,7 @@ const fixture_catalog =
     \\name = "GLM Flash"
     \\type = "anthropic_compatible"
     \\model = "glm-5.3-flash"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/anthropic"
     \\key_env = "Z_AI_API_KEY"
     \\
@@ -718,6 +720,7 @@ const fixture_catalog =
     \\name = "Big Model"
     \\type = "openai_compatible"
     \\model = "big-model"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/v1"
     \\key_env = "BIG_API_KEY"
     \\

@@ -6,6 +6,18 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [6.0.0] - 2026-11-30
+
+### Breaking
+
+- A `[[providers]]` row without `max_tokens` is refused at start, and the error names the row (`mission: <path>:<line>: provider "<name>": provider missing 'max_tokens' ...`). Until now a row without it quietly got 1024, which cut long replies off mid-file. Fix: add `max_tokens = N` to each `[[providers]]` row of your providers file (`~/.agents/providers.toml` or `AI_PROVIDERS_CONFIG`). Pick the model's output limit; 8192 is the value the recorded benchmark runs used. The in-repo examples, e2e fixtures and the Harbor agent's catalogs carry it. A direct provider call (`zygos::provider::openai::messages` and the like) that names no `max_tokens` while the instance has none now fails instead of sending 1024.
+
+### Changed
+
+- A reply cut off at the output limit no longer ends the run. The text that arrived is kept, the half-written tool call is dropped (it is never run), and the model gets one message: `Your last reply was cut off at the output limit, so the tool call in it was not run.` / `Continue from where you stopped. If you were writing a large file, write it in smaller pieces.` (without the first clause's tail when no call was lost). A third cut-off in a row stops the turn as `max_tokens` as before; a reply that is not cut off resets the count. A role turn in a mission fails on `max_tokens` only after those three. The next `step` trace event carries `"retry":"cut_off"`.
+- A tool call whose arguments are not valid JSON (or not an object) no longer ends the turn as `unknown_provider_stop`. The model gets an error result naming the tool (`... the arguments for "bash" were not valid JSON, so the call was not run ...`) and the turn continues. The call is never run; other calls in the same reply are. It counts as a step.
+- The provider reply shape on the bus gains two optional fields next to `content`: `dropped_tool_calls` (count) and `invalid_tool_ids` (array of tool call ids). Workers that do not send them behave as before.
+
 ## [5.10.0] - 2026-11-30
 
 ### Added

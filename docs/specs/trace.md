@@ -46,7 +46,7 @@ Variants: `mission`, `pipeline`, `policy`, `approval_asked`, `approval_decided`,
   `running → running` with a different `step`. Lines written before the
   pipeline existed carry neither field and the old state names; parse
   reads them as "cursor not recorded".
-- `step` carries `provider`, `model` and `attempt` (the router rung). When the turn sends a step again because the provider refused the request as too long, the repeated `step` event also carries `"retry":"context_too_long"`; the line is absent on a first send.
+- `step` carries `provider`, `model` and `attempt` (the router rung). When the turn sends a step again because the provider refused the request as too long, the repeated `step` event also carries `"retry":"context_too_long"`; when it continues after a reply cut off at the output limit the next `step` event carries `"retry":"cut_off"`. The line is absent on a first send.
 - `role_start` and `role_end` carry `role` = the step id.
 
 - `body()` serializes byte-identical to the historical fmt-string emitters —

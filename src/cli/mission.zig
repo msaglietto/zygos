@@ -112,7 +112,11 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     var catalog = zygos.providers_catalog.Catalog.parse(gpa, cat_text, &diag) catch |err| switch (err) {
         error.OutOfMemory => return oom(),
         else => {
-            eprint("mission: {s}:{d}: {s}\n", .{ cat_path, diag.line, diag.message });
+            if (diag.row().len > 0) {
+                eprint("mission: {s}:{d}: provider \"{s}\": {s}\n", .{ cat_path, diag.line, diag.row(), diag.message });
+            } else {
+                eprint("mission: {s}:{d}: {s}\n", .{ cat_path, diag.line, diag.message });
+            }
             return 2;
         },
     };

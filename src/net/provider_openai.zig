@@ -37,8 +37,9 @@ pub const StartOptions = struct {
 
 /// Pure merge of request fields over instance defaults (network-free).
 /// Request values win; defaults fill gaps; model is required from one side
-/// (neither ⇒ Failed). max_tokens falls back to 1024 when neither is set
-/// (preserves legacy StreamOptions default). temperature stays optional.
+/// (neither ⇒ Failed). max_tokens is required from one side too: there is no
+/// silent default, because a limit nobody chose cut replies off. temperature
+/// stays optional.
 pub const MergedFields = struct {
     model: []const u8,
     max_tokens: u32,
@@ -55,7 +56,7 @@ pub fn mergeRequestDefaults(
 ) error{Failed}!MergedFields {
     return .{
         .model = request_model orelse default_model orelse return error.Failed,
-        .max_tokens = request_max_tokens orelse default_max_tokens orelse 1024,
+        .max_tokens = request_max_tokens orelse default_max_tokens orelse return error.Failed,
         .temperature = request_temperature orelse default_temperature,
     };
 }
@@ -236,8 +237,8 @@ test "mergeRequestDefaults: max_tokens and temperature request wins / default fi
     try testing.expectEqual(@as(u32, 512), b.max_tokens);
     try testing.expectEqual(@as(f64, 0.9), b.temperature.?);
 
-    // neither max_tokens → legacy StreamOptions default 1024; neither temp → null
-    const c = try mergeRequestDefaults("m", null, null, "d", null, null);
-    try testing.expectEqual(@as(u32, 1024), c.max_tokens);
+    // neither max_tokens → Failed (no silent default); neither temp → null
+    try testing.expectError(error.Failed, mergeRequestDefaults("m", null, null, "d", null, null));
+    const c = try mergeRequestDefaults("m", 7, null, "d", null, null);
     try testing.expectEqual(@as(?f64, null), c.temperature);
 }

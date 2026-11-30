@@ -316,8 +316,58 @@ stops, nothing to shorten stops without a retry. `context_limit.zig`: the
 status and wording rules. The HTTP read of the error body is covered by the
 manual provider smoke only.
 
+## Cut-off replies and bad tool arguments
+
+**Cut off.** A reply that ends `max_tokens` (Anthropic `stop_reason`, chat
+`finish_reason: "length"`) is not the end of the turn. The assemblers have
+already removed its tool calls (half a call is never run) and say how many in
+the neutral message's `dropped_tool_calls`; the driver also drops any
+`tool_use` block it still finds in such a reply. It then appends to the
+transcript: an assistant message holding only the non-empty text blocks that
+arrived (none at all when nothing did, because providers reject an empty
+assistant message), and one user message:
+
+```
+Your last reply was cut off at the output limit, so the tool call in it was not run.
+Continue from where you stopped. If you were writing a large file, write it in smaller pieces.
+```
+
+With no dropped call the first line is `Your last reply was cut off at the output
+limit.`; with several, `... so the tool calls in it were not run.`. The
+transcript can then hold two user messages in a row (a cut reply that kept no
+text); both providers merge consecutive same-role messages. The step counts
+(usage, budget, step cap) and the FSM goes `streaming -> provisioning` via
+`provider_retry`, without touching the router attempt. The next `step` trace
+event carries `"retry":"cut_off"`. The third cut-off in a row stops the turn as
+`"max_tokens"` exactly as before; any reply that is not a cut-off resets the
+count. A role turn in a mission therefore fails on `max_tokens` only after
+three in a row; the role's output is then the last assistant message, the
+continuation. (A role that must answer in one JSON document and was cut inside
+it will fail its parse and be rejected, as before.)
+
+**Bad tool arguments.** When the arguments of a call are not a JSON object
+(invalid, truncated under `tool_use`, or valid JSON of another shape) the
+assembler keeps the call with `input` `{}` and lists its id in the neutral
+message's `invalid_tool_ids`. The driver never dispatches it: it records an
+`is_error` tool result `invalid tool arguments: the arguments for "<tool>" were
+not valid JSON, so the call was not run. Send the call again with a JSON object
+as its arguments.`, traces that result (no `tool_call` event), and goes on. The
+other calls of the same reply run normally. The step counts against the step
+cap like any other. A cut-off reply never takes this path (its calls are
+dropped, above).
+
+**Tests.** `turn.zig`: cut once then `end_turn`; the note names a dropped call;
+a `tool_use` block in a cut reply is dropped and not run; nothing kept sends no
+assistant message (nor does whitespace-only text); three in a row stop as
+`max_tokens`; a normal step in between resets the count; the trace marks the
+continued step; an invalid call gets an error result, never runs, spares its
+sibling and counts toward `max_steps`. `anthropic.zig` / `openai.zig`
+(assemblers): the flagged call and the dropped count for both dialects.
+`mission.zig`: an executor turn cut once continues and the step passes; three
+cuts in a row fail the step.
+
 ## Out of scope
 
 - Summarising compaction (a model rewriting history), session persistence — M5. The byte-level history compression above involves no model.
 
-Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons.
+Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons. (`max_tokens` is terminal only as the third cut-off in a row; see above.)
