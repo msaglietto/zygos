@@ -377,6 +377,51 @@ mutate "policy_config: an id is advertised only when the policy allows output_re
 mutate "policy_config: an MCP tool named like a built-in is refused" "$PC" \
   "s|if \(std\.mem\.eql\(u8, m\.name, b\.name\)\) return m\.name;|if (false) return m.name;|"
 
+CP=src/worker/turn/compact.zig
+CL=src/worker/context_limit.zig
+
+mutate "turn: an error result is never a compressible part" "$U" \
+  "s|\\.eligible = !is_error,|.eligible = true,|"
+
+mutate "turn: history is compressed only where the model has output_recall" "$U" \
+  "s|if \\(compress_history and compact_mod\\.History\\.size|if (compact_mod.History.size|"
+
+mutate "turn: history compression waits for the high-water mark" "$U" \
+  "s|> cfg\\.high_water\\) \\{|> 0) {|"
+
+mutate "turn: a too-long reply with nothing left to shorten stops the turn" "$U" \
+  "s|                    if \\(saved == 0\\) \\{|                    if (false) {|"
+
+mutate "turn: the too-long retry shortens harder than the normal jump" "$U" \
+  "s|                        stasher,\n                        0,\n|                        stasher,\n                        1 << 40,\n|"
+
+mutate "compact: the last steps' results stay whole" "$CP" \
+  "s|if \\(self\\.batches\\.items\\.len > keep\\) self\\.batches\\.items\\.len - keep else 0|self.batches.items.len|"
+
+mutate "compact: a shortened block is never rewritten" "$CP" \
+  "s| or p\\.state != \\.whole||"
+
+mutate "compact: a tool envelope keeps its shape" "$CP" \
+  "s|const env = envelope\\(arena, p\\.content\\);|const env: ?Envelope = null;|"
+
+mutate "compact: a result the seam already stored reuses its id" "$CP" \
+  "s|const reused = findRecallId\\(p\\.content\\);|const reused: ?[]const u8 = null;|"
+
+mutate "compact: a result that cannot be stored stays whole" "$CP" \
+  "s|const id = reused orelse stasher\\.stash\\(arena, text\\) orelse \\{\n                    p\\.state = \\.skipped;\n                    continue;\n                \\};|const id = reused orelse stasher.stash(arena, text) orelse \"r0\";|"
+
+mutate "compact: a preview is cut on codepoint boundaries" "$CP" \
+  "s|        while \\(head_end > 0 and isContinuation\\(content\\[head_end\\]\\)\\) head_end -= 1;\n||"
+
+mutate "trim: stash is refused while recall is off" "$T" \
+  "s|        if \\(!self\\.recall_on\\) return recallReply\\(arena, \"error\", \"output recall is off\"\\);\n||"
+
+mutate "context_limit: a 400 needs the provider's wording" "$CL" \
+  "s|    if \\(status != 400\\) return false;\n    const needles|    const needles|"
+
+mutate "context_limit: 413 is always too long" "$CL" \
+  "s|    if \\(status == 413\\) return true;\n    if \\(status != 400\\) return false;\n    const needles|    if (status != 400) return false;\n    const needles|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
