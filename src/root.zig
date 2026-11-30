@@ -50,6 +50,7 @@ pub const budget = @import("worker/budget.zig");
 pub const trim = @import("worker/trim.zig");
 pub const filter_read = @import("worker/filter/read.zig");
 pub const filter_search = @import("worker/filter/search.zig");
+pub const filter_regex = @import("worker/filter/regex.zig");
 pub const openai = @import("worker/openai.zig");
 pub const sse = @import("worker/sse.zig");
 pub const tools = @import("worker/tools.zig");
