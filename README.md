@@ -250,7 +250,7 @@ Integer values that do not parse fall back to the default. A typo does not refus
 | Variable | Default | Effect |
 |---|---|---|
 | `ZYGOS_BUDGET_MAX_TOKENS` | brief, else 1000000 | Token cap for the mission. When this variable is set it wins over `budget.max_tokens` in the brief. Crossing it stops the turn. |
-| `ZYGOS_ROLE_MAX_STEPS` | 24 | Steps inside one role turn. |
+| `ZYGOS_ROLE_MAX_STEPS` | 60 | Steps inside one role turn. |
 | `ZYGOS_MAX_ROLE_TURNS` | 48 | Role turns in the mission. |
 | `ZYGOS_MISSION_TIMEOUT_MS` | 24h | Ceiling on the mission call. |
 | `ZYGOS_INVOKE_TIMEOUT_MS` | 1h | Ceiling on every other bus call. A provider timeout fails over to the next route. |

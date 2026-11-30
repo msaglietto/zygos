@@ -132,7 +132,7 @@ pub const Timeouts = struct {
     budget_max_tokens: i64 = 1_000_000,
     /// Scripted-test defaults are too tight for real executors iterating
     /// with tools — a real mission gets room by default.
-    role_max_steps: i64 = 24,
+    role_max_steps: i64 = 60,
     max_role_turns: i64 = 48,
 };
 
@@ -431,7 +431,7 @@ test "timeouts: defaults match the shipped ceilings" {
     try t.expectEqual(@as(i64, 86_400_000), tm.mission_ms);
     try t.expectEqual(@as(i64, 300_000), tm.approval_ms);
     try t.expectEqual(@as(i64, 1_000_000), tm.budget_max_tokens);
-    try t.expectEqual(@as(i64, 24), tm.role_max_steps);
+    try t.expectEqual(@as(i64, 60), tm.role_max_steps);
     try t.expectEqual(@as(i64, 48), tm.max_role_turns);
 }
 

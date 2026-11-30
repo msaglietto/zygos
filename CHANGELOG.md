@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [6.5.0] - 2026-11-30
+
+### Changed
+
+- A mission role turn now has 60 model steps by default (`ZYGOS_ROLE_MAX_STEPS`, was 24). `zygos task run --step-cap` (1..32) and the Harbor adapter's own cap are unchanged. The token budget still caps the total and is checked before every step as before.
+- The model is told when the end is near. After the step that leaves 5 steps, the next results carry a trailing text block, once per turn: `5 steps left. Finish and check your work.` (none when the cap is 5 or less).
+- A model that keeps making the same call is told so, and then stopped. The same tool calls with the same results, step after step (byte-identical input, identical raw result text; a reply with several calls counts as one step), get `You have run this N times with the same result. Try something else.` on the 3rd to 5th run. On the 6th the turn ends as `max_steps`, like running out of steps (a mission retries it the same way). A different result, `raw:true`, or another `output_recall` offset is not a repeat; retries and cut-off continues do not count. See `docs/specs/turn.md`, "Pacing".
+
 ## [6.4.0] - 2026-11-30
 
 ### Changed
@@ -29,6 +37,7 @@ The agent that next changes operator-visible behavior adds the new heading in th
 - Every role turn of a mission now keeps its full transcript in `<planning>/transcripts/<turn_id>.jsonl`, with turn ids like `t003-executor` (the third role turn; the number is the `role_turn` of the `role_start` event). One JSON line per record: the system prompt and tool list, every message the model was sent, each reply, tool results as the model saw them (with the recall id of the full text when the output trim shortened one), a note when a cut-off was continued, and a line each time history compression rewrote old results (the file keeps each message as first sent). Lines are written as the turn goes, so a killed run leaves them. Every string in a line, including JSON nested inside a tool result, is scrubbed with the AG-UI redaction rules on its decoded text (quoted values, `password` fields and the like); the folder is 0700 and the files 0600. At most 8 MiB per file (a resumed turn counts what is already there), after which a `truncated` line replaces the rest. `events.jsonl` still clips long payloads. `zygos task run` writes none. See `docs/specs/trace.md`, "Transcripts".
 - `zygos mission trace <planning-dir> --transcript <turn_id>` prints one, with terminal controls removed. An unknown or malformed id prints the error and exits 2; the flag cannot be combined with `--format`.
 - The turn request on the bus gains an optional `transcript_path`; a request without it writes nothing.
+
 
 ## [6.1.0] - 2026-11-30
 

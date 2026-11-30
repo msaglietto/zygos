@@ -43,6 +43,7 @@ const req_mod = @import("turn/req.zig");
 const toolResult = req_mod.toolResult;
 const joinComma = req_mod.joinComma;
 pub const compact_mod = @import("turn/compact.zig");
+const pace_mod = @import("turn/pace.zig");
 const context_limit = @import("context_limit.zig");
 
 // Nested imports are not walked by the root's refAllDecls: name them so their
@@ -50,6 +51,7 @@ const context_limit = @import("context_limit.zig");
 test {
     _ = compact_mod;
     _ = req_mod;
+    _ = pace_mod;
 }
 
 /// In-process observer of streamed text deltas (e.g. the mission TUI).
@@ -432,8 +434,15 @@ const BusStash = struct {
 /// compression can later rewrite a result's content and nothing else.
 const StepParts = struct {
     list: std.ArrayList(compact_mod.Part) = .empty,
+    /// What this step called and got back, for repeat detection.
+    sig: pace_mod.Sig = .{},
 
     fn result(self: *StepParts, arena: std.mem.Allocator, tool_id: []const u8, content: []const u8, is_error: bool) error{OutOfMemory}!void {
+        self.sig.result(content);
+        try self.append(arena, tool_id, content, is_error);
+    }
+
+    fn append(self: *StepParts, arena: std.mem.Allocator, tool_id: []const u8, content: []const u8, is_error: bool) error{OutOfMemory}!void {
         // `eligible` alone keeps an error result whole, so the part holds the
         // text like any other (copied: a tool's error code is freed right
         // after this call).
@@ -452,8 +461,12 @@ const StepParts = struct {
         content: []const u8,
         recall_id: ?[]const u8,
         recall_bytes: usize,
+        raw: []const u8,
     ) error{OutOfMemory}!void {
-        try self.result(arena, tool_id, content, false);
+        // The tool's own text identifies the result: the seam's reply may carry
+        // a recall id that is new on every call.
+        self.sig.result(raw);
+        try self.append(arena, tool_id, content, false);
         const part = &self.list.items[self.list.items.len - 1];
         part.recall_id = recall_id;
         part.full_bytes = recall_bytes;
@@ -463,6 +476,10 @@ const StepParts = struct {
         try self.list.append(arena, .{ .raw = raw });
     }
 };
+
+fn textBlock(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"type\":\"text\",\"text\":{f}}}", .{json.fmt(text, .{})});
+}
 
 /// Collects streamed deltas across the turn; the drain thread appends while
 /// the driver blocks on the provider call. gpa-backed on purpose: the turn
@@ -564,6 +581,8 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     var state: State = .provisioning;
     var steps: usize = 0;
     var attempt: usize = 0; // provider failures so far (U3 escalation ladder)
+    var pace: pace_mod.Pace = .{};
+    var repeat_stop = false; // the same step six times in a row: stop like max_steps
     var stop: []const u8 = "end_turn";
     try tx.start(arena, turn_id orelse (if (tx.path) |p| transcript_mod.idFromPath(p) else ""), model, system, tools_json, max_steps, transcript.items);
 
@@ -574,7 +593,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             stop = "aborted";
             break :turn;
         }
-        if (steps == max_steps) {
+        if (steps == max_steps or repeat_stop) {
             state = try Fsm.apply(state, .step_budget_exhausted);
             stop = "max_steps";
             break :turn;
@@ -860,6 +879,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         .tool = tool_name,
                         .input = try trace_mod.clip(arena, try rawJson(arena, input)),
                     } });
+                    results.sig.call(tool_name, try rawJson(arena, input));
 
                     if (self.pollAborted(ctl)) {
                         state = try Fsm.apply(state, .abort); // dispatching → stopped
@@ -925,7 +945,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             defer self.gpa.free(out);
                             const seamed = try self.compressSeam(arena, out, tool_name, route.function_id, input);
                             try traceToolResult(arena, trace_path, steps, tool_name, seamed.text, false);
-                            try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes);
+                            try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes, out);
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
@@ -948,6 +968,12 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 } else {
                     state = try Fsm.apply(state, .tools_done); // → provisioning
                 }
+                // Pacing (docs/specs/turn.md): trailing notes in the same user
+                // message, after the results, never inside one.
+                if (try pace.stepsLeft(arena, steps, max_steps)) |note| try results.text(arena, try textBlock(arena, note));
+                const run = pace.observe(&results.sig);
+                if (try pace_mod.Pace.nudge(arena, run)) |note| try results.text(arena, try textBlock(arena, note));
+                if (pace_mod.Pace.shouldStop(run)) repeat_stop = true;
                 try transcript.append(arena, try compact_mod.message(arena, results.list.items));
                 try tx.results(arena, steps, transcript.items[transcript.items.len - 1], results.list.items);
                 try history.add(arena, transcript.items.len - 1, results.list.items);
@@ -1301,6 +1327,8 @@ const FakeTool = struct {
     mutex: sync.Mutex = .{},
     calls: usize = 0,
     last_input: ?[]u8 = null,
+    /// Reply `ran N` (N = the call count) instead of the same text every time.
+    vary: bool = false,
 
     fn start(gpa: std.mem.Allocator, actor: *actor_mod.Actor, registry: *inproc.Registry) !*FakeTool {
         const self = try gpa.create(FakeTool);
@@ -1327,6 +1355,7 @@ const FakeTool = struct {
         if (self.last_input) |r| self.gpa.free(r);
         self.last_input = self.gpa.dupe(u8, request_json) catch null;
         self.calls += 1;
+        if (self.vary) return std.fmt.allocPrint(arena, "{{\"output\":\"ran {d}\"}}", .{self.calls});
         return arena.dupe(u8, "{\"output\":\"ran\"}");
     }
 };
@@ -3775,4 +3804,165 @@ test "transcript: a too-long refusal nothing can shorten, moved to the next rung
     const err_at = std.mem.indexOf(u8, text, "\"kind\":\"error\",\"step\":1,\"error\":\"context_too_long\"") orelse return error.NoErrorLine;
     const next_at = std.mem.indexOf(u8, text, "\"model\":\"large-window\"") orelse return error.NoSecondRung;
     try testing.expect(err_at < next_at);
+}
+
+// -- Pacing: steps-left note, repeat nudge, repeat stop (docs/specs/turn.md) ---
+
+const steps_left_note = "5 steps left. Finish and check your work.";
+const nudge_3 = "You have run this 3 times with the same result. Try something else.";
+
+fn runnerStep(comptime input: []const u8) []const u8 {
+    return "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"runner\",\"input\":" ++ input ++ "}]}";
+}
+
+fn countIn(hay: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, hay, needle);
+}
+
+fn paceRequest(comptime max_steps: []const u8) []const u8 {
+    return "{\"model\":\"fake-1\",\"system\":\"s\",\"max_steps\":" ++ max_steps ++
+        ",\"provider_function\":\"zygos::provider::fake::messages\"," ++
+        "\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]," ++
+        "\"tools\":[{\"name\":\"runner\",\"function_id\":\"test::tool::run\"}]}";
+}
+
+const distinct_steps = [_][]const u8{
+    runnerStep("{\"command\":\"c1\"}"), runnerStep("{\"command\":\"c2\"}"),
+    runnerStep("{\"command\":\"c3\"}"), runnerStep("{\"command\":\"c4\"}"),
+    runnerStep("{\"command\":\"c5\"}"), runnerStep("{\"command\":\"c6\"}"),
+    runnerStep("{\"command\":\"c7\"}"), runnerStep("{\"command\":\"c8\"}"),
+    runnerStep("{\"command\":\"c9\"}"), runnerStep("{\"command\":\"c10\"}"),
+    end_turn_msg,
+};
+
+test "pacing: five steps left is said once, in the user message after step seven of twelve, and nothing else is added" {
+    var h = try Harness.init(testing.allocator, &distinct_steps);
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("12"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("end_turn", out.stop);
+    try testing.expectEqual(@as(i64, 11), out.steps);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    // Request k carries the results of steps 1..k-1. The note follows step 7.
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[6], "steps left"));
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[7], steps_left_note));
+    for (h.provider.all.items[7..]) |req| try testing.expectEqual(@as(usize, 1), countIn(req, "steps left"));
+    for (h.provider.all.items) |req| try testing.expectEqual(@as(usize, 0), countIn(req, "times with the same result"));
+    // A trailing text block in the same user message, after the tool result.
+    const req = h.provider.all.items[7];
+    const at = std.mem.indexOf(u8, req, steps_left_note).?;
+    try testing.expect(std.mem.lastIndexOf(u8, req[0..at], "\"type\":\"tool_result\"") != null);
+    try testing.expect(std.mem.lastIndexOf(u8, req[0..at], "{\"type\":\"text\",\"text\":\"") == at - "{\"type\":\"text\",\"text\":\"".len);
+    try expectAlternating(req);
+    // Earlier messages are byte-identical from one request to the next.
+    const prev = h.provider.all.items[7];
+    const next = h.provider.all.items[8];
+    const head = prev[0..std.mem.indexOf(u8, prev, "],\"tools\"").?];
+    try testing.expect(std.mem.startsWith(u8, next, head));
+}
+
+test "pacing: a cap of five or less never says steps left" {
+    var h = try Harness.init(testing.allocator, &distinct_steps);
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("5"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("max_steps", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    for (h.provider.all.items) |req| try testing.expectEqual(@as(usize, 0), countIn(req, "steps left"));
+}
+
+test "pacing: the same call with the same result three times is nudged, six times ends the turn as max_steps" {
+    var h = try Harness.init(testing.allocator, &.{runnerStep("{\"command\":\"echo hi\"}")});
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("60"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 6), out.steps);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 6), h.provider.calls);
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[2], "times with the same result"));
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[3], nudge_3));
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[5], "You have run this 5 times"));
+    // The sixth run is the last: the transcript ends with its results, no nudge for it.
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "run this 6 times"));
+    try testing.expectEqual(@as(usize, 6), h.tool.calls);
+    try expectAlternating(h.provider.all.items[5]);
+}
+
+test "pacing: the same call with a different result is not a repeat" {
+    var h = try Harness.init(testing.allocator, &.{runnerStep("{\"command\":\"echo hi\"}")});
+    defer h.deinit();
+    h.tool.vary = true;
+    const res = try h.runTurnCall(paceRequest("9"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 9), out.steps);
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+}
+
+test "pacing: a change in the middle starts the count over" {
+    const same = runnerStep("{\"command\":\"a\"}");
+    const other = runnerStep("{\"command\":\"b\"}");
+    var h = try Harness.init(testing.allocator, &.{ same, same, other, same, same, other, same, same, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("20"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+}
+
+test "pacing: raw:true, or another recall offset, is a different call" {
+    const plain = runnerStep("{\"command\":\"a\"}");
+    const raw = runnerStep("{\"command\":\"a\",\"raw\":true}");
+    const off = runnerStep("{\"command\":\"a\",\"offset\":10}");
+    var h = try Harness.init(testing.allocator, &.{ plain, raw, off, plain, raw, off, plain, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("20"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+}
+
+test "pacing: a reply with two calls repeated whole counts as a repeat" {
+    const pair =
+        \\{"stop_reason":"tool_use","content":[
+        \\ {"type":"tool_use","id":"p1","name":"runner","input":{"command":"a"}},
+        \\ {"type":"tool_use","id":"p2","name":"runner","input":{"command":"b"}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{pair});
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("60"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 6), out.steps);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[3], nudge_3));
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[2], "times with the same result"));
+}
+
+test "pacing: a cut-off reply between the repeats neither counts nor breaks the run" {
+    const same = runnerStep("{\"command\":\"a\"}");
+    var h = try Harness.init(testing.allocator, &.{ same, same, cut_empty_msg, same, same });
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("60"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    // Five cut-free runs of the call would end at run 6 only after the sixth
+    // call: the cut-off step adds a step but not a run. Calls: 2 + (cut) + 4.
+    try testing.expectEqual(@as(usize, 6), h.tool.calls);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    // The nudge follows the third call, which is the fourth reply (the cut-off
+    // sits between), so it first appears in the request after it (index 4).
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[3], "times with the same result"));
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[4], nudge_3));
 }

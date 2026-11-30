@@ -124,7 +124,7 @@ Tiered timeouts (one flat deadline cannot serve a mission and its calls):
 - `ZYGOS_APPROVAL_TIMEOUT_MS` (default 300s) — manual-approval deny timer.
 
 Others: `ZYGOS_BUDGET_MAX_TOKENS` (default 1M), `ZYGOS_ROLE_MAX_STEPS`
-(default 24), `ZYGOS_MAX_ROLE_TURNS` (default 48),
+(default 60), `ZYGOS_MAX_ROLE_TURNS` (default 48),
 `ZYGOS_SEARCH_ENGINE`/`ZYGOS_SEARCH_ENDPOINT`/`ZYGOS_SEARCH_KEY_ENV`
 (web-search backend config), `ZYGOS_VAULT_ROOT` (pre-mission checkpoint,
 above), `ZYGOS_NO_TUI`, `ZYGOS_TUI_CAPTURE` (raw-frame debug tee),
