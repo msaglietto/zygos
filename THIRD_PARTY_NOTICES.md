@@ -30,3 +30,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## rtk (long-tail output filters)
+
+`src/worker/filter/longtail_table.zig` is generated from the built-in TOML
+filters of rtk (https://github.com/rtk-ai/rtk), commit
+`1c6fe07c82acff1ef703fc9b750a91776583c5e3`, `src/filters/*.toml`, and
+`src/worker/filter/longtail.zig` ports the pipeline of rtk's
+`src/core/toml_filter.rs` and `text/src/lib.rs`. These parts of rtk are
+licensed under the Apache License, Version 2.0, Copyright 2026 RTK AI Labs
+(license text: https://www.apache.org/licenses/LICENSE-2.0 and the `LICENSE`
+file of that commit). Zygos made changes: the filters are compiled into a Zig
+table, matched by a small std-only regex engine, and guarded as described in
+`docs/specs/filter.md` S8.7. Nothing from rtk's `engine/` or `proxy/`
+directories (BUSL-1.1) was read or used.
