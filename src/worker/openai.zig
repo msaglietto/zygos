@@ -167,19 +167,12 @@ pub const Assembler = struct {
             // embeds input_json, so validate before the bus.
             const tool_count: usize = if (self.stop_reason == .max_tokens) 0 else self.tools.items.len;
             if (self.stop_reason == .max_tokens) self.dropped = self.tools.items.len;
-            const valids = try self.gpa.alloc(bool, tool_count);
-            defer self.gpa.free(valids);
-            for (self.tools.items[0..tool_count], valids) |*t, *ok| {
+            const bads = try self.gpa.alloc(?core.InvalidArgs, tool_count);
+            defer self.gpa.free(bads);
+            for (self.tools.items[0..tool_count], bads) |*t, *bad| {
                 canonicalizeDuplicateKeys(self.gpa, &t.args);
-                ok.* = t.args.items.len == 0 or parsed: {
-                    var value = json.parseFromSlice(json.Value, self.gpa, t.args.items, .{}) catch |err| {
-                        if (err == error.OutOfMemory) return error.OutOfMemory;
-                        break :parsed false;
-                    };
-                    defer value.deinit();
-                    break :parsed value.value == .object;
-                };
-                if (!ok.*) std.log.scoped(.openai_assembler).warn("invalid tool arguments; answered with an error, not dispatched", .{});
+                bad.* = if (t.args.items.len == 0) null else try core.classifyArgs(self.gpa, t.args.items);
+                if (bad.* != null) std.log.scoped(.openai_assembler).warn("invalid tool arguments; answered with an error, not dispatched", .{});
             }
             const has_text = self.text.items.len > 0;
             const out = try self.gpa.alloc(Block, tool_count + @intFromBool(has_text));
@@ -188,12 +181,12 @@ pub const Assembler = struct {
                 out[i] = .{ .text = self.text.items };
                 i += 1;
             }
-            for (self.tools.items[0..tool_count], valids) |t, ok| {
+            for (self.tools.items[0..tool_count], bads) |t, bad| {
                 out[i] = .{ .tool_use = .{
                     .id = t.id.items,
                     .name = t.name.items,
-                    .input_json = if (ok) t.args.items else "{}",
-                    .invalid = !ok,
+                    .input_json = if (bad == null) t.args.items else "{}",
+                    .invalid = bad,
                 } };
                 i += 1;
             }
@@ -322,7 +315,10 @@ pub fn translateMessages(arena: std.mem.Allocator, messages_json: []const u8) Tr
                         .{ json.fmt(tid, .{}), json.fmt(ctext, .{}) },
                     ));
                 } else if (std.mem.eql(u8, btype, "text")) {
-                    if (strField(bv.object, "text")) |t| try texts.appendSlice(arena, t);
+                    if (strField(bv.object, "text")) |t| {
+                        if (texts.items.len > 0) try texts.appendSlice(arena, "\n\n");
+                        try texts.appendSlice(arena, t);
+                    }
                 }
             }
             if (texts.items.len > 0) {
@@ -557,7 +553,7 @@ test "invalid tool arguments are flagged, not dispatched and not dropped; a leng
         const msg = try a.message();
         try testing.expectEqual(StopReason.tool_use, msg.stop_reason);
         try testing.expectEqual(@as(usize, 1), msg.content.len);
-        try testing.expect(msg.content[0].tool_use.invalid);
+        try testing.expectEqual(@as(?core.InvalidArgs, .truncated), msg.content[0].tool_use.invalid);
         try testing.expectEqualStrings("{}", msg.content[0].tool_use.input_json);
         try testing.expectEqual(@as(usize, 0), msg.dropped_tool_calls);
     }
@@ -656,6 +652,27 @@ test "no leaks assembling 100 streams" {
 }
 
 // -- translation -------------------------------------------------------------
+
+test "translateMessages: a cut-off note merged into the task or into tool results keeps one user message per turn" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const neutral =
+        \\[{"role":"user","content":[{"type":"text","text":"go"},{"type":"text","text":"Your last reply was cut off at the output limit."}]},
+        \\ {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"bash","input":{}}]},
+        \\ {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"ok","is_error":false},
+        \\   {"type":"text","text":"Your last reply was cut off at the output limit."}]}]
+    ;
+    const out = try translateMessages(arena.allocator(), neutral);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    const items = p.value.array.items;
+    try testing.expectEqual(@as(usize, 4), items.len);
+    try testing.expectEqualStrings("user", items[0].object.get("role").?.string);
+    try testing.expectEqualStrings("go\n\nYour last reply was cut off at the output limit.", items[0].object.get("content").?.string);
+    try testing.expectEqualStrings("assistant", items[1].object.get("role").?.string);
+    try testing.expectEqualStrings("tool", items[2].object.get("role").?.string);
+    try testing.expectEqualStrings("user", items[3].object.get("role").?.string);
+}
 
 test "translateMessages: user string, assistant tool_use, tool_result rounds" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

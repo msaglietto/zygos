@@ -675,6 +675,9 @@ test "incomplete tool completion stops on the task bus and preserves usage" {
         const limited = std.mem.eql(u8, finish, "length");
         try testing.expectEqualStrings(if (limited) "max_tokens" else "tool_use", parsed.value.object.get("stop_reason").?.string);
         try testing.expectEqual(@as(usize, if (limited) 0 else 1), parsed.value.object.get("content").?.array.items.len);
+        // The wire message carries what the turn needs to answer or continue.
+        try testing.expectEqual(!limited, parsed.value.object.get("invalid_tool_calls") != null);
+        try testing.expectEqual(limited, parsed.value.object.get("dropped_tool_calls") != null);
         const script = [_][]const u8{terminal};
         const result = try task.run(testing.allocator, .{
             .workspace = root,
@@ -696,9 +699,9 @@ test "incomplete tool completion stops on the task bus and preserves usage" {
         try testing.expectEqual(@as(?u64, 7296), record.cache_read_tokens);
         try testing.expectEqual(@as(u64, 0), record.trim.?.calls);
         const turn = try json.parseFromSliceLeaky(json.Value, arena.allocator(), result.turn_json, .{});
-        // One step is allowed: a cut reply is answered and the turn goes on, so the
-        // cap is what ends it. The call itself never runs (checked below).
-        try testing.expectEqualStrings("max_steps", turn.object.get("stop").?.string);
+        // A cut on the last allowed step stops as max_tokens; an invalid call is
+        // answered with an error and the cap ends the turn. Neither runs.
+        try testing.expectEqualStrings(if (limited) "max_tokens" else "max_steps", turn.object.get("stop").?.string);
         try testing.expectError(error.NotFound, ops.readFile(testing.allocator, ops.Workspace.init(root), "should-not-exist"));
     }
 }

@@ -334,34 +334,48 @@ Continue from where you stopped. If you were writing a large file, write it in s
 
 With no dropped call the first line is `Your last reply was cut off at the output
 limit.`; with several, `... so the tool calls in it were not run.`. The
-transcript can then hold two user messages in a row (a cut reply that kept no
-text); both providers merge consecutive same-role messages. The step counts
+note joins the last user message instead of following it when the transcript
+stands on one (a cut reply that kept no text): the task message becomes
+`[{text: task},{text: note}]`, a tool-results message gets the note as a last
+text block (and its compression parts, `History.appendText`), so roles always
+alternate, which OpenAI-compatible servers need; the chat translator joins the
+text blocks of one user message with a blank line. The step counts
 (usage, budget, step cap) and the FSM goes `streaming -> provisioning` via
 `provider_retry`, without touching the router attempt. The next `step` trace
 event carries `"retry":"cut_off"`. The third cut-off in a row stops the turn as
-`"max_tokens"` exactly as before; any reply that is not a cut-off resets the
-count. A role turn in a mission therefore fails on `max_tokens` only after
+`"max_tokens"` exactly as before, and so does a cut-off on the last step the cap allows: the
+note would never be read, so it is not appended. Any reply that is not a cut-off resets
+the count. A role turn in a mission therefore fails on `max_tokens` only after
 three in a row; the role's output is then the last assistant message, the
 continuation. (A role that must answer in one JSON document and was cut inside
 it will fail its parse and be rejected, as before.)
 
 **Bad tool arguments.** When the arguments of a call are not a JSON object
-(invalid, truncated under `tool_use`, or valid JSON of another shape) the
-assembler keeps the call with `input` `{}` and lists its id in the neutral
-message's `invalid_tool_ids`. The driver never dispatches it: it records an
-`is_error` tool result `invalid tool arguments: the arguments for "<tool>" were
-not valid JSON, so the call was not run. Send the call again with a JSON object
-as its arguments.`, traces that result (no `tool_call` event), and goes on. The
-other calls of the same reply run normally. The step counts against the step
-cap like any other. A cut-off reply never takes this path (its calls are
-dropped, above).
+the assembler keeps the call with `input` `{}` and lists it in the neutral
+message's `invalid_tool_calls`: `[{"id":..,"why":..}]`, `why` being `truncated`
+(the text ended inside a string, object or array), `not_object` (valid JSON of
+another shape, such as `[]`) or `not_json`. The driver never dispatches it: it
+records an `is_error` tool result naming the tool, `invalid tool arguments: the
+arguments for "<tool>" were not valid JSON, so the call was not run. Send the
+call again with a JSON object as its arguments.` (`truncated` adds `(they ended
+in the middle)` and the advice to write a large file in smaller pieces;
+`not_object` says `valid JSON but not a JSON object`). The call is traced as a
+`tool_call` event followed by its error `tool_result`. A call to an unknown tool
+is reported as `unknown tool` whatever its arguments. The other calls of the
+same reply run normally. The step counts against the step cap like any other.
+The flag is matched by call id, so a provider that reuses an id within one
+reply would get both calls refused. A cut-off reply never takes this path (its
+calls are dropped, above).
 
 **Tests.** `turn.zig`: cut once then `end_turn`; the note names a dropped call;
 a `tool_use` block in a cut reply is dropped and not run; nothing kept sends no
 assistant message (nor does whitespace-only text); three in a row stop as
-`max_tokens`; a normal step in between resets the count; the trace marks the
-continued step; an invalid call gets an error result, never runs, spares its
-sibling and counts toward `max_steps`. `anthropic.zig` / `openai.zig`
+`max_tokens`; a normal step in between resets the count; a cut on the last
+allowed step stops as `max_tokens` with no note; the note merges into the last
+user message and roles alternate; the trace marks the continued step; an
+invalid call gets an error result, never runs, spares its sibling, counts
+toward `max_steps`, is traced as a call plus an error result, and an unknown
+tool reads as unknown. `anthropic.zig` / `openai.zig`
 (assemblers): the flagged call and the dropped count for both dialects.
 `mission.zig`: an executor turn cut once continues and the step passes; three
 cuts in a row fail the step.

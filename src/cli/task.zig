@@ -500,8 +500,10 @@ fn runLive(gpa: std.mem.Allocator, parsed: RunArgs) u8 {
         return 2;
     };
     defer gpa.free(toml);
-    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, null) catch {
-        eprint("task: provider catalog refused\n", .{});
+    var diag: zygos.providers_catalog.Diag = .{};
+    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, &diag) catch {
+        var msg_buf: [320]u8 = undefined;
+        eprint("task: provider catalog refused: {s}\n", .{diag.describe(&msg_buf)});
         return 2;
     };
     defer catalog.deinit();

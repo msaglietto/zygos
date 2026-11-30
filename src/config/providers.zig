@@ -22,6 +22,17 @@ pub const Diag = struct {
     pub fn row(self: *const Diag) []const u8 {
         return self.row_buf[0..self.row_len];
     }
+
+    /// `line N: provider "<row>": <message>` (the row part only when the
+    /// error is about one row). Shared by every CLI that reads the catalog.
+    /// Truncated to `buf` if it does not fit.
+    pub fn describe(self: *const Diag, buf: []u8) []const u8 {
+        const r = self.row();
+        return (if (r.len > 0)
+            std.fmt.bufPrint(buf, "line {d}: provider \"{s}\": {s}", .{ self.line, r, self.message })
+        else
+            std.fmt.bufPrint(buf, "line {d}: {s}", .{ self.line, self.message })) catch buf[0..0];
+    }
 };
 
 pub const ProviderKind = enum { openai_compatible, anthropic_compatible, google, ollama };
@@ -685,6 +696,18 @@ test "validate: a provider row without max_tokens is refused and names the row" 
     try t.expectEqualStrings("No Limit", diag.row());
     try t.expectEqual(@as(usize, 1), diag.line);
     try t.expect(std.mem.indexOf(u8, diag.message, "max_tokens") != null);
+}
+
+test "Diag.describe names the row for a missing max_tokens and only the line otherwise" {
+    var diag: Diag = .{};
+    var buf: [256]u8 = undefined;
+    const text = "[[providers]]\nname = \"No Limit\"\ntype = \"google\"\nmodel = \"m\"";
+    try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, text, &diag));
+    const msg = diag.describe(&buf);
+    try t.expect(std.mem.startsWith(u8, msg, "line 1: provider \"No Limit\": provider missing 'max_tokens'"));
+
+    try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, "[[providers]]\ntype = \"google\"", &diag));
+    try t.expectEqualStrings("line 1: provider missing 'name'", diag.describe(&buf));
 }
 
 test "validate: temperature out of [0,2] or max_tokens < 1 is InvalidCatalog" {

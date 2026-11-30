@@ -252,13 +252,13 @@ pub const Assembler = struct {
                 .tool_use => |*tu| if (keep_tools) {
                     canonicalizeDuplicateKeys(self.gpa, &tu.input);
                     // Empty input renders as {}.
-                    const valid = tu.input.items.len == 0 or try isJsonObject(self.gpa, tu.input.items);
-                    if (!valid) std.log.scoped(.anthropic_assembler).warn("invalid tool input; answered with an error, not dispatched", .{});
+                    const bad: ?core.InvalidArgs = if (tu.input.items.len == 0) null else try core.classifyArgs(self.gpa, tu.input.items);
+                    if (bad != null) std.log.scoped(.anthropic_assembler).warn("invalid tool input; answered with an error, not dispatched", .{});
                     out[i] = .{ .tool_use = .{
                         .id = tu.id,
                         .name = tu.name,
-                        .input_json = if (valid) tu.input.items else "{}",
-                        .invalid = !valid,
+                        .input_json = if (bad == null) tu.input.items else "{}",
+                        .invalid = bad,
                     } };
                     i += 1;
                 },
@@ -282,15 +282,6 @@ test "anthropic assembler caps accumulated stream bytes across events" {
     a.max_stream_bytes = 2;
     try std.testing.expectEqual(@as(?[]const u8, null), try a.onEvent("ping", "{}"));
     try std.testing.expectError(error.TooLarge, a.onEvent("ping", "{}"));
-}
-
-fn isJsonObject(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
-    var value = json.parseFromSlice(json.Value, gpa, bytes, .{}) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return false;
-    };
-    defer value.deinit();
-    return value.value == .object;
 }
 
 const canonicalizeDuplicateKeys = core.canonicalizeDuplicateKeys;
@@ -482,7 +473,7 @@ fn expectInvalidCall(msg: Message) !void {
     try testing.expectEqual(StopReason.tool_use, msg.stop_reason);
     try testing.expectEqual(@as(usize, 2), msg.content.len);
     try testing.expectEqualStrings("running", msg.content[0].text);
-    try testing.expect(msg.content[1].tool_use.invalid);
+    try testing.expect(msg.content[1].tool_use.invalid != null);
     try testing.expectEqualStrings("{}", msg.content[1].tool_use.input_json);
     try testing.expectEqual(@as(usize, 0), msg.dropped_tool_calls);
 }

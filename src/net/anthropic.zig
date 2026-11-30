@@ -574,7 +574,7 @@ test "cut-off and malformed tool input stop on the task bus with usage and trace
     const Case = struct { stop: []const u8, start: []const u8, fragments: []const []const u8, want: []const u8, turn: []const u8, blocks: usize };
     const cases = [_]Case{
         // Output limit inside the arguments.
-        .{ .stop = "max_tokens", .start = "{}", .fragments = &.{ "{\"command\":", "\"touch should-not-exist" }, .want = "max_tokens", .turn = "max_steps", .blocks = 0 },
+        .{ .stop = "max_tokens", .start = "{}", .fragments = &.{ "{\"command\":", "\"touch should-not-exist" }, .want = "max_tokens", .turn = "max_tokens", .blocks = 0 },
         // The same partial input reported as a tool call.
         .{ .stop = "tool_use", .start = "{}", .fragments = &.{"{\"command\":\"touch should-not-exist"}, .want = "tool_use", .turn = "max_steps", .blocks = 1 },
         // Whitespace replaces a dispatchable start input.
@@ -640,6 +640,12 @@ test "cut-off and malformed tool input stop on the task bus with usage and trace
         try testing.expect(std.mem.indexOf(u8, log_bytes, "\"event\":\"usage\"") != null);
         try testing.expect(std.mem.indexOf(u8, log_bytes, "\"output_tokens\":8192") != null);
         try testing.expect(std.mem.indexOf(u8, log_bytes, "\"event\":\"turn_end\"") != null);
-        try testing.expect(std.mem.indexOf(u8, log_bytes, "\"event\":\"tool_call\"") == null);
+        // The half call never runs: with the call dropped there is no tool_call
+        // at all; an invalid call is traced and answered with an error result.
+        try testing.expectEqual(case.blocks == 1, std.mem.indexOf(u8, log_bytes, "\"event\":\"tool_call\"") != null);
+        try testing.expectEqual(case.blocks == 1, std.mem.indexOf(u8, log_bytes, "\"is_error\":true") != null);
+        // The wire message carries the flags the turn needs.
+        try testing.expectEqual(case.blocks == 1, parsed.value.object.get("invalid_tool_calls") != null);
+        try testing.expectEqual(case.blocks == 0, parsed.value.object.get("dropped_tool_calls") != null);
     }
 }

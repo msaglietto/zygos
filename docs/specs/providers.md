@@ -35,8 +35,8 @@ Per the JSON schema's semantics:
 Diagnostics: `parse(gpa, toml_text, *?Diag)` — on error, `Diag` carries
 `line` (1-based), a static message and, for an error about one provider row
 (a missing `max_tokens`), that row's `name` (`Diag.row()`, copied and truncated
-to 96 bytes). `zygos mission` prints it as `mission: <path>:<line>: provider
-"<name>": <message>`. Errors never leak partial allocations
+to 96 bytes). `Diag.describe` renders `line N: provider "<name>": <message>`;
+`zygos mission` and `zygos task run` print it after their own prefix. Errors never leak partial allocations
 (testing allocator is the leak check).
 
 ## Key resolution & slugs
