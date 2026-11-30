@@ -344,20 +344,38 @@ mutate "turn: an output_recall reply bypasses the trim seam" "$U" \
 mutate "trim: recall is off until a mission turns it on" "$T" \
   "s|const seq: \?u64 = if \(self\.recall_on\)|const seq: ?u64 = if (true)|"
 
-mutate "trim: an id never makes a plain reply reach the raw size" "$T" \
-  "s|        if \(o\.text\.len < raw\.len\) \{|        if (true) {|"
-
-mutate "trim: an id never makes an enveloped reply reach the raw size" "$T" \
-  "s|                if \(with_id\.len < raw\.len\) \{|                if (true) {|"
-
-mutate "trim: a plain reply whose id did not fit leaves nothing in the store" "$T" \
-  "s|        self\.retractRecall\(o\.seq\);\n        return shown;|        return shown;|"
-
-mutate "trim: an enveloped reply whose id did not fit leaves nothing in the store" "$T" \
-  "s|                self\.retractRecall\(o\.seq\);\n            \}\n            return wrapped;|            }\n            return wrapped;|"
-
 mutate "trim: a recall that mentions zygos in the tool's bytes is appended, never folded into a tool line" "$T" \
   "s|        if \(guardsClear\(guards, json_decoded\)\) \{\n            if \(std\.mem\.indexOf\(u8, shown|        if (true) {\n            if (std.mem.indexOf(u8, shown|"
+
+RC=src/worker/trim/recall.zig
+PC=src/worker/policy_config.zig
+
+mutate "trim: an id never makes a reply reach the raw size (plain and enveloped)" "$T" \
+  "s|        if \(out\.len >= raw_len\) return null;\n||"
+
+mutate "trim: a refused id evicts no live entry (fit is decided before the store is touched)" "$T" \
+  "s|        if \(out\.len >= raw_len\) return null;\n        const put = self\.recall\.put\(self\.gpa, stored\) catch return null;|        const put = self.recall.put(self.gpa, stored) catch return null;\n        if (out.len >= raw_len) return null;|"
+
+mutate "trim: resetRecall forgets the previous mission's outputs" "$T" \
+  "s|        self\.recall\.clear\(self\.gpa\);\n||"
+
+mutate "recall: the store evicts oldest-first past the entry cap" "$RC" \
+  "s|self\.entries\.items\.len >= max_entries|false|"
+
+mutate "recall: a long line is cut on a codepoint boundary" "$RC" \
+  "s|            while \(end > start and isContinuation\(line\[end\]\)\) end -= 1;\n||"
+
+mutate "recall: byte_offset starts the first line inside a long line" "$RC" \
+  "s|            start = \@min\(win\.byte_offset, line\.len\);|            start = 0;|"
+
+mutate "recall: trailing blank lines come back" "$RC" \
+  "s|text\\[0 \\.\\. text\\.len - 1\\] else text;|std.mem.trimEnd(u8, text, \x22\x5cn\x22) else text;|"
+
+mutate "policy_config: an id is advertised only when the policy allows output_recall" "$PC" \
+  "s|        if \(r\.verdict == \.allow\) return true;|        _ = r;\n        return true;|"
+
+mutate "policy_config: an MCP tool named like a built-in is refused" "$PC" \
+  "s|if \(std\.mem\.eql\(u8, m\.name, b\.name\)\) return m\.name;|if (false) return m.name;|"
 
 if [ "$fail" -ne 0 ]; then
   echo
