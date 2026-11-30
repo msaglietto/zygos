@@ -342,7 +342,7 @@ mutate "turn: an output_recall reply bypasses the trim seam" "$U" \
   "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return arena\.dupe\(u8, out\);\n||"
 
 mutate "trim: recall is off until a mission turns it on" "$T" \
-  "s|const seq: \?u64 = if \(self\.recall_on\)|const seq: ?u64 = if (true)|"
+  "s|if \\(!self\\.recall_on or !recall_mod|if (false or !recall_mod|"
 
 mutate "trim: a recall that mentions zygos in the tool's bytes is appended, never folded into a tool line" "$T" \
   "s|        if \(guardsClear\(guards, json_decoded\)\) \{\n            if \(std\.mem\.indexOf\(u8, shown|        if (true) {\n            if (std.mem.indexOf(u8, shown|"
