@@ -393,7 +393,7 @@ mutate "compact: a jump that cannot reach the low mark waits before the next one
   "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\)|if (size(transcript.items) <= cfg.high_water)|"
 
 mutate "turn: a too-long refusal that shortening cannot cure tries the next router rung" "$U" \
-  "s|                        if \\(router_fn != null\\) \\{\n                            attempt \\+= 1;|                        if (false) {\n                            attempt += 1;|"
+  "s|                        if \\(router_fn != null\\) \\{\n(                            try tx\\.failure[^\n]*\n)                            attempt \\+= 1;|                        if (false) {\n\$1                            attempt += 1;|"
 
 mutate "turn: the too-long resend is marked in the trace" "$U" \
   "s|\\.retry = retry_reason,|.retry = null,|"
@@ -524,7 +524,7 @@ mutate "retry: at most three retries" "src/net/retry.zig" \
   "s|            if \\(retries >= max_retries\\) return err;\n||"
 
 mutate "retry: a wait never runs past the caller's wall clock" "src/net/retry.zig" \
-  "s#                if \\(elapsed \\+\\| wait > budget\\) return err;\n##"
+  "s#                if \\(elapsed \\+\\| wait \\+\\| min_attempt_ms > budget\\) return err;\n##"
 
 mutate "retry: output that already streamed is never asked again" "src/net/retry.zig" \
   "s|return self\\.dropped and !self\\.output;|return self.dropped;|"
@@ -603,8 +603,35 @@ mutate "retry: a clock far from the date cannot overflow the wait" "src/net/retr
 
 X=src/worker/transcript.zig
 
-mutate "transcript: every line is redacted before it is written" "$X" \
-  "s#try agui\\.redact\\(arena, (try std\\.fmt\\.allocPrint\\(arena, \"\\{\\{\\{s\\}\\}\\}\\\\n\", \\.\\{body\\}\\))\\)#\$1#"
+mutate "transcript: every string of a line is redacted on its decoded text" "$X" \
+  "s#const clean = try agui\\.redact\\(arena, text\\);#const clean = text;#"
+
+mutate "transcript: a string holding JSON is redacted level by level" "$X" \
+  "s#if \\(try redactValue\\(arena, &inner\\)\\) text = try jsonx\\.rawJson\\(arena, inner\\);#_ = \\&inner;#"
+
+mutate "transcript: a secret-named field loses its value whole" "$X" \
+  "s#if \\(e\\.value_ptr\\.\\* == \\.string and secretKey#if (false and e.value_ptr.* == .string and secretKey#"
+
+mutate "transcript: the size cap counts what an earlier run wrote" "$X" \
+  "s#self\\.written = fileSize\\(path\\);#self.written = 0;#"
+
+mutate "transcript: the file is private to the operator" "$X" \
+  "s#\@as\\(c\\.mode_t, 0o600\\)#\@as(c.mode_t, 0o644)#"
+
+mutate "transcript: the folder exists before the first line, whatever it is" "$X" \
+  "s#            makeDir\\(path\\);\n            self\\.written#            self.written#"
+
+mutate "transcript: a directory is not a transcript" "$X" \
+  "s#    if \\(!c\\.S\\.ISREG\\(st\\.mode\\)\\) return error\\.NotAFile;\n##"
+
+mutate "transcript: a long step id is cut to a readable file name" "$X" \
+  "s#step_id\\[0\\.\\.\@min\\(step_id\\.len, max_id_bytes -\\| prefix\\.len\\)\\]#step_id#"
+
+mutate "turn: a provider error that moved to the next rung is written" "$U" \
+  "s#                    try tx\\.failure\\(arena, steps \\+ 1, code\\);\n##"
+
+mutate "turn: a too-long refusal that moved to the next rung is written" "$U" \
+  "s#                            try tx\\.failure\\(arena, steps \\+ 1, context_limit\\.stop_reason\\);\n##"
 
 mutate "transcript: a line past the size cap is dropped" "$X" \
   "s#if \\(!closing and self\\.written \\+ line\\.len > self\\.cap\\) \\{#if (false) {#"

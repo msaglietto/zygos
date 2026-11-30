@@ -780,6 +780,21 @@ fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_bo
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (transcript) |id| {
+        // No events.jsonl needed: a planning folder holds the transcripts.
+        const dir = if (std.mem.endsWith(u8, target, ".jsonl")) (std.fs.path.dirname(target) orelse ".") else std.mem.trimEnd(u8, target, "/");
+        const body = zygos.transcript.readScrubbed(arena, dir, id) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return oom(),
+                error.NotAFile => eprint("mission: transcript \"{s}\" in {s}/{s} is not a file\n", .{ id, dir, zygos.transcript.dir_name }),
+                error.BadId => eprint("mission: bad turn id \"{s}\" (letters, digits, '_', '-' and '.' only)\n", .{id}),
+                error.NotFound => eprint("mission: no transcript \"{s}\" in {s}/{s} (turn ids look like t003-executor)\n", .{ id, dir, zygos.transcript.dir_name }),
+            }
+            return 2;
+        };
+        writeStdout(body);
+        return 0;
+    }
     // Planning root first: fopen("r") on a directory succeeds with an empty
     // read on macOS, so trying the bare target first would render nothing.
     const target_dir = std.mem.trimEnd(u8, target, "/");
@@ -792,18 +807,6 @@ fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_bo
         eprint("mission: no trace at {s} (is this a planning root?)\n", .{target});
         return 2;
     };
-    if (transcript) |id| {
-        const body = zygos.transcript.readScrubbed(arena, dir, id) catch |err| {
-            switch (err) {
-                error.OutOfMemory => return oom(),
-                error.BadId => eprint("mission: bad turn id \"{s}\" (letters, digits, '_', '-' and '.' only)\n", .{id}),
-                error.NotFound => eprint("mission: no transcript \"{s}\" in {s}/{s} (turn ids look like t003-executor)\n", .{ id, dir, zygos.transcript.dir_name }),
-            }
-            return 2;
-        };
-        writeStdout(body);
-        return 0;
-    }
     const out = switch (format) {
         .text => zygos.trace.render(arena, text),
         .agui, .html => agui: {

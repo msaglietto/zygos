@@ -159,7 +159,8 @@ first reply?").
   when its request carries `transcript_path`. `zygos task run` shares the
   driver and would need only that one field in its request
   (`src/worker/task.zig`); it is left off on purpose, so bench trials write
-  none. The folder is created on the first line (mode 0700).
+  none. The folder is created on the first line (mode 0700), and the file is created 0600: it
+  holds whole tool output.
 - **When.** One append per line, closed before the turn goes on, so a killed
   run keeps every line written so far. Fail-open like the trace: an
   unwritable file never changes a turn's outcome.
@@ -178,6 +179,9 @@ first reply?").
     it (`content`, `dropped_tool_calls`). The assistant message the turn
     then keeps (the non-empty text only) is not written again.
   - `note`: the cut-off note the model was sent next.
+  - `error`: `step`, `error`, `action:"next_rung"`. A provider error, or a
+    too-long refusal nothing could shorten, that moved the turn to the next
+    router rung. No message was added; the next `step` line shows the rung.
   - `compressed`: `step`, `saved_bytes`, `reason` (`high_water` or
     `context_too_long`): history compression rewrote old results from here on.
   - `truncated`: `cap_bytes`; see below.
@@ -198,14 +202,18 @@ first reply?").
   the provider received plus the reply it returned (tested). The cut-off note
   may ride in the last user message of a request; the file keeps it as its
   own `note` line.
-- **Redaction.** Every line passes through `agui.redact` (the same name rule
-  and shape rule as the AG-UI projection, see "Redaction" above) before it
-  is written. The scrub is best effort: it does not know a secret that has
-  no key-like name or prefix, and it works on the serialized line, so it can
-  replace a value that is not a JSON string (`"token_offset":-1234567`) and
-  leave a line that does not parse; a reader skips such a line. The system
-  prompt is redacted like the rest.
-- **Size.** At most 8 MiB per file (`transcript.max_bytes`). The line that
+- **Redaction.** Before a line is written its JSON is parsed and every
+  string is scrubbed on its decoded text with `agui.redact` (the same name
+  rule and shape rule as the AG-UI projection, see "Redaction" above). A
+  string that is itself JSON (a tool result holds the tool's JSON reply) is
+  parsed and scrubbed level by level, so quotes escaped any number of times
+  are seen as quotes. A string field whose key names a secret (`api_key`,
+  `password`, ...) is replaced whole. A line with nothing to hide is written
+  byte for byte. The scrub is best effort: it does not know a secret that
+  has no key-like name or prefix. The system prompt and tool-call inputs are
+  scrubbed like the rest.
+- **Size.** At most 8 MiB per file (`transcript.max_bytes`); a writer that
+  opens a file a resumed turn already wrote counts those bytes. The line that
   would cross it is dropped, one `truncated` line is written in its place,
   and from then on only the `end` line is written. No other limit.
 - **Reading.** `zygos mission trace <planning-dir> --transcript <turn_id>`
