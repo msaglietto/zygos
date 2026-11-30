@@ -238,6 +238,79 @@ mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/fi
 mutate "regex: the budget is shared across calls" "src/worker/filter/regex.zig" \
   "s|defer shared\.used = start_used \+ steps;|defer shared.used = start_used;|"
 
+CT=src/worker/filter/container.zig
+LG=src/worker/filter/logs.zig
+GH=src/worker/filter/gh.zig
+
+mutate "dispatch: a cut pipeline keeps only line-oriented families" "$D" \
+  "s|    if \(!line_oriented\) return null;\n||"
+
+mutate "dispatch: a cut listing excludes the totals variant (du, wc)" "$D" \
+  "s|\.listing => sel\.filter == &listing\.run,|.listing => true,|"
+
+mutate "dispatch: a cut long-tail entry must be line-oriented (no on_empty, no short-circuit)" "$D" \
+  "s|\.long_tail => longtail\.isLineOriented\(sel\.filter\),|.long_tail => true,|"
+
+mutate "dispatch: a cut count must be digits (no tail -f, -F)" "$D" \
+  "s|        if \(!std\.ascii\.isDigit\(c\)\) return null;\n        n = n \* 10|        n = n * 10|"
+
+mutate "dispatch: only head and tail consume a cut" "$D" \
+  "s|    if \(!tail and !std\.mem\.eql\(u8, prog, \"head\"\)\) return null;\n||"
+
+mutate "dispatch: a cut input is marked as cut" "$D" \
+  "s|    const cut = sel\.cut orelse return filtered;|    return filtered;|"
+
+mutate "trim: gh, docker and kubectl run only on a proven exit 0 and the whole output" "$T" \
+  "s|sel\.family\.needsCleanWholeOutput\(\) and \(capped or !\(call\.harness_bash and call\.exit_zero\)\)|sel.family.needsCleanWholeOutput() and false|"
+
+mutate "dispatch: gh --json and friends bypass the filter" "$D" \
+  "s|const gh_json_flags = \.\{ \"json\", |const gh_json_flags = .{ |"
+
+mutate "dispatch: docker ps --format and -q bypass the filter" "$D" \
+  "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\" \}, \"q\"\)\) return null;\n        return \.\{ \.family = \.docker, \.filter = &container\.dockerPs \};|return .{ .family = .docker, .filter = &container.dockerPs };|"
+
+mutate "dispatch: kubectl get -o and -w bypass the filter" "$D" \
+  "s|\"ignore-not-found\" \}, \"ow\"|\"ignore-not-found\" }, \"\"|"
+
+mutate "dispatch: gh, docker and kubectl route only as the tool itself" "$D" \
+  "s|        if \(userExecutable\(head\)\) return null;\n||"
+
+mutate "dispatch: state-changing gh commands are mutating" "$D" \
+  "s|    if \(std\.mem\.eql\(u8, exe, \"gh\"\)\) return ghMutates\(&argv\);\n||"
+
+mutate "dispatch: state-changing docker commands are mutating" "$D" \
+  "s|    if \(std\.mem\.eql\(u8, exe, \"docker\"\) or std\.mem\.eql\(u8, exe, \"docker-compose\"\)\) return dockerMutates[^\n]*\n||"
+
+mutate "dispatch: state-changing kubectl commands are mutating" "$D" \
+  "s|    if \(std\.mem\.eql\(u8, exe, \"kubectl\"\)\) return kubectlMutates\(&argv\);\n||"
+
+mutate "logs: output of one JSON value per line passes through" "$LG" \
+  "s|    if \(try longtail\.parsesAsJson\(arena, text\)\) return null;\n||"
+
+mutate "logs: logs whose first line is a JSON object pass through" "$LG" \
+  "s|    if \(firstLineIsJsonObject\(text\)\) return null;\n||"
+
+mutate "logs: error words are filed as errors, not dropped" "$LG" \
+  "s|\"error\", \"fatal\", \"panic\"|\"fatal\", \"panic\"|"
+
+mutate "logs: a short log is left alone" "$LG" \
+  "s|    if \(guard\.countLines\(text\) < min_lines\) return null;\n||"
+
+mutate "container: a container that is not up survives the row cap" "$CT" \
+  "s|if \(i < max_containers or e\.attention\)|if (i < max_containers)|"
+
+mutate "container: a pod that is Running but not ready is listed as an issue" "$CT" \
+  "s| and readyAll\(t\.cell\(row, c_ready\)\)||"
+
+mutate "container: a compose build with an error line is left alone" "$CT" \
+  "s|    if \(guard\.shouldSkipOrErrored\(text\)\) return null;\n\n    var summary|    if (guard.shouldSkip(text)) return null;\n\n    var summary|"
+
+mutate "gh: the latest row per check wins across watch snapshots" "$GH" \
+  "s|                c\.status = status;\n||"
+
+mutate "gh: a run view drops only the successful job and step lines" "$GH" \
+  "s|std\.mem\.startsWith\(u8, t, \"[^\"]*2713[^\"]*\"\)|t.len > 0|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

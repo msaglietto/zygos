@@ -103,6 +103,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .cmd = "ls -la src/worker 2>&1", .label = "ls -la src/worker", .max_exit = 0 },
         .{ .cmd = "find src -name '*.zig' 2>&1", .label = "find src -name *.zig", .max_exit = 0 },
         .{ .cmd = "git grep -n \"pub fn\" 9d092cc -- src 2>&1", .label = "git grep -n \"pub fn\" 9d092cc -- src", .max_exit = 0 },
+        .{ .cmd = "git grep -n \"pub fn\" 9d092cc -- src 2>&1 | head -400", .label = "git grep ... | head -400", .max_exit = 0 },
         .{ .cmd = "zig build test 2>&1", .label = "zig build test", .max_exit = 0 },
         .{ .cmd = "zig build 2>&1", .label = "zig build", .max_exit = 0 },
         // The long-tail table (S8.7) only runs for the harness shell, so the

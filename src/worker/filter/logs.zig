@@ -334,9 +334,9 @@ test "S8.8 logs: a short log, JSON logs and a summary that is not smaller pass t
     // One JSON object per line.
     const jl = try build(a.allocator(), "", 150, "{{\"level\":\"info\",\"n\":{d},\"m\":{d}}}\n");
     try testing.expect((try run(a.allocator(), jl)) == null);
-    // One JSON array per line is data too, though it does not open with `{`.
-    const arrays = try build(a.allocator(), "", 150, "[{d},{d}]\n");
-    try testing.expect((try run(a.allocator(), arrays)) == null);
+    // One JSON string per line is data too, though it opens with neither `{` nor `[`.
+    const strings = try build(a.allocator(), "", 150, "\"heartbeat {d} ok and quiet {d}\"\n");
+    try testing.expect((try run(a.allocator(), strings)) == null);
     // Structured logs with a stray plain line still pass through on the first line.
     const mixed = try std.fmt.allocPrint(a.allocator(), "{s}plain line\n", .{jl});
     try testing.expect((try run(a.allocator(), mixed)) == null);
