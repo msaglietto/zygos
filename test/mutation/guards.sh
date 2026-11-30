@@ -183,7 +183,7 @@ mutate "dispatch: the executable must be literal (select)" "$D" \
   "s|        if \(!literalExecutable\(first\.next\(\) orelse return null\)\) return null;|        _ = first.next() orelse return null;|"
 
 mutate "dispatch: cat executable is checked for literalness (plainCatPath)" "$D" \
-  "s|    if \(!literalExecutable\(head\)\) return null;\n||"
+  "s|(    const head = argv\.next\(\) orelse return null;\n)    if \(!literalExecutable\(head\)\) return null;\n(    if \(!std\.mem\.eql\(u8, basename\(head\), \"cat\"\)\))|\$1\$2|"
 
 mutate "dispatch: git log with an explicit format bypasses the filter" "$D" \
   "s|            if \(explicitLogFormat\(&argv\)\) return null;\n||"

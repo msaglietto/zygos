@@ -268,8 +268,8 @@ pub fn select(tool: []const u8, command: ?[]const u8) ?Selection {
 /// is `brew install`). `cmd` is already wrapper-stripped and shell-meta free.
 fn longTailRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
+    // `select` has already required a literal argv[0].
     const head = it.next() orelse return null;
-    if (!literalExecutable(head)) return null;
     // `./run.sh`, `bin/make`, `~/bin/df`: the user's own program, whatever its
     // name. Only an absolute path into a system or package-manager prefix is
     // the tool itself.
