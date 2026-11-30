@@ -191,6 +191,24 @@ mutate "dispatch: git log with an explicit format bypasses the filter" "$D" \
 mutate "git: a log header is commit plus hex" "src/worker/filter/git.zig" \
   "s|    if \(n < 7 or n > 40\) return false;\n    return n == rest\.len or rest\[n\] == ' ';|    return true;|"
 
+mutate "regex: an exhausted budget is an error, not a quiet no-match" "src/worker/filter/regex.zig" \
+  "s|if \(steps\.\* > budget\) return error\.BudgetExhausted;|if (steps.* > budget) return false;|"
+
+mutate "longtail: a budget or pattern failure aborts the whole entry" "src/worker/filter/longtail.zig" \
+  "s|error\.BudgetExhausted, error\.InvalidPattern => return null,|error.BudgetExhausted, error.InvalidPattern => return text,|"
+
+mutate "longtail: a match_output unless that also matches skips the short-circuit" "src/worker/filter/longtail.zig" \
+  "s|if \(try unless_re\.isMatch\(arena, blob\)\) continue;||"
+
+mutate "trim: the long-tail table runs only on a proven exit 0 from the harness shell" "$T" \
+  "s|sel\.family == \.long_tail and !\(call\.harness_bash and call\.exit_zero\)|sel.family == .long_tail and false|"
+
+mutate "dispatch: state-changing long-tail commands are mutating" "$D" \
+  "s|    return longTailMutates\(exe, &argv\);|    return false;|"
+
+mutate "dispatch: the table is consulted after the other families (du stays listing)" "$D" \
+  "s#    // Only these two[^\n]*\n    inline for \(\.\{ \"du\", \"wc\" \}\) \|t\| \{\n        if \(std\.mem\.eql\(u8, exe, t\)\) return \.\{ \.family = \.listing, \.filter = &listing\.runWithTotal \};\n    \}\n##"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
