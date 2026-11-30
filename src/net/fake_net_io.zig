@@ -101,6 +101,7 @@ pub const SleepLog = struct {
     slept: [8]u64 = undefined,
     n: usize = 0,
     now: i64 = 1_000,
+    wall_ms: i64 = 0,
 
     pub fn env(self: *SleepLog) retry.Env {
         return .{ .ctx = self, .sleepFn = sleep, .monotonicFn = mono, .wallFn = wall };
@@ -115,7 +116,8 @@ pub const SleepLog = struct {
         const self: *SleepLog = @ptrCast(@alignCast(ctx.?));
         return self.now;
     }
-    fn wall(_: ?*anyopaque) i64 {
-        return 0;
+    fn wall(ctx: ?*anyopaque) i64 {
+        const self: *SleepLog = @ptrCast(@alignCast(ctx.?));
+        return self.wall_ms;
     }
 };

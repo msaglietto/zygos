@@ -16,6 +16,9 @@ pub const max_retries: usize = 3;
 pub const backoff_ms = [max_retries]u64{ 2_000, 8_000, 30_000 };
 /// A provider's `Retry-After` is honoured up to this.
 pub const retry_after_cap_ms: u64 = 60_000;
+/// A retry is not started unless this much of the caller's wall clock is left
+/// after its wait: an attempt that cannot finish is only an overrun.
+pub const min_attempt_ms: u64 = 5_000;
 
 /// Statuses that mean "ask again". 400, 401, 403, 413 and every other status
 /// are final (413 and the 400 wordings are the turn's own shrink-and-retry).
@@ -112,6 +115,18 @@ pub fn retryAfterFromHeaders(it: *std.http.HeaderIterator, now_wall_ms: i64) ?u6
     return null;
 }
 
+/// Whether a response may carry an SSE stream: false only when it names a
+/// content type that is not `text/event-stream` (a plain JSON or HTML 200 is
+/// the provider's answer, not a dropped stream, and is not asked again).
+pub fn isEventStream(it: *std.http.HeaderIterator) bool {
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            return std.ascii.indexOfIgnoreCase(h.value, "text/event-stream") != null;
+        }
+    }
+    return true;
+}
+
 /// The wait before retry number `retry_index` (0-based): the provider's
 /// `Retry-After` when it sent one, else the fixed backoff; never above the cap
 /// when it was the provider's.
@@ -122,9 +137,9 @@ pub fn waitMs(retry_index: usize, retry_after_ms: ?u64) u64 {
 
 /// Run `attemptFn(ctx, *Hint)` and ask again while it fails with
 /// `error.Retryable`, as the policy allows. `E` is the attempt's error set and
-/// must contain `Retryable`. After the last retry, or when the next wait would
-/// run past `budget_ms` (the caller's remaining wall clock, counted from this
-/// call), or when the wait is cut short, the `Retryable` error is returned.
+/// must contain `Retryable`. After the last retry, or when the next wait plus
+/// `min_attempt_ms` would run past `budget_ms` (the caller's remaining wall
+/// clock, counted from this call), or when the wait is cut short, the `Retryable` error is returned.
 /// Every other error is final at once.
 pub fn run(
     comptime T: type,
@@ -145,7 +160,7 @@ pub fn run(
             const wait = waitMs(retries, hint.retry_after_ms);
             if (budget_ms) |budget| {
                 const elapsed: u64 = @intCast(@max(env.monotonicMs() - started, 0));
-                if (elapsed +| wait > budget) return err;
+                if (elapsed +| wait +| min_attempt_ms > budget) return err;
             }
             log.warn("provider answered {d}: retry {d}/{d} in {d} ms", .{ hint.status, retries + 1, max_retries, wait });
             env.sleep(wait) catch return err;
@@ -178,7 +193,9 @@ pub fn withTrail(gpa: std.mem.Allocator, out: []const u8, trail: *const Trail) e
 
 /// `Retry-After` value to milliseconds: delta-seconds, or an HTTP-date
 /// (IMF-fixdate) measured against `now_wall_ms`. A date already past is 0.
-/// Anything else is null (the fixed backoff applies).
+/// Anything else, including a date with a year outside 1970 to 9999, is null
+/// (the fixed backoff applies). Never overflows: the value comes from the
+/// network.
 pub fn parseRetryAfter(value: []const u8, now_wall_ms: i64) ?u64 {
     const v = std.mem.trim(u8, value, " \t");
     if (v.len == 0) return null;
@@ -186,11 +203,12 @@ pub fn parseRetryAfter(value: []const u8, now_wall_ms: i64) ?u64 {
         return secs *| 1000;
     } else |_| {}
     const at = parseHttpDate(v) orelse return null;
-    const delta = at - now_wall_ms;
+    const delta = std.math.sub(i64, at, now_wall_ms) catch return null;
     return if (delta <= 0) 0 else @intCast(delta);
 }
 
 /// `Wed, 21 Oct 2015 07:28:00 GMT` to milliseconds since the Unix epoch.
+/// Years 1970 to 9999 only, so no step below can overflow.
 fn parseHttpDate(s: []const u8) ?i64 {
     const comma = std.mem.indexOfScalar(u8, s, ',') orelse return null;
     var it = std.mem.tokenizeScalar(u8, s[comma + 1 ..], ' ');
@@ -200,8 +218,9 @@ fn parseHttpDate(s: []const u8) ?i64 {
     const time_s = it.next() orelse return null;
     const zone = it.next() orelse return null;
     if (!std.mem.eql(u8, zone, "GMT")) return null;
-    const day = std.fmt.parseInt(i64, day_s, 10) catch return null;
-    const year = std.fmt.parseInt(i64, year_s, 10) catch return null;
+    const day = std.fmt.parseInt(u8, day_s, 10) catch return null;
+    const year = std.fmt.parseInt(u16, year_s, 10) catch return null;
+    if (year < 1970 or year > 9999) return null;
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     var month: i64 = 0;
     for (months, 1..) |m, i| {
@@ -209,12 +228,13 @@ fn parseHttpDate(s: []const u8) ?i64 {
     }
     if (month == 0 or day < 1 or day > 31) return null;
     var t = std.mem.splitScalar(u8, time_s, ':');
-    const hh = std.fmt.parseInt(i64, t.next() orelse return null, 10) catch return null;
-    const mm = std.fmt.parseInt(i64, t.next() orelse return null, 10) catch return null;
-    const ss = std.fmt.parseInt(i64, t.next() orelse return null, 10) catch return null;
+    const hh = std.fmt.parseInt(u8, t.next() orelse return null, 10) catch return null;
+    const mm = std.fmt.parseInt(u8, t.next() orelse return null, 10) catch return null;
+    const ss = std.fmt.parseInt(u8, t.next() orelse return null, 10) catch return null;
+    if (t.next() != null) return null;
     if (hh > 23 or mm > 59 or ss > 60) return null;
     const days = daysFromCivil(year, month, day);
-    return ((days * 24 + hh) * 60 + mm) * 60_000 + ss * 1000;
+    return ((days * 24 + hh) * 60 + mm) * 60_000 + @as(i64, ss) * 1000;
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Hinnant's algorithm).
@@ -353,13 +373,22 @@ test "a wait past the remaining wall clock fails now, without sleeping" {
     try testing.expectEqual(@as(usize, 1), script.tries);
 }
 
-test "the wall clock counts time already spent: 2 s fits a 2 s budget, the next 8 s does not" {
+test "the wall clock counts time already spent: 2 s plus the 5 s minimum fits 7 s, the next 8 s does not" {
     var fe: FakeEnv = .{};
     var trail: Trail = .{};
     var script: Script = .{ .statuses = &.{ 429, 429, 200 } };
-    try testing.expectError(error.Retryable, runScript(&fe, 2_000, &trail, &script));
+    try testing.expectError(error.Retryable, runScript(&fe, 7_000, &trail, &script));
     try testing.expectEqualSlices(u64, &.{2_000}, fe.slept[0..fe.slept_n]);
     try testing.expectEqual(@as(usize, 2), script.tries);
+}
+
+test "a retry that would leave under 5 s for its attempt is not started" {
+    var fe: FakeEnv = .{};
+    var trail: Trail = .{};
+    var script: Script = .{ .statuses = &.{ 429, 200 } };
+    try testing.expectError(error.Retryable, runScript(&fe, 6_999, &trail, &script));
+    try testing.expectEqual(@as(usize, 0), fe.slept_n);
+    try testing.expectEqual(@as(usize, 1), script.tries);
 }
 
 test "a cancelled wait gives up instead of retrying early" {
@@ -401,6 +430,36 @@ test "parseRetryAfter: seconds, HTTP-date, past date, garbage" {
     try testing.expectEqual(@as(?u64, null), parseRetryAfter("soon", 0));
     try testing.expectEqual(@as(?u64, null), parseRetryAfter("", 0));
     try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 2015 07:28:00 PST", 0));
+}
+
+test "parseRetryAfter: hostile values never overflow or panic" {
+    // Year far out of range, and every field extreme.
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 300000000 07:28:00 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 1969 07:28:00 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 10000 07:28:00 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, -1 Oct 2015 07:28:00 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 2015 -7:28:00 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 21 Oct 2015 07:28:00:99 GMT", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("Wed, 999999999999 Oct 2015 07:28:00 GMT", 0));
+    // The latest accepted date against the earliest and latest clocks.
+    const far = "Fri, 31 Dec 9999 23:59:59 GMT";
+    try testing.expect(parseRetryAfter(far, std.math.minInt(i64)) == null);
+    try testing.expect(parseRetryAfter(far, std.math.maxInt(i64)).? == 0);
+    try testing.expect(parseRetryAfter(far, 0) != null);
+    // Seconds: negative is not a number here, huge saturates, then the cap applies.
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("-5", 0));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseRetryAfter("18446744073709551615", 0));
+    try testing.expectEqual(@as(?u64, null), parseRetryAfter("18446744073709551616", 0));
+    try testing.expectEqual(@as(u64, retry_after_cap_ms), waitMs(0, parseRetryAfter("18446744073709551615", 0)));
+}
+
+test "isEventStream: only a named non-SSE content type is refused" {
+    var a = std.http.HeaderIterator.init("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n");
+    try testing.expect(isEventStream(&a));
+    var b = std.http.HeaderIterator.init("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n");
+    try testing.expect(!isEventStream(&b));
+    var c = std.http.HeaderIterator.init("HTTP/1.1 200 OK\r\nX: y\r\n\r\n");
+    try testing.expect(isEventStream(&c));
 }
 
 test "waitMs: backoff by index, provider value capped" {

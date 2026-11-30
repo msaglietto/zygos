@@ -10,7 +10,6 @@ const sse = @import("../worker/sse.zig");
 const assembler_mod = @import("../worker/anthropic.zig");
 const channel_mod = @import("../kernel/channel.zig");
 const stream_guard = @import("stream_guard.zig");
-const ticker = @import("ticker.zig");
 const context_limit = @import("../worker/context_limit.zig");
 const retry = @import("retry.zig");
 
@@ -89,8 +88,10 @@ pub fn streamMessages(
         .sender = sender,
     };
     var io_env: retry.IoEnv = .{ .io = io };
+    const env = opts.retry_env orelse io_env.env();
+    attempt.env = env;
     var trail: retry.Trail = .{};
-    const out = retry.run([]u8, AttemptError, opts.retry_env orelse io_env.env(), opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
+    const out = retry.run([]u8, AttemptError, env, opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
         error.Retryable => {
             log.warn("anthropic model {s}: still failing after {d} retries", .{ opts.model, retry.max_retries });
             return error.RetriesExhausted;
@@ -112,6 +113,8 @@ const Attempt = struct {
     uri: std.Uri,
     body: []u8,
     sender: ?*channel_mod.Sender,
+    /// The retry clocks, for a `Retry-After` HTTP-date.
+    env: retry.Env = undefined,
 
     /// `error.Retryable` (with `hint` filled) when the provider said "try
     /// again" or the connection dropped before any output; see retry.zig.
@@ -171,7 +174,13 @@ const Attempt = struct {
         var redirect_buf: [1024]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |err| {
             log.warn("response head failed: {t}", .{err});
-            if (guard != null and shutdown_ctx.fired.load(.acquire)) return error.HttpReceiveFailed;
+            // Only a connection that died is asked again; a redirect, a bad
+            // head or an unsupported encoding fails the same way every time.
+            const dropped = switch (err) {
+                error.ReadFailed, error.WriteFailed, error.HttpConnectionClosing, error.HttpRequestTruncated => true,
+                else => false,
+            };
+            if (!dropped or (guard != null and shutdown_ctx.fired.load(.acquire))) return error.HttpReceiveFailed;
             return error.Retryable;
         };
         if (guard) |*g| g.poke();
@@ -180,7 +189,7 @@ const Attempt = struct {
             log.warn("anthropic answered {d}", .{status});
             if (retry.retryableStatus(status)) {
                 var it = response.head.iterateHeaders();
-                hint.* = .{ .status = status, .retry_after_ms = retry.retryAfterFromHeaders(&it, ticker.nowMs()) };
+                hint.* = .{ .status = status, .retry_after_ms = retry.retryAfterFromHeaders(&it, self.env.wallMs()) };
                 return error.Retryable;
             }
             // std.http.Client asks for gzip/deflate and `reader()` would hand back
@@ -190,6 +199,13 @@ const Attempt = struct {
             var err_window: [std.compress.flate.max_window_len]u8 = undefined;
             const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
             if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+            return error.ApiError;
+        }
+
+        var head_it = response.head.iterateHeaders();
+        if (!retry.isEventStream(&head_it)) {
+            // A 200 that is not a stream is the provider's answer, not a drop.
+            log.warn("200 without an event stream; not asked again", .{});
             return error.ApiError;
         }
 
@@ -264,6 +280,7 @@ fn pump(
                 error.EndOfStream => break :stream,
                 error.ReadFailed => {
                     progress.dropped = true;
+                    progress.output = progress.output or assembler.streamed;
                     log.warn("stream read failed: buffered={d}, activity_updates={d}", .{
                         reader.bufferedLen(), if (guard) |g| g.pokes else 0,
                     });
@@ -301,6 +318,7 @@ fn pump(
     const msg = assembler.message() catch {
         // The stream ended without a complete message.
         progress.dropped = true;
+        progress.output = progress.output or assembler.streamed;
         return error.BadStream;
     };
     return renderMessage(gpa, msg) catch return error.OutOfMemory;
@@ -696,6 +714,67 @@ test "streamMessages over a scripted network: a stream cut after output is not r
     try testing.expectError(error.BadStream, callFake(&net, &log_, null));
     try testing.expectEqual(@as(usize, 1), net.connects);
     try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a Retry-After HTTP-date is measured on the injected wall clock" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("429 Too Many Requests", "Retry-After: Thu, 01 Jan 1970 00:00:10 GMT\r\n", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{ .wall_ms = 4_000 };
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u64, &.{6_000}, log_.slept[0..log_.n]);
+}
+
+test "scripted network: a hostile Retry-After date falls back to the 2 s backoff" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("429 Too Many Requests", "Retry-After: Wed, 21 Oct 300000000 07:28:00 GMT\r\n", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u64, &.{2_000}, log_.slept[0..log_.n]);
+}
+
+test "scripted network: a redirect fails at once, it is not a dropped connection" {
+    const replies = [_][]const u8{fake_net.httpReply("302 Found", "location: http://elsewhere.invalid/x\r\n", "")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.HttpReceiveFailed, callFake(&net, &log_, null));
+    // The client followed the redirect loop itself (its own cap); no retry wait.
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a 200 that is not an event stream fails at once" {
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/html\r\n", "<html>maintenance</html>")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ApiError, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a stream cut after thinking or a tool call start is not retried" {
+    const msg_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1}}}\n\n";
+    const bodies = [_][]const u8{
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"co\"}}\n\n",
+    };
+    inline for (bodies) |body| {
+        const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+        var net: fake_net.FakeNetIo = .{ .replies = &replies };
+        var log_: SleepLog = .{};
+        try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+        try testing.expectEqual(@as(usize, 1), net.connects);
+        try testing.expectEqual(@as(usize, 0), log_.n);
+    }
 }
 
 test "truncated stream (no message_stop) is BadStream, not a crash" {

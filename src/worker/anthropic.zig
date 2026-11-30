@@ -42,6 +42,9 @@ pub const Assembler = struct {
     usage: Usage = .{},
     blocks: std.ArrayList(BlockAcc) = .empty,
     done: bool = false,
+    /// Something reached the live view (text, a tool name or arguments,
+    /// thinking). A drop after this is not asked again (docs/specs/retry.md).
+    streamed: bool = false,
     /// The delta slice returned by onEvent lives here until the next call.
     delta_buf: std.ArrayList(u8) = .empty,
     /// message() materializes into this; freed on deinit.
@@ -156,7 +159,7 @@ pub const Assembler = struct {
                             try input.appendSlice(self.gpa, try core.rawJson(arena.allocator(), value));
                     }
                     try self.blocks.append(self.gpa, .{ .tool_use = .{ .id = id, .name = name, .input = input } });
-                    stream_tap.emit(.tool_name, name);
+                    self.tapEmit(.tool_name, name);
                 } else {
                     // Unknown block kind: keep indexes aligned with a text acc.
                     try self.blocks.append(self.gpa, .{ .text = .empty });
@@ -176,6 +179,7 @@ pub const Assembler = struct {
                     }
                     self.delta_buf.clearRetainingCapacity();
                     try self.delta_buf.appendSlice(self.gpa, text);
+                    if (text.len > 0) self.streamed = true;
                     return self.delta_buf.items;
                 } else if (std.mem.eql(u8, dtype, "input_json_delta")) {
                     const fragment = strField(delta, "partial_json") orelse return error.MalformedEvent;
@@ -189,14 +193,14 @@ pub const Assembler = struct {
                         },
                         .text => return error.MalformedEvent,
                     }
-                    stream_tap.emit(.tool_args, fragment);
+                    self.tapEmit(.tool_args, fragment);
                     return null;
                 } else if (std.mem.eql(u8, dtype, "thinking_delta")) {
                     // Extended-thinking text: live observability only, never
                     // part of the terminal message (the block acc at this
                     // index is the unknown-kind text placeholder — untouched).
                     if (strField(delta, "thinking")) |thought| {
-                        if (thought.len > 0) stream_tap.emit(.thinking, thought);
+                        if (thought.len > 0) self.tapEmit(.thinking, thought);
                     }
                     return null;
                 }
@@ -216,6 +220,11 @@ pub const Assembler = struct {
 
     fn captureUsage(self: *Assembler, u: json.ObjectMap) void {
         core.captureUsage(&self.usage, u);
+    }
+
+    fn tapEmit(self: *Assembler, kind: stream_tap.Kind, bytes: []const u8) void {
+        self.streamed = true;
+        stream_tap.emit(kind, bytes);
     }
 
     pub fn isDone(self: *const Assembler) bool {

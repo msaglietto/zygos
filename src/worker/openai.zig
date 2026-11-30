@@ -44,6 +44,9 @@ pub const Assembler = struct {
     /// tool_calls accumulators addressed by their wire `index`.
     tools: std.ArrayList(ToolAcc) = .empty,
     done: bool = false,
+    /// Something reached the live view (text, a tool name or arguments,
+    /// thinking). A drop after this is not asked again (docs/specs/retry.md).
+    streamed: bool = false,
     delta_buf: std.ArrayList(u8) = .empty,
     materialized: ?[]Block = null,
     /// Tool calls removed because the reply was cut off (see `Message`).
@@ -123,13 +126,13 @@ pub const Assembler = struct {
                 if (strField(f, "name")) |n| {
                     acc.name.clearRetainingCapacity();
                     try acc.name.appendSlice(self.gpa, n);
-                    stream_tap.emit(.tool_name, n);
+                    self.tapEmit(.tool_name, n);
                 }
                 // Accumulate, never parse: arguments arrive as JSON-text
                 // fragments (same rule as anthropic's partial_json).
                 if (strField(f, "arguments")) |frag| {
                     try acc.args.appendSlice(self.gpa, frag);
-                    stream_tap.emit(.tool_args, frag);
+                    self.tapEmit(.tool_args, frag);
                 }
             }
         };
@@ -137,16 +140,22 @@ pub const Assembler = struct {
         // Reasoning-model deltas (DeepSeek/GLM/Minimax dialects) are live
         // observability only — never part of the terminal message.
         if (strField(delta, "reasoning_content") orelse strField(delta, "reasoning")) |thought| {
-            if (thought.len > 0) stream_tap.emit(.thinking, thought);
+            if (thought.len > 0) self.tapEmit(.thinking, thought);
         }
 
         if (strField(delta, "content")) |text| if (text.len > 0) {
             try self.text.appendSlice(self.gpa, text);
             self.delta_buf.clearRetainingCapacity();
             try self.delta_buf.appendSlice(self.gpa, text);
+            if (text.len > 0) self.streamed = true;
             return self.delta_buf.items;
         };
         return null;
+    }
+
+    fn tapEmit(self: *Assembler, kind: stream_tap.Kind, bytes: []const u8) void {
+        self.streamed = true;
+        stream_tap.emit(kind, bytes);
     }
 
     pub fn isDone(self: *const Assembler) bool {
