@@ -17,8 +17,22 @@ pub const Limits = struct {
 pub fn trim(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
     const stripped = try stripAnsi(arena, text);
     const collapsed = try collapseBlankRuns(arena, stripped);
-    return elide(arena, collapsed, limits);
+    return elide(arena, collapsed, limits, .plain);
 }
+
+/// File-read variant of `trim`: same limits and head/tail shape, but the
+/// marker names the exact dropped range and warns that the result is not the
+/// whole file (write_file overwrites, so the model must re-read with
+/// `"raw":true` first). Kept bytes are exact slices of the input: no ANSI
+/// strip and no blank-run collapse, so the reported line numbers and byte
+/// offsets refer to the real file.
+pub fn trimRead(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
+    return elide(arena, text, limits, .read);
+}
+
+const Mode = enum { plain, read };
+
+const read_warning = "this is not the whole file: re-read with \"raw\":true before write_file";
 
 /// Drop CSI (ESC [ … final in 0x40-0x7e) and OSC (ESC ] … BEL | ESC \)
 /// sequences; a lone ESC is dropped too.
@@ -87,7 +101,7 @@ fn marker(arena: std.mem.Allocator, lines: usize, bytes: usize) error{OutOfMemor
     return std.fmt.allocPrint(arena, "[... zygos trimmed {d} lines ({d} bytes) ...]\n", .{ lines, bytes });
 }
 
-fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
+fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode: Mode) error{OutOfMemory}![]const u8 {
     const line_count = std.mem.count(u8, text, "\n") + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
     if (text.len <= limits.max_bytes and line_count <= limits.max_lines) return text;
 
@@ -104,18 +118,27 @@ fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOf
             const dropped_lines = starts.items.len - limits.head_lines - limits.tail_lines;
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(arena, text[0..head_end]);
-            try out.appendSlice(arena, try marker(arena, dropped_lines, tail_start - head_end));
+            const mk = switch (mode) {
+                .plain => try marker(arena, dropped_lines, tail_start - head_end),
+                .read => try std.fmt.allocPrint(
+                    arena,
+                    "[... zygos elided lines {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]\n",
+                    .{ limits.head_lines + 1, starts.items.len - limits.tail_lines, starts.items.len, tail_start - head_end },
+                ),
+            };
+            try out.appendSlice(arena, mk);
             try out.appendSlice(arena, text[tail_start..]);
             if (out.items.len <= limits.max_bytes) return out.items;
-            return byteFallback(arena, out.items, limits);
+            // Read mode cuts the original so reported offsets stay true.
+            return byteFallback(arena, if (mode == .read) text else out.items, limits, mode);
         }
     }
-    return byteFallback(arena, text, limits);
+    return byteFallback(arena, text, limits, mode);
 }
 
 /// Middle-out byte cut for line-poor oversized text (one giant line, or
 /// head+tail still over the cap). Cuts land on UTF-8 boundaries.
-fn byteFallback(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
+fn byteFallback(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode: Mode) error{OutOfMemory}![]const u8 {
     if (text.len <= limits.max_bytes) return text;
     const keep = limits.max_bytes / 2;
     var front_end = @min(keep, text.len);
@@ -127,8 +150,19 @@ fn byteFallback(arena: std.mem.Allocator, text: []const u8, limits: Limits) erro
     const middle = text[front_end..back_start];
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, text[0..front_end]);
-    try out.append(arena, '\n');
-    try out.appendSlice(arena, try marker(arena, std.mem.count(u8, middle, "\n"), middle.len));
+    // Plain mode breaks the line before its marker. Read mode must not: the
+    // cut is mid-line and a line break here would not be in the file, so the
+    // marker sits inline and kept bytes stay exact slices of the input.
+    if (mode == .plain) try out.append(arena, '\n');
+    switch (mode) {
+        .plain => try out.appendSlice(arena, try marker(arena, std.mem.count(u8, middle, "\n"), middle.len)),
+        // Offsets are 0-based, half-open [front_end, back_start).
+        .read => try out.appendSlice(arena, try std.fmt.allocPrint(
+            arena,
+            "[... zygos elided bytes {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]",
+            .{ front_end, back_start, text.len, middle.len },
+        )),
+    }
     try out.appendSlice(arena, text[back_start..]);
     return out.items;
 }
@@ -225,4 +259,152 @@ test "trim never splits a UTF-8 sequence on byte fallback" {
     const out = try trim(arena.allocator(), buf.items, tiny);
     try testing.expect(out.len < buf.items.len);
     try testing.expect(std.unicode.utf8ValidateSlice(out));
+}
+
+fn numbered(alloc: std.mem.Allocator, n: usize, trailing_nl: bool) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var lb: [32]u8 = undefined;
+    var i: usize = 1;
+    while (i <= n) : (i += 1) {
+        try buf.appendSlice(alloc, std.fmt.bufPrint(&lb, "L{d}", .{i}) catch unreachable);
+        if (i < n or trailing_nl) try buf.append(alloc, '\n');
+    }
+    return buf.toOwnedSlice(alloc);
+}
+
+const read_lim: Limits = .{ .max_bytes = 100_000, .max_lines = 20, .head_lines = 5, .tail_lines = 4 };
+
+test "trimRead marker names the exact dropped line range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const input = try numbered(a, 1000, true);
+    const out = try trimRead(a, input, read_lim);
+    try testing.expectStringStartsWith(out, "L1\nL2\nL3\nL4\nL5\n[... zygos elided lines 6-996 of 1000 (");
+    try testing.expect(std.mem.indexOf(u8, out, "); this is not the whole file: re-read with \"raw\":true before write_file ...]\n") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "...]\nL997\nL998\nL999\nL1000\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "L6\n") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "L996\n") == null);
+    // The byte count is exactly the dropped span.
+    const dropped = input.len - (std.mem.indexOf(u8, input, "L6\n").?) - (input.len - std.mem.indexOf(u8, input, "L997\n").?);
+    const want = try std.fmt.allocPrint(a, "of 1000 ({d} bytes)", .{dropped});
+    try testing.expect(std.mem.indexOf(u8, out, want) != null);
+}
+
+test "trimRead byte fallback names the cut offsets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long = "x" ** 500;
+    const out = try trimRead(a, long, tiny);
+    // keep = 100 each side: bytes 100-400 of 500 dropped (300 bytes).
+    try testing.expect(std.mem.indexOf(u8, out, "[... zygos elided bytes 100-400 of 500 (300 bytes); this is not the whole file: re-read with \"raw\":true before write_file ...]") != null);
+    try testing.expect(std.mem.startsWith(u8, out, "x" ** 100 ++ "[..."));
+}
+
+test "trimRead leaves text within limits untouched" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const text = "a\nb\n\n\n\n\nc\n";
+    try testing.expectEqualStrings(text, try trimRead(arena.allocator(), text, .{}));
+}
+
+test "trimRead line range is correct when the file lacks a trailing newline" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const out = try trimRead(a, try numbered(a, 50, false), read_lim);
+    try testing.expect(std.mem.indexOf(u8, out, "elided lines 6-46 of 50 (") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "...]\nL47\nL48\nL49\nL50"));
+}
+
+test "default trim marker is unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const out = try trim(a, try numbered(a, 1000, true), read_lim);
+    try testing.expect(std.mem.indexOf(u8, out, "L5\n[... zygos trimmed 991 lines (") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "bytes) ...]\nL997\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "elided") == null);
+    const bf = try trim(a, "x" ** 500, tiny);
+    try testing.expectEqualStrings("x" ** 100 ++ "\n[... zygos trimmed 0 lines (300 bytes) ...]\n" ++ "x" ** 100, bf);
+}
+
+test "trimRead keeps UTF-8 intact at cut boundaries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const euro = "\u{20ac}" ** 300; // 900 bytes, one line
+    const out = try trimRead(a, euro, tiny);
+    try testing.expect(std.unicode.utf8ValidateSlice(out));
+    try testing.expect(std.mem.indexOf(u8, out, "elided bytes ") != null);
+    // Many-line input whose head+tail still overflows the byte cap.
+    const wide = ("\u{20ac}" ** 80 ++ "\n") ** 30;
+    const out2 = try trimRead(a, wide, .{ .max_bytes = 200, .max_lines = 10, .head_lines = 3, .tail_lines = 2 });
+    try testing.expect(std.unicode.utf8ValidateSlice(out2));
+    try testing.expect(std.mem.indexOf(u8, out2, "elided bytes ") != null);
+}
+
+test "trimRead does not leak" {
+    const a = testing.allocator;
+    const input = try numbered(a, 1000, true);
+    defer a.free(input);
+    var arena = std.heap.ArenaAllocator.init(a);
+    _ = try trimRead(arena.allocator(), input, read_lim);
+    _ = try trimRead(arena.allocator(), "x" ** 500, tiny);
+    arena.deinit();
+}
+
+test "trimRead keeps ANSI escapes byte-for-byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const body = try numbered(a, 100, true);
+    const input = try std.mem.concat(a, u8, &.{ "\x1b[31mred\x1b[0m\n", body, "tail \x1b[32mgreen\x1b[0m\n" });
+    const out = try trimRead(a, input, read_lim);
+    try testing.expect(std.mem.startsWith(u8, out, "\x1b[31mred\x1b[0m\n"));
+    try testing.expect(std.mem.endsWith(u8, out, "tail \x1b[32mgreen\x1b[0m\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "elided lines 6-98 of 102 (") != null);
+}
+
+test "trimRead kept bytes are exact slices of the input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const input = try std.mem.concat(a, u8, &.{ "\x1b[1mh\x1b[0m\n\n\n\n\n", try numbered(a, 200, true), "\x1b]0;t\x07end\n" });
+    const out = try trimRead(a, input, read_lim);
+    const mk = std.mem.indexOf(u8, out, "[... zygos elided").?;
+    const mk_end = std.mem.indexOfPos(u8, out, mk, "...]\n").? + 5;
+    try testing.expect(std.mem.startsWith(u8, input, out[0..mk]));
+    try testing.expect(std.mem.endsWith(u8, input, out[mk_end..]));
+}
+
+test "trimRead byte fallback inserts no bytes the file lacks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // One long line, cut mid-line: a line break at the cut would not be in the file.
+    const input = "0123456789abcdef" ** 40;
+    const out = try trimRead(a, input, tiny);
+    const mk = std.mem.indexOf(u8, out, "[... zygos elided bytes ").?;
+    const mk_end = std.mem.indexOfPos(u8, out, mk, " ...]").? + " ...]".len;
+    try testing.expect(std.mem.startsWith(u8, input, out[0..mk]));
+    try testing.expect(std.mem.endsWith(u8, input, out[mk_end..]));
+    try testing.expect(std.mem.indexOfScalar(u8, out[mk..mk_end], '\n') == null);
+    // The many-line path whose head+tail still overflows falls back to bytes too.
+    const wide = ("0123456789" ** 12 ++ "\n") ** 30;
+    const out2 = try trimRead(a, wide, tiny);
+    const mk2 = std.mem.indexOf(u8, out2, "[... zygos elided bytes ").?;
+    const mk2_end = std.mem.indexOfPos(u8, out2, mk2, " ...]").? + " ...]".len;
+    try testing.expect(std.mem.startsWith(u8, wide, out2[0..mk2]));
+    try testing.expect(std.mem.endsWith(u8, wide, out2[mk2_end..]));
 }

@@ -102,6 +102,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .cmd = "git diff 9d092cc 5cfff2e 2>&1", .label = "git diff 9d092cc 5cfff2e", .max_exit = 1 },
         .{ .cmd = "ls -la src/worker 2>&1", .label = "ls -la src/worker", .max_exit = 0 },
         .{ .cmd = "find src -name '*.zig' 2>&1", .label = "find src -name *.zig", .max_exit = 0 },
+        .{ .cmd = "git grep -n \"pub fn\" 9d092cc -- src 2>&1", .label = "git grep -n \"pub fn\" 9d092cc -- src", .max_exit = 0 },
         .{ .cmd = "zig build test 2>&1", .label = "zig build test", .max_exit = 0 },
         .{ .cmd = "zig build 2>&1", .label = "zig build", .max_exit = 0 },
     };

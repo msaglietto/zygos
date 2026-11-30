@@ -59,7 +59,7 @@ mutate "turn: raw:true bypasses the seam" "$U" \
   "s/if \(input == \.object\) if \(input\.object\.get\(\x22raw\x22\)\) \|v\|/if (false) if (input.object.get(\x22raw\x22)) |v|/"
 
 mutate "turn: seam carries the tool name" "$U" \
-  "s/json\.fmt\(tool_name, \.\{\}\), try rawJson\(arena, input\)/json.fmt(\x22\x22, .{}), try rawJson(arena, input)/"
+  "s/json\.fmt\(tool_name, \.\{\}\), json\.fmt\(function_id/json.fmt(\x22\x22, .{}), json.fmt(function_id/"
 
 D=src/worker/filter/dispatch.zig
 C=src/worker/filter/cache.zig
@@ -75,6 +75,121 @@ mutate "dispatch: only a whitespace-separated trailing 2>&1 is stripped" "$D" \
 
 mutate "dispatch: what follows a cd prefix still fails open on shell syntax" "$D" \
   "s/ or hasShellMeta\(rest\)//"
+
+S=src/worker/filter/search.zig
+R=src/worker/filter/read.zig
+L=src/worker/filter/listing.zig
+
+mutate "search: grep/rg/fatal stderr lines bail out" "$S" \
+  "s|        if \(std\.mem\.startsWith\(u8, line, \x22grep:\x22\) or\n.*?return true;\n||s"
+
+mutate "dispatch: long output-changing grep flags bypass the filter" "$D" \
+  "s|            if \(longBypass\(engine, name\)\) return null;\n||"
+
+mutate "dispatch: short output-changing grep flags bypass the filter" "$D" \
+  "s|            if \(shortBypass\(engine, c\)\) return null;\n||"
+
+mutate "dispatch: an unbalanced quote is shell syntax" "$D" \
+  "s|    return q != \.none;|    return false;|"
+
+mutate "read: lockfile match is an exact basename" "$R" \
+  "s|std\.mem\.eql\(u8, basename, e\[0\]\)|std.mem.endsWith(u8, basename, e[0])|"
+
+mutate "dispatch: read_file lockfiles are keyed by basename" "$D" \
+  "s|lockfileFor\(basename\(path\)\)|lockfileFor(path)|"
+
+mutate "listing: a closing total survives the entry cap" "$L" \
+  "s|if \(t\.ptr == tt\.ptr\)|if (false)|"
+
+mutate "trim: the file path is part of the dedup key" "$T" \
+  "s|\.key = command orelse path,|.key = command,|"
+
+mutate "trim: reads use read-mode elision, not the generic trim" "$T" \
+  "s|\.read_mode = harness_read or cat,|.read_mode = false,|"
+
+mutate "trim: bash cat FILE is a read" "$T" \
+  "s|\.read_mode = harness_read or cat,|.read_mode = harness_read,|"
+
+mutate "trim: read_file treatment is gated on the bus function id (select)" "$T" \
+  "s|\(if \(harness_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
+
+mutate "trim: read_file treatment is gated on the bus function id (elision)" "$T" \
+  "s|const harness_read = std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
+
+mutate "turn: seam carries the bus function id" "$U" \
+  "s|json\.fmt\(function_id, \.\{\}\), try rawJson\(arena, input\)|json.fmt(\x22\x22, .{}), try rawJson(arena, input)|"
+
+mutate "trim: a filtered read gets the plain trim, not read-mode elision" "$T" \
+  "s|if \(read_mode and !did_filter\)|if (read_mode)|"
+
+mutate "search: filename-less N:content lines fall back to flat" "$S" \
+  "s|        if \(d > 0 and d < line\.len and line\[d\] == [^\n]*\n||"
+
+mutate "dispatch: dollar-quote opens ANSI-C quoting only outside quotes" "$D" \
+  "s| and q == \.none\) or|) or|"
+
+mutate "dispatch: an unquoted glob or brace cat operand is not a plain read" "$D" \
+  "s|    if \(path\.len == operand\.len and [^\n]*\n||"
+
+mutate "read: an incomplete lockfile record never yields a collapsed count" "$R" \
+  "s|if \(!complete or pkgs\.items\.len == 0\)|if (!complete and false or pkgs.items.len == 0)|"
+
+mutate "dispatch: grep flags are classified after the shell strips their quotes" "$D" \
+  "s|            if \(c == \x27\x5c\x27\x27 or c == \x27\x22\x27\) \{\n                quote = c;|            if (false) {\n                quote = c;|"
+
+mutate "dispatch: filename-less flags (-h, -I, --no-filename) select flat" "$D" \
+  "s| and !no_filename\)|)|"
+
+mutate "dispatch: a cat operand is judged after unquoting (dash check)" "$D" \
+  "s|path\.len == 0 or path\[0\] == \x27-\x27|path.len == 0 or operand[0] == \x27-\x27|"
+
+mutate "dispatch: a cat operand with parameter expansion is not a plain read" "$D" \
+  "s|    if \(std\.mem\.indexOfScalar\(u8, path, [^\n]*\n||"
+
+mutate "search: grouped output stays under its byte budget" "$S" \
+  "s|max_output_bytes: usize = 12 \* 1024;|max_output_bytes: usize = 1 << 30;|"
+
+mutate "trim: capped bash output gets no completeness-claiming treatment" "$T" \
+  "s|raw\.len >= tools_ops\.output_cap|false|"
+
+mutate "search: grouped output stays under its line budget at record boundaries" "$S" \
+  "s|out_lines \+ record_lines > max_output_lines - marker_reserve_lines|false|"
+
+mutate "dispatch: escaped or expanded search tokens fail open" "$D" \
+  "s|        if \(escapedOrExpanded\(raw_tok\)\) return null;\n||"
+
+mutate "dispatch: git global option values are not the subcommand" "$D" \
+  "s|            if \(gitOptionTakesValue\(t\)\) _ = it\.next\(\) orelse return null;\n||"
+
+mutate "trim: bash cat read mode is gated on the bus function id" "$T" \
+  "s|const cat = harness_bash and|const cat = std.mem.eql(u8, tool, \x22bash\x22) and|"
+
+mutate "dispatch: find with -exec/-ok output is not a listing" "$D" \
+  "s|    if \(std\.mem\.eql\(u8, exe, \x22find\x22\) and findRunsCommands\(cmd\)\) return null;\n||"
+
+mutate "git: log needs a commit header line" "src/worker/filter/git.zig" \
+  "s|    if \(!has_header\) return null;|    if (false) return null;|"
+
+mutate "dispatch: an unquoted expansion in a flag value fails open" "$D" \
+  "s|            if \(unquotedExpansion\(raw_tok\)\) return null;\n||"
+
+mutate "search: a prefix-less file list over the byte budget is still cut" "$S" \
+  "s| and text\.len <= max_output_bytes - marker_reserve_bytes\) return null;|) return null;|"
+
+mutate "trim: a bare-text reply never grows" "$T" \
+  "s|        if \(compressed\.len >= raw\.len\) return self\.sentRaw\(compressed\.len, raw\.len, raw\);\n||"
+
+mutate "dispatch: the executable must be literal (select)" "$D" \
+  "s|        if \(!literalExecutable\(first\.next\(\) orelse return null\)\) return null;|        _ = first.next() orelse return null;|"
+
+mutate "dispatch: cat executable is checked for literalness (plainCatPath)" "$D" \
+  "s|    if \(!literalExecutable\(head\)\) return null;\n||"
+
+mutate "dispatch: git log with an explicit format bypasses the filter" "$D" \
+  "s|            if \(explicitLogFormat\(&argv\)\) return null;\n||"
+
+mutate "git: a log header is commit plus hex" "src/worker/filter/git.zig" \
+  "s|    if \(n < 7 or n > 40\) return false;\n    return n == rest\.len or rest\[n\] == ' ';|    return true;|"
 
 if [ "$fail" -ne 0 ]; then
   echo

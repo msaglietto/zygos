@@ -325,9 +325,11 @@ pub const TurnOrchestrator = struct {
 
     /// The `output::compress` seam (ARCHITECTURE.md M1 line): every ok tool
     /// output is offered to `zygos::output::compress` on the bus. Request is
-    /// `{"content":<str>, "tool":<str>, "input":<the tool's input>}` — the
-    /// context fields (S8.1) let command-aware filters dispatch on what
-    /// actually produced the output; a filter worker that ignores them still
+    /// `{"content":<str>, "tool":<str>, "function_id":<str>, "input":<the
+    /// tool's input>}` — the context fields (S8.1) let command-aware filters
+    /// dispatch on what actually produced the output (`function_id` is the
+    /// bus function that ran, so an MCP tool named like a harness tool is
+    /// told apart); a filter worker that ignores them still
     /// works. Reply `{"content":<str>}`. Nothing registered
     /// (function_not_found) or any malformed reply = pass-through.
     ///
@@ -338,6 +340,7 @@ pub const TurnOrchestrator = struct {
         arena: std.mem.Allocator,
         out: []const u8,
         tool_name: []const u8,
+        function_id: []const u8,
         input: json.Value,
     ) error{OutOfMemory}![]const u8 {
         if (input == .object) if (input.object.get("raw")) |v|
@@ -345,8 +348,8 @@ pub const TurnOrchestrator = struct {
 
         const request = try std.fmt.allocPrint(
             arena,
-            "{{\"content\":{f},\"tool\":{f},\"input\":{s}}}",
-            .{ json.fmt(out, .{}), json.fmt(tool_name, .{}), try rawJson(arena, input) },
+            "{{\"content\":{f},\"tool\":{f},\"function_id\":{f},\"input\":{s}}}",
+            .{ json.fmt(out, .{}), json.fmt(tool_name, .{}), json.fmt(function_id, .{}), try rawJson(arena, input) },
         );
         const res = self.worker.call("zygos::output::compress", request) catch
             return arena.dupe(u8, out);
@@ -699,7 +702,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     switch (tool_res) {
                         .ok => |out| {
                             defer self.gpa.free(out);
-                            const final = try self.compressSeam(arena, out, tool_name, input);
+                            const final = try self.compressSeam(arena, out, tool_name, route.function_id, input);
                             try traceToolResult(arena, trace_path, steps, tool_name, final, false);
                             try results.append(arena, try toolResult(arena, tool_id, final, false));
                         },
@@ -1344,6 +1347,27 @@ test "S8.1: seam request carries tool name and tool input" {
     try testing.expect(std.mem.indexOf(u8, req, "\"tool\":\"runner\"") != null);
     try testing.expect(std.mem.indexOf(u8, req, "\"command\":\"echo hi\"") != null);
     try testing.expect(std.mem.indexOf(u8, req, "\"content\"") != null);
+}
+
+test "compress seam request carries function_id" {
+    var h = try Harness.init(testing.allocator, &.{ tool_use_msg, end_turn_msg });
+    defer h.deinit();
+
+    var spy: SeamSpy = .{ .gpa = testing.allocator };
+    defer spy.deinit();
+    const w = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "seam-spy");
+    defer w.stop();
+    try w.registerFunction("zygos::output::compress", &spy, &SeamSpy.handler);
+
+    const res = try h.runTurnCall(baseRequest(""));
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    spy.mutex.lock();
+    defer spy.mutex.unlock();
+    const req = spy.last_request orelse return error.SeamNeverCalled;
+    // The tool is routed to `test::tool::run`; the seam must say so.
+    try testing.expect(std.mem.indexOf(u8, req, "\"function_id\":\"test::tool::run\"") != null);
 }
 
 const raw_tool_use_msg =
