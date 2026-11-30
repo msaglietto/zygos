@@ -81,7 +81,7 @@ pub fn run(arena: std.mem.Allocator, sel: Selection, text: []const u8) error{Out
 /// Commands that change repo/workspace state, invalidating every cached
 /// result (S8.4). Correctness over hit rate: one mutation clears the cache.
 pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
-    if (std.mem.eql(u8, tool, "write_file")) return true;
+    if (std.mem.eql(u8, tool, "write_file") or std.mem.eql(u8, tool, "edit_file")) return true;
     var cmd = command orelse return false;
     // A `cd DIR &&` prefix hides the real verb from the head check; peel
     // every one (the safe direction here: over-invalidating only costs hits).
@@ -1199,6 +1199,7 @@ test "S8.2: mutating commands are recognized" {
     try testing.expect(isMutating("bash", "/usr/bin/git checkout main"));
     try testing.expect(isMutating("bash", "rm -rf build"));
     try testing.expect(isMutating("write_file", null));
+    try testing.expect(isMutating("edit_file", null));
     try testing.expect(!isMutating("bash", "git status"));
     try testing.expect(!isMutating("bash", "ls -la"));
     try testing.expect(!isMutating("read_file", "whatever"));

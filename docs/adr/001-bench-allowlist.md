@@ -18,6 +18,10 @@ The headless task command installs its own rules: bash, read_file, and write_fil
 
 A bench run cannot reach web_fetch, web_search, or an unlisted MCP tool. A mission run does not gain read_file or write_file from this allowlist. Changing either list is a separate decision.
 
+## Note, 2026-11-30 (file tools in missions)
+
+Missions get `read_file`, `write_file` and `edit_file` (operator decision 2026-11-29; 5.10.0). They are offered by `src/worker/mission/start.zig`, listed in `policy_config.base_offered` and seeded as `allow`. `zygos task run` is unchanged: its tool list, prompt and allowlist stay bash, read_file and write_file, and the bench `read_file` keeps its raw `{"content":...}` reply. The mission `read_file` is a separate bus function, `zygos::tools::read_file_numbered` (numbered lines, `offset`, `limit`), offered under the same model-facing name, so the bench output cannot change. `edit_file` is not offered to the bench and is denied there like any unlisted tool. The statement above that a mission "does not gain read_file or write_file from this allowlist" still holds: the bench allowlist gave missions nothing, this decision did.
+
 ## Note, 2026-11-30
 
 `output_recall` (5.9.0) is offered to mission steps and seeded in `policy_config.base_offered`. It is deliberately not added to the bench allowlist or `benchRules()`: `zygos task run` keeps bash, read_file and write_file, and a `output_recall` call there is denied like any other unlisted tool. The bench trim worker does not turn recall on, so its markers carry no id for a tool the model lacks. Changing the bench list stays a separate decision.

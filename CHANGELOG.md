@@ -6,6 +6,15 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [6.3.0] - 2026-11-30
+
+### Added
+
+- A mission's executor now has file tools. `read_file` returns numbered lines (`cat -n` style: number, tab, text) and takes `offset` (1-based line) and `limit` (lines); it returns the first 2000 lines by default and ends with `[... N more lines; continue with offset=K ...]` when there are more. A line over 2000 bytes is cut and marked, and a binary or non-UTF-8 file is refused. `edit_file {path, old, new, replace_all?}` replaces an exact piece of text: an `old` that is missing or that appears more than once without `replace_all` is refused with the number of matches (`"timeout = 5" appears 3 times in src/app.py. Add surrounding lines to "old", or set replace_all.`), as are an empty or unchanged `old`, a missing file (use `write_file`) and a binary file. It keeps the file's mode and its line endings (a CRLF file stays CRLF). `write_file` is unchanged and is for new files. Each tool's description says when to prefer it to `bash`. All three stay inside the workspace (`Workspace.resolve`) and are not offered to the verifier.
+- The output trim treats a numbered read as a read: the head and tail are exact, and the elision marker says to read the missing lines with `offset` and `limit` (or `"raw":true`). A numbered read is never collapsed as a lockfile (the collapse parses the file's own text). `edit_file` clears the trim's dedup cache like `write_file`.
+- **An existing `.policy` must list `read_file`, `write_file` and `edit_file` (or `*`)** to allow them: a `.policy` replaces the seed and a tool it does not list is denied. Without a `.policy` the seed allows all three. A rule may name a tool by its name; the mission's `read_file` is the bus function `zygos::tools::read_file_numbered`, so a rule naming the bench id `zygos::tools::read_file` refuses the boot as matching no offered tool.
+- `zygos task run` is unchanged: its tools, prompt and `read_file` output are byte-identical (the bench `read_file` ignores `offset` and `limit`). Spec: `docs/specs/file-tools.md`; note in `docs/adr/001-bench-allowlist.md`.
+
 ## [6.2.0] - 2026-11-30
 
 ### Added

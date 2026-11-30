@@ -53,7 +53,8 @@ tuple of rules:
 ## Absent config
 
 No `.policy` key ⇒ the CLI seeds exactly what it
-seeds today: `policySeed(mcp_names)`, which is `bash`, `web_fetch`,
+seeds today: `policySeed(mcp_names)`, which is `bash`, `read_file`,
+`write_file`, `edit_file` (added in 5.10.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written, the start request is unchanged,
 and every existing test stays green. An absent block changes nothing, byte
@@ -126,8 +127,10 @@ Decisions in that table:
   non-empty id.
 - **The tool check is the same rule for tools, and it is the one late row.**
   "Offered" means the tools a mission step can be handed: the base list
-  (`bash`, `web_fetch`, `web_search`, `output_recall`, with function ids
-  `zygos::tools::bash`, `zygos::tools::web_fetch`,
+  (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`,
+  `output_recall`, with function ids `zygos::tools::bash`,
+  `zygos::tools::read_file_numbered`, `zygos::tools::write_file`,
+  `zygos::tools::edit_file`, `zygos::tools::web_fetch`,
   `zygos::tools::web_search`, `zygos::output::recall`) plus every MCP tool's name and function id.
   The MCP names exist only after the MCP children have spawned and
   answered `tools/list`, which needs the kernel up. So this row refuses
@@ -135,8 +138,12 @@ Decisions in that table:
   `zygos::missions::start` is invoked: exit 2, no turn, and the mission
   store is not written (a resume's existing `mission.json` is left as it
   was). Consequences, accepted:
-  - `read_file` and `write_file` are on the bus but never offered to
-    mission steps, so a rule naming them refuses.
+  - `read_file`, `write_file` and `edit_file` are offered to mission steps
+    (docs/specs/file-tools.md), so a rule naming them is accepted. An
+    existing `.policy` that does not list them (or `*`) denies them: add a
+    rule per tool. A rule naming the bench's bus id `zygos::tools::read_file`
+    refuses, since a mission is offered `zygos::tools::read_file_numbered`
+    under the name `read_file`; name the tool, not that id.
   - `zygos::mcp::*` refuses when the file has no `.mcp_servers`. The
     policy block is coupled to the MCP block it governs. A rule that can
     never match is a typo or a stale leftover, and either way the operator
@@ -299,7 +306,7 @@ contract depended on it. That is a minor bump, not a major one.
 Config module (`src/worker/policy_config.zig`, pure, `std.testing.allocator`):
 
 1. `absent policy yields today's seed`: no `.policy` key ⇒ resolve returns
-   the `policySeed` list (bash, web_fetch, web_search, output_recall, MCP names; all allow;
+   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow;
    no step), equal to what the CLI seeds on `master`.
 2. `present policy replaces the seed in file order`
 3. `step pattern round-trips into Rule.step and absent step is null`

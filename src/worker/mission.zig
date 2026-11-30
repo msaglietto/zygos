@@ -4063,3 +4063,51 @@ test "configured ask with an unanswered approval denies and the turn continues" 
     try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[1], "approval_denied") != null);
     try expectSeq(&.{ "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
 }
+
+const tools_mod = @import("tools.zig");
+const tools_ops_mod = @import("tools_ops.zig");
+const policy_config_mod = @import("policy_config.zig");
+
+const file_tools = ",\"tools\":[" ++
+    "{\"name\":\"read_file\",\"function_id\":\"zygos::tools::read_file_numbered\",\"input_schema\":{\"type\":\"object\"}}," ++
+    "{\"name\":\"edit_file\",\"function_id\":\"zygos::tools::edit_file\",\"input_schema\":{\"type\":\"object\"}}]";
+const read_use =
+    \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_r","name":"read_file","input":{"path":"app.py"}}]}
+;
+const edit_use =
+    \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_e","name":"edit_file","input":{"path":"app.py","old":"timeout = 5","new":"timeout = 30"}}]}
+;
+
+test "an executor that calls read_file then edit_file leaves the changed file on disk" {
+    var h = try Harness.init(testing.allocator, &.{ read_use, edit_use, exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const tools = try tools_mod.ToolsWorker.start(testing.allocator, &h.actor, &h.registry, h.root);
+    defer tools.stop();
+    // The absent-config seed: the file tools are allowed with no operator rule.
+    const rules = try policy_config_mod.seed(testing.allocator, &.{});
+    defer testing.allocator.free(rules);
+    const pw = try policy_mod.PolicyWorker.start(testing.allocator, &h.actor, &h.registry, rules);
+    defer pw.stop();
+    try tools_ops_mod.writeFile(testing.allocator, tools.ws, "app.py", "import os\ntimeout = 5\nretries = 2\n");
+
+    var tr = try runTraced(h, seed_and_gate ++ file_tools ++
+        ",\"policy_function\":\"zygos::policy::check\"" ++
+        ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"verifier\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+
+    const got = try tools_ops_mod.readFile(testing.allocator, tools.ws, "app.py");
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("import os\ntimeout = 30\nretries = 2\n", got);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try expectSeq(&.{ "false", "false" }, try traceField(arena, tr.trace, "tool_result", "is_error"));
+    // The model saw numbered lines from read_file before it edited.
+    const outputs = try traceField(arena, tr.trace, "tool_result", "output");
+    try testing.expect(std.mem.indexOf(u8, outputs[0], "     2\\ttimeout = 5\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, outputs[1], "\"replacements\":1") != null);
+}

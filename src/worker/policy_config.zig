@@ -23,9 +23,14 @@ pub const Offered = struct {
 };
 
 /// The built-in tools every mission step can be offered. Also the head of
-/// the absent-config seed, so the two cannot drift.
+/// the absent-config seed, so the two cannot drift. `output_recall` stays
+/// last: `recallAllowed` reads it from the end. `read_file` is the mission
+/// variant (numbered, paged) of the bench tool of the same name.
 pub const base_offered = [_]Offered{
     .{ .name = "bash", .function_id = "zygos::tools::bash" },
+    .{ .name = "read_file", .function_id = "zygos::tools::read_file_numbered" },
+    .{ .name = "write_file", .function_id = "zygos::tools::write_file" },
+    .{ .name = "edit_file", .function_id = "zygos::tools::edit_file" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
     .{ .name = "output_recall", .function_id = "zygos::output::recall" },
@@ -324,7 +329,7 @@ test "absent policy yields today's seed" {
     const names = [_][]const u8{ "tavily_search", "tavily_extract" };
     const want = try mission_boot.policySeed(testing.allocator, &names);
     defer testing.allocator.free(want);
-    try testing.expectEqual(@as(usize, 6), want.len);
+    try testing.expectEqual(@as(usize, 9), want.len);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {
         try testing.expectEqualStrings(w.tool, g.tool);
@@ -335,11 +340,15 @@ test "absent policy yields today's seed" {
 
     // No MCP tools: the bare base seed.
     const bare = try effective(arena, resolved, &base_offered);
-    try testing.expectEqual(@as(usize, 4), bare.rules.len);
+    try testing.expectEqual(@as(usize, 7), bare.rules.len);
     try testing.expectEqualStrings("bash", bare.rules[0].tool);
-    try testing.expectEqualStrings("web_fetch", bare.rules[1].tool);
-    try testing.expectEqualStrings("web_search", bare.rules[2].tool);
-    try testing.expectEqualStrings("output_recall", bare.rules[3].tool);
+    try testing.expectEqualStrings("read_file", bare.rules[1].tool);
+    try testing.expectEqualStrings("write_file", bare.rules[2].tool);
+    try testing.expectEqualStrings("edit_file", bare.rules[3].tool);
+    try testing.expectEqualStrings("web_fetch", bare.rules[4].tool);
+    try testing.expectEqualStrings("web_search", bare.rules[5].tool);
+    try testing.expectEqualStrings("output_recall", bare.rules[6].tool);
+    for (bare.rules) |r| try testing.expectEqual(policy.Verdict.allow, r.verdict);
 }
 
 test "recallAllowed: the seed, a listed allow and a wildcard enable ids; a deny, an omission and another step do not" {
@@ -578,9 +587,11 @@ test "policy step matching no configured step refuses" {
 }
 
 test "policy tool matching no offered tool refuses" {
-    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow }, .{ .tool = \"read_file\", .verdict = .allow } } }", &default_ids, &.{}, "policy[1]: tool \"read_file\" matches no offered tool");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow }, .{ .tool = \"grep\", .verdict = .allow } } }", &default_ids, &.{}, "policy[1]: tool \"grep\" matches no offered tool");
+    // The file tools are offered, by name and by bus function id.
+    try expectAccepted(".{ .policy = .{ .{ .tool = \"read_file\", .verdict = .allow }, .{ .tool = \"edit_*\", .verdict = .allow }, .{ .tool = \"zygos::tools::write_file\", .verdict = .ask } } }", &default_ids, &.{});
     try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::mcp::*\", .verdict = .allow } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::mcp::*\" matches no offered tool");
-    try expectRefusal(".{ .policy = .{ .{ .tool = \"write_*\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"write_*\" matches no offered tool");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"delete_*\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"delete_*\" matches no offered tool");
     // a refused list is never an allow: no rules come back
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -676,7 +687,7 @@ test "no leaks across resolve and refusal paths" {
         ".{ .policy = .{ \"x\" } }",
         ".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow, .extra = 1 } } }",
         ".{ .policy = .{ .{ .tool = \"bash\", .verdict = .deny, .step = \"nope\" } } }",
-        ".{ .policy = .{ .{ .tool = \"read_file\", .verdict = .allow } } }",
+        ".{ .policy = .{ .{ .tool = \"grep\", .verdict = .allow } } }",
         ".{ .policy = .{ .{ .tool = \"bash\"",
         ".{ .policy = 5 }",
     };

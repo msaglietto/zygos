@@ -1,6 +1,8 @@
 //! Agent-tools worker (T5) — bus glue over tools_ops.zig's pure operations.
-//! Registers `zygos::tools::{bash,read_file,write_file}`, all confined to
-//! the workspace root. Operational failures reply as structured payloads
+//! Registers `zygos::tools::{bash,read_file,read_file_numbered,write_file,
+//! edit_file}`, all confined to the workspace root. `read_file` is the bench
+//! tool (raw content); a mission is offered the numbered, paged variant under
+//! the same model-facing name. Operational failures reply as structured payloads
 //! (`{"error":"PathEscapesWorkspace"}`) so the model sees them as tool
 //! results; only malformed requests fail the bus call.
 
@@ -40,7 +42,9 @@ pub const ToolsWorker = struct {
         errdefer self.worker.stop();
         try self.worker.registerFunction("zygos::tools::bash", self, &bashHandler);
         try self.worker.registerFunction("zygos::tools::read_file", self, &readHandler);
+        try self.worker.registerFunction(ops.read_numbered_function, self, &readNumberedHandler);
         try self.worker.registerFunction("zygos::tools::write_file", self, &writeHandler);
+        try self.worker.registerFunction("zygos::tools::edit_file", self, &editHandler);
         return self;
     }
 
@@ -94,6 +98,44 @@ pub const ToolsWorker = struct {
         return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(content, .{})});
     }
 
+    /// The mission `read_file`: numbered lines, `offset` (1-based) and `limit`.
+    /// Not counted in `lines_read`, which is the bench's source-line record.
+    fn readNumberedHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        const path = strField(obj, "path") orelse return error.Failed;
+        const offset = jsonx.uintFieldOr(obj, "offset", 1);
+        const limit = jsonx.uintFieldOr(obj, "limit", ops.read_default_limit);
+
+        const content = ops.readNumbered(self.gpa, self.ws, path, offset, limit) catch |err| switch (err) {
+            error.NotText => return errorMessage(arena, "{s} is not UTF-8 text, so read_file cannot show it. Use bash (for example `file` or `xxd`).", .{path}),
+            else => return opError(arena, err),
+        };
+        defer self.gpa.free(content);
+        return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(content, .{})});
+    }
+
+    fn editHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        const path = strField(obj, "path") orelse return error.Failed;
+        const old = strField(obj, "old") orelse return error.Failed;
+        const new = strField(obj, "new") orelse return error.Failed;
+        const replace_all = if (obj.get("replace_all")) |v| (v == .bool and v.bool) else false;
+
+        const outcome = ops.editFile(self.gpa, self.ws, path, old, new, replace_all) catch |err| switch (err) {
+            error.NotFound => return errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
+            else => return opError(arena, err),
+        };
+        switch (outcome) {
+            .replaced => |n| return std.fmt.allocPrint(arena, "{{\"ok\":true,\"replacements\":{d}}}", .{n}),
+            .rejected => |msg| {
+                defer self.gpa.free(msg);
+                return errorMessage(arena, "{s}", .{msg});
+            },
+        }
+    }
+
     fn writeHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
         const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
         const obj = try parseObject(arena, request_json);
@@ -108,6 +150,12 @@ pub const ToolsWorker = struct {
 fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemory }![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return std.fmt.allocPrint(arena, "{{\"error\":\"{t}\"}}", .{err});
+}
+
+/// `{"error":"<message>"}` for a failure the model can act on.
+fn errorMessage(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}![]const u8 {
+    const msg = try std.fmt.allocPrint(arena, fmt, args);
+    return std.fmt.allocPrint(arena, "{{\"error\":{f}}}", .{json.fmt(msg, .{})});
 }
 
 fn parseObject(arena: std.mem.Allocator, request_json: []const u8) error{Failed}!json.ObjectMap {
@@ -230,4 +278,107 @@ test "write then read round-trips over the bus; escapes are structured errors" {
     defer b.deinit(testing.allocator);
     try testing.expect(b == .ok);
     try testing.expectEqual(@as(u64, 1), h.tools.linesRead());
+}
+
+/// One bus call; the reply parsed, the caller frees nothing but `deinit`s the result.
+fn callParsed(h: *Harness, id: []const u8, request: []const u8) !json.Parsed(json.Value) {
+    const res = try h.caller.call(id, request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    return json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+}
+
+fn writeVia(h: *Harness, path: []const u8, content: []const u8) !void {
+    const req = try std.fmt.allocPrint(testing.allocator, "{{\"path\":{f},\"content\":{f}}}", .{ json.fmt(path, .{}), json.fmt(content, .{}) });
+    defer testing.allocator.free(req);
+    const w = try h.caller.call("zygos::tools::write_file", req);
+    defer w.deinit(testing.allocator);
+    try testing.expect(w == .ok);
+}
+
+test "bench read_file keeps its raw reply, and ignores offset and limit" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "a.txt", "alpha\nbeta\ngamma\n");
+
+    var plain = try callParsed(h, "zygos::tools::read_file", "{\"path\":\"a.txt\"}");
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 1), plain.value.object.count());
+    try testing.expectEqualStrings("alpha\nbeta\ngamma\n", plain.value.object.get("content").?.string);
+
+    var paged = try callParsed(h, "zygos::tools::read_file", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}");
+    defer paged.deinit();
+    try testing.expectEqualStrings("alpha\nbeta\ngamma\n", paged.value.object.get("content").?.string);
+}
+
+test "mission read_file numbers lines and honours offset and limit" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "a.txt", "alpha\nbeta\ngamma\n");
+
+    var all = try callParsed(h, ops.read_numbered_function, "{\"path\":\"a.txt\"}");
+    defer all.deinit();
+    try testing.expectEqualStrings("     1\talpha\n     2\tbeta\n     3\tgamma\n", all.value.object.get("content").?.string);
+
+    var window = try callParsed(h, ops.read_numbered_function, "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}");
+    defer window.deinit();
+    try testing.expectEqualStrings("     2\tbeta\n[... 1 more lines; continue with offset=3 ...]", window.value.object.get("content").?.string);
+
+    // Zero and a bad type fall back to the defaults rather than failing the call.
+    var zero = try callParsed(h, ops.read_numbered_function, "{\"path\":\"a.txt\",\"offset\":0,\"limit\":\"x\"}");
+    defer zero.deinit();
+    try testing.expectEqualStrings("     1\talpha\n     2\tbeta\n     3\tgamma\n", zero.value.object.get("content").?.string);
+
+    var esc = try callParsed(h, ops.read_numbered_function, "{\"path\":\"../../etc/passwd\"}");
+    defer esc.deinit();
+    try testing.expectEqualStrings("PathEscapesWorkspace", esc.value.object.get("error").?.string);
+    // Not the bench's source-line record.
+    try testing.expectEqual(@as(u64, 0), h.tools.linesRead());
+
+    try writeVia(h, "bin.dat", "a\x00b");
+    var bin = try callParsed(h, ops.read_numbered_function, "{\"path\":\"bin.dat\"}");
+    defer bin.deinit();
+    try testing.expect(std.mem.indexOf(u8, bin.value.object.get("error").?.string, "not UTF-8 text") != null);
+}
+
+test "edit_file over the bus replaces text and reports a rejection as an error message" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "src/app.py", "timeout = 5\nx\ntimeout = 5\ny = 1\n");
+
+    var amb = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\"}");
+    defer amb.deinit();
+    try testing.expectEqualStrings(
+        "\"timeout = 5\" appears 2 times in src/app.py. Add surrounding lines to \"old\", or set replace_all.",
+        amb.value.object.get("error").?.string,
+    );
+
+    var one = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"y = 1\",\"new\":\"y = 2\"}");
+    defer one.deinit();
+    try testing.expect(one.value.object.get("ok").?.bool);
+    try testing.expectEqual(@as(i64, 1), one.value.object.get("replacements").?.integer);
+
+    var all = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"src/app.py\",\"old\":\"timeout = 5\",\"new\":\"timeout = 30\",\"replace_all\":true}");
+    defer all.deinit();
+    try testing.expectEqual(@as(i64, 2), all.value.object.get("replacements").?.integer);
+
+    var read = try callParsed(h, "zygos::tools::read_file", "{\"path\":\"src/app.py\"}");
+    defer read.deinit();
+    try testing.expectEqualStrings("timeout = 30\nx\ntimeout = 30\ny = 2\n", read.value.object.get("content").?.string);
+
+    var gone = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"nope.py\",\"old\":\"a\",\"new\":\"b\"}");
+    defer gone.deinit();
+    try testing.expectEqualStrings("nope.py does not exist. Use write_file to create it.", gone.value.object.get("error").?.string);
+
+    var esc = try callParsed(h, "zygos::tools::edit_file", "{\"path\":\"../x\",\"old\":\"a\",\"new\":\"b\"}");
+    defer esc.deinit();
+    try testing.expectEqualStrings("PathEscapesWorkspace", esc.value.object.get("error").?.string);
+}
+
+test "edit_file without old or new is a malformed request" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const res = try h.caller.call("zygos::tools::edit_file", "{\"path\":\"a.txt\",\"old\":\"a\"}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res != .ok);
 }

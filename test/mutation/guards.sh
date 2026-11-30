@@ -111,10 +111,10 @@ mutate "trim: bash cat FILE is a read" "$T" \
   "s|\.read_mode = harness_read or cat,|.read_mode = harness_read,|"
 
 mutate "trim: read_file treatment is gated on the bus function id (select)" "$T" \
-  "s|\(if \(harness_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
+  "s|\(if \(harness_read and !numbered_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
 
 mutate "trim: read_file treatment is gated on the bus function id (elision)" "$T" \
-  "s|const harness_read = std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
+  "s|const harness_read = numbered_read or std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
 
 mutate "turn: seam carries the bus function id" "$U" \
   "s|json\.fmt\(function_id, \.\{\}\), try rawJson\(arena, input\)|json.fmt(\x22\x22, .{}), try rawJson(arena, input)|"
@@ -686,6 +686,64 @@ mutate "mission_boot: --transcript and --format together are usage" "src/worker/
 
 mutate "mission_boot: --transcript belongs to trace only" "src/worker/mission_boot.zig" \
   "s#if \\(out\\.verb != \\.trace or i >= argv\\.len\\) return error\\.Usage;\n            out\\.transcript#if (i >= argv.len) return error.Usage;\n            out.transcript#"
+
+OPS=src/worker/tools_ops.zig
+TL=src/worker/tools.zig
+ST=src/worker/mission/start.zig
+
+mutate "file tools: edit_file refuses an old that matches several times without replace_all" "$OPS" \
+  "s| or \(count > 1 and !replace_all\)||"
+
+mutate "file tools: edit_file refuses an old that matches nowhere" "$OPS" \
+  "s|if \(count == 0 or|if (false or|"
+
+mutate "file tools: edit_file refuses an unchanged text" "$OPS" \
+  "s|    if \(std\.mem\.eql\(u8, old, new\)\) return reject\([^\n]*\n||"
+
+mutate "file tools: edit_file refuses a binary or non-UTF-8 file" "$OPS" \
+  "s|    if \(!isText\(content\)\) \{\n        return reject|    if (false) {\n        return reject|"
+
+mutate "file tools: edit_file keeps a CRLF file CRLF" "$OPS" \
+  "s|    const crlf = isCrlf\(content\);|    const crlf = false;|"
+
+mutate "file tools: edit_file refuses a result over the read cap" "$OPS" \
+  "s|    if \(new_len > read_cap\) return error\.TooLarge;\n||"
+
+mutate "file tools: a numbered read says where the next window starts" "$OPS" \
+  "s|    if \(last < total\) \{|    if (false) {|"
+
+mutate "file tools: a numbered read refuses a binary or non-UTF-8 file" "$OPS" \
+  "s|    if \(!isText\(content\)\) return error\.NotText;\n||"
+
+mutate "file tools: a long line is cut on a codepoint boundary" "$OPS" \
+  "s|    while \(end > 0 and \(s\[end\] & 0xc0\) == 0x80\) end -= 1;\n||"
+
+mutate "file tools: the bench read_file keeps its raw reply" "$TL" \
+  "s|registerFunction\(\x22zygos::tools::read_file\x22, self, &readHandler\)|registerFunction(\x22zygos::tools::read_file\x22, self, &readNumberedHandler)|"
+
+mutate "file tools: edit_file is registered on the bus" "$TL" \
+  "s|        try self\.worker\.registerFunction\(\x22zygos::tools::edit_file\x22, self, &editHandler\);\n||"
+
+mutate "file tools: a mission is offered edit_file" "$ST" \
+  "s|\{\{\x22name\x22:\x22edit_file\x22,|{{\x22name\x22:\x22edit_fil\x22,|"
+
+mutate "file tools: a mission is offered read_file (numbered)" "$ST" \
+  "s|\x22function_id\x22:\x22zygos::tools::read_file_numbered\x22|\x22function_id\x22:\x22zygos::tools::read_file\x22|"
+
+mutate "file tools: the seed and the offered list name edit_file" "$PC" \
+  "s|    \.\{ \.name = \x22edit_file\x22, \.function_id = \x22zygos::tools::edit_file\x22 \},\n||"
+
+mutate "file tools: a numbered read is never collapsed as a lockfile" "$T" \
+  "s| and !numbered_read\) dispatch\.selectRead| ) dispatch.selectRead|"
+
+mutate "file tools: the numbered read function id is a harness read" "$T" \
+  "s|const harness_read = numbered_read or |const harness_read = |"
+
+mutate "file tools: the trim seam knows a numbered read" "$T" \
+  "s|\n                \.numbered_read = numbered_read,||"
+
+mutate "file tools: edit_file invalidates the dedup cache" "$D" \
+  "s| or std\.mem\.eql\(u8, tool, \x22edit_file\x22\)||"
 
 if [ "$fail" -ne 0 ]; then
   echo

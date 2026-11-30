@@ -20,6 +20,7 @@ pub const recall_mod = @import("trim/recall.zig");
 pub const Limits = text_mod.Limits;
 pub const trim = text_mod.trim;
 const trimRead = text_mod.trimRead;
+const trimReadNumbered = text_mod.trimReadNumbered;
 
 const rawJson = jsonx.rawJson;
 const strField = jsonx.strField;
@@ -630,27 +631,34 @@ pub const TrimWorker = struct {
         read_mode: bool,
         /// The harness shell: its reply is cut at `tools_ops.output_cap`.
         harness_bash: bool,
+        /// A mission `read_file` reply: numbered lines, so the lockfile
+        /// collapse (which parses the file's own text) cannot read it, and
+        /// the elision marker points at `offset`/`limit`.
+        numbered_read: bool = false,
         /// The reply proves the command exited 0. Set from the envelope, never
         /// from the text; the long-tail table (S8.7) runs only on it.
         exit_zero: bool = false,
 
         const read_function = "zygos::tools::read_file";
+        const read_numbered_function = tools_ops.read_numbered_function;
         const bash_function = "zygos::tools::bash";
 
         /// `read_file` and `cat` treatment is gated on the bus function id: an
         /// MCP tool that happens to be named `read_file` or `bash` is somebody
         /// else's reply.
         fn classify(tool: []const u8, function_id: []const u8, command: ?[]const u8, path: ?[]const u8) Call {
-            const harness_read = std.mem.eql(u8, function_id, read_function);
+            const numbered_read = std.mem.eql(u8, function_id, read_numbered_function);
+            const harness_read = numbered_read or std.mem.eql(u8, function_id, read_function);
             const harness_bash = std.mem.eql(u8, function_id, bash_function);
             const cat = harness_bash and dispatch.plainCatPath(command) != null;
             return .{
                 .tool = tool,
                 .key = command orelse path,
                 .selection = dispatch.select(tool, command) orelse
-                    (if (harness_read) dispatch.selectRead(tool, path) else null),
+                    (if (harness_read and !numbered_read) dispatch.selectRead(tool, path) else null),
                 .read_mode = harness_read or cat,
                 .harness_bash = harness_bash,
+                .numbered_read = numbered_read,
             };
         }
     };
@@ -715,7 +723,7 @@ pub const TrimWorker = struct {
         // text is a summary: its line numbers are not the file's, so it gets
         // the plain trim.
         const final = if (read_mode and !did_filter)
-            try trimRead(arena, text, self.limits)
+            (if (call.numbered_read) try trimReadNumbered(arena, text, self.limits) else try trimRead(arena, text, self.limits))
         else
             try trim(arena, text, self.limits);
         self.note(.{ .filtered = did_filter, .sent = final.len });
@@ -2607,6 +2615,45 @@ test "non-lockfile read_file gets read-mode elision, not generic trim" {
     try testing.expect(std.mem.indexOf(u8, text, "elided lines 4-63 of 65") != null);
     try testing.expect(std.mem.indexOf(u8, text, "raw") != null);
     try testing.expect(std.mem.indexOf(u8, text, "zygos trimmed") == null);
+}
+
+test "mission read_file: numbered text is elided exactly, and a lockfile is not collapsed" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{ .max_bytes = 4096, .max_lines = 10, .head_lines = 3, .tail_lines = 2 }, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const numbered_fn = tools_ops.read_numbered_function;
+
+    // Numbered lines: the head and tail survive byte for byte, the marker
+    // points at offset/limit, and it does not talk about write_file.
+    var body: std.ArrayList(u8) = .empty;
+    for (1..66) |i| try body.print(arena, "{d: >6}\t\x1b[31mrow {d}\x1b[0m\n", .{ i, i });
+    const raw = try envelopeOf(arena, "content", body.items);
+    const content = try seamCall(h, arena, raw, "read_file", numbered_fn, try readInput(arena, "src/main.zig"));
+    const text = (try json.parseFromSliceLeaky(json.Value, arena, content, .{})).object.get("content").?.string;
+    try testing.expect(std.mem.startsWith(u8, text, "     1\t\x1b[31mrow 1\x1b[0m\n     2\t"));
+    try testing.expect(std.mem.indexOf(u8, text, "[... zygos elided 60 of 65 lines (") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "read the missing lines with offset and limit") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "write_file") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "zygos trimmed") == null);
+
+    // A numbered Cargo.lock is not the file's text: the collapse must not run.
+    var lock: std.ArrayList(u8) = .empty;
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, try cargoLockText(arena, 40), '\n');
+    while (lines.next()) |line| : (n += 1) try lock.print(arena, "{d: >6}\t{s}\n", .{ n + 1, line });
+    const lock_raw = try envelopeOf(arena, "content", lock.items);
+    const lock_content = try seamCall(h, arena, lock_raw, "read_file", numbered_fn, try readInput(arena, "Cargo.lock"));
+    try testing.expect(std.mem.indexOf(u8, lock_content, "zygos read:") == null);
+    try testing.expect(std.mem.indexOf(u8, lock_content, "zygos elided") != null);
+
+    tw.mutex.lock();
+    const s = tw.stats;
+    tw.mutex.unlock();
+    try testing.expectEqual(@as(usize, 0), s.matched);
 }
 
 test "mcp tool named read_file gets no read treatment" {

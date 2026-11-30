@@ -30,9 +30,19 @@ pub fn trimRead(arena: std.mem.Allocator, text: []const u8, limits: Limits) erro
     return elide(arena, text, limits, .read);
 }
 
-const Mode = enum { plain, read };
+/// A mission `read_file` reply (numbered, paged lines): same exact-slice
+/// elision as `trimRead`. The marker cannot name file line numbers, since the
+/// reply may start at an `offset`, so it counts reply lines and points at
+/// `offset`/`limit`; a numbered read is never the input of `write_file`
+/// (`edit_file` needs only the text it changes), so it does not warn about that.
+pub fn trimReadNumbered(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
+    return elide(arena, text, limits, .read_numbered);
+}
+
+const Mode = enum { plain, read, read_numbered };
 
 const read_warning = "this is not the whole file: re-read with \"raw\":true before write_file";
+const read_numbered_warning = "read the missing lines with offset and limit, or \"raw\":true for the whole reply";
 
 /// Drop CSI (ESC [ … final in 0x40-0x7e) and OSC (ESC ] … BEL | ESC \)
 /// sequences; a lone ESC is dropped too.
@@ -125,12 +135,17 @@ fn elide(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode: Mode)
                     "[... zygos elided lines {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]\n",
                     .{ limits.head_lines + 1, starts.items.len - limits.tail_lines, starts.items.len, tail_start - head_end },
                 ),
+                .read_numbered => try std.fmt.allocPrint(
+                    arena,
+                    "[... zygos elided {d} of {d} lines ({d} bytes); " ++ read_numbered_warning ++ " ...]\n",
+                    .{ dropped_lines, starts.items.len, tail_start - head_end },
+                ),
             };
             try out.appendSlice(arena, mk);
             try out.appendSlice(arena, text[tail_start..]);
             if (out.items.len <= limits.max_bytes) return out.items;
             // Read mode cuts the original so reported offsets stay true.
-            return byteFallback(arena, if (mode == .read) text else out.items, limits, mode);
+            return byteFallback(arena, if (mode != .plain) text else out.items, limits, mode);
         }
     }
     return byteFallback(arena, text, limits, mode);
@@ -160,6 +175,11 @@ fn byteFallback(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode
         .read => try out.appendSlice(arena, try std.fmt.allocPrint(
             arena,
             "[... zygos elided bytes {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]",
+            .{ front_end, back_start, text.len, middle.len },
+        )),
+        .read_numbered => try out.appendSlice(arena, try std.fmt.allocPrint(
+            arena,
+            "[... zygos elided bytes {d}-{d} of {d} ({d} bytes); " ++ read_numbered_warning ++ " ...]",
             .{ front_end, back_start, text.len, middle.len },
         )),
     }
@@ -290,6 +310,21 @@ test "trimRead marker names the exact dropped line range" {
     const dropped = input.len - (std.mem.indexOf(u8, input, "L6\n").?) - (input.len - std.mem.indexOf(u8, input, "L997\n").?);
     const want = try std.fmt.allocPrint(a, "of 1000 ({d} bytes)", .{dropped});
     try testing.expect(std.mem.indexOf(u8, out, want) != null);
+}
+
+test "trimReadNumbered keeps the kept lines exact and points at offset and limit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const input = try numbered(a, 1000, true);
+    const out = try trimReadNumbered(a, input, read_lim);
+    try testing.expectStringStartsWith(out, "L1\nL2\nL3\nL4\nL5\n[... zygos elided 991 of 1000 lines (");
+    try testing.expect(std.mem.indexOf(u8, out, "); read the missing lines with offset and limit, or \"raw\":true for the whole reply ...]\nL997\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "write_file") == null);
+    const fb = try trimReadNumbered(a, "x" ** 500, tiny);
+    try testing.expect(std.mem.indexOf(u8, fb, "[... zygos elided bytes 100-400 of 500 (300 bytes); read the missing lines with offset and limit") != null);
+    try testing.expectEqualStrings(input[0..20], (try trimReadNumbered(a, input[0..20], .{}))[0..20]);
 }
 
 test "trimRead byte fallback names the cut offsets" {
