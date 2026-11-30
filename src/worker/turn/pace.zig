@@ -18,6 +18,8 @@ pub const stop_at: usize = 6;
 pub const Sig = struct {
     h: std.hash.Wyhash = std.hash.Wyhash.init(0),
     calls: usize = 0,
+    /// The step cannot be compared (a malformed call, operator steering).
+    broken: bool = false,
 
     fn field(self: *Sig, tag: u8, bytes: []const u8) void {
         self.h.update(&.{tag});
@@ -56,7 +58,7 @@ pub const Pace = struct {
     /// Records a finished step; returns the run length of equal steps. A step
     /// without calls ends any run.
     pub fn observe(self: *Pace, sig: *Sig) usize {
-        if (sig.calls == 0) {
+        if (sig.calls == 0 or sig.broken) {
             self.run = 0;
             return 0;
         }
@@ -120,6 +122,17 @@ test "pace: equal steps count up, a different one or an empty one starts over" {
     try testing.expectEqual(@as(usize, 0), p.observe(&none));
     var again = sigOf("read_file", "{\"command\":\"pwd\"}", "b");
     try testing.expectEqual(@as(usize, 1), p.observe(&again));
+}
+
+test "pace: a broken step ends a run and never starts one" {
+    var p: Pace = .{};
+    var a = sigOf("bash", "{}", "x");
+    try testing.expectEqual(@as(usize, 1), p.observe(&a));
+    var b = sigOf("bash", "{}", "x");
+    b.broken = true;
+    try testing.expectEqual(@as(usize, 0), p.observe(&b));
+    var c = sigOf("bash", "{}", "x");
+    try testing.expectEqual(@as(usize, 1), p.observe(&c));
 }
 
 test "pace: two calls in a step make one signature, order matters" {

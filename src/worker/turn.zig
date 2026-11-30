@@ -582,6 +582,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     var steps: usize = 0;
     var attempt: usize = 0; // provider failures so far (U3 escalation ladder)
     var pace: pace_mod.Pace = .{};
+    var cause: ?[]const u8 = null; // why a max_steps stop came: "repeat", else null
     var repeat_stop = false; // the same step six times in a row: stop like max_steps
     var stop: []const u8 = "end_turn";
     try tx.start(arena, turn_id orelse (if (tx.path) |p| transcript_mod.idFromPath(p) else ""), model, system, tools_json, max_steps, transcript.items);
@@ -596,6 +597,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         if (steps == max_steps or repeat_stop) {
             state = try Fsm.apply(state, .step_budget_exhausted);
             stop = "max_steps";
+            if (repeat_stop) cause = "repeat";
             break :turn;
         }
         // Wall clock: a step never starts past the budget, so a bounded
@@ -873,13 +875,14 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     const tool_name = strField(block.object, "name") orelse "";
                     const input = block.object.get("input") orelse json.Value.null;
                     log.info("turn {s} step {d}: tool {s}", .{ turn_id orelse "?", steps, tool_name });
+                    const input_json = try rawJson(arena, input);
                     try trace_mod.emit(arena, trace_path, .{ .tool_call = .{
                         .turn_id = turn_id orelse "",
                         .step = @intCast(steps),
                         .tool = tool_name,
-                        .input = try trace_mod.clip(arena, try rawJson(arena, input)),
+                        .input = try trace_mod.clip(arena, input_json),
                     } });
-                    results.sig.call(tool_name, try rawJson(arena, input));
+                    results.sig.call(tool_name, input_json);
 
                     if (self.pollAborted(ctl)) {
                         state = try Fsm.apply(state, .abort); // dispatching → stopped
@@ -897,6 +900,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     // runs, and the model is told why so it can send the call
                     // again. (An unknown tool is reported as that, above.)
                     if (invalidWhy(invalid_calls, tool_id)) |why| {
+                        results.sig.broken = true; // its input is stored as {}: not comparable
                         const text = try invalidArgsText(arena, tool_name, why);
                         try traceToolResult(arena, trace_path, steps, tool_name, text, true);
                         try results.result(arena, tool_id, text, true);
@@ -938,7 +942,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     }
 
                     const tool_input = try boundedInput(arena, input, route.function_id, wall_clock_ms, started_ms);
-                    const tool_res = self.worker.call(route.function_id, try rawJson(arena, tool_input)) catch |err|
+                    // Only bash under a wall clock gets a changed input.
+                    const tool_json = if (wall_clock_ms == null) input_json else try rawJson(arena, tool_input);
+                    const tool_res = self.worker.call(route.function_id, tool_json) catch |err|
                         return err;
                     switch (tool_res) {
                         .ok => |out| {
@@ -959,6 +965,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // user message through the FSM's steering path.
                 if (try self.drainSteer(ctl, arena)) |stext| {
                     state = try Fsm.apply(state, .steer); // → steering
+                    results.sig.broken = true; // the operator spoke: a new situation
                     try results.text(arena, try std.fmt.allocPrint(
                         arena,
                         "{{\"type\":\"text\",\"text\":{f}}}",
@@ -986,6 +993,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         .turn_id = turn_id orelse "",
         .stop = stop,
         .steps = @intCast(steps),
+        .cause = cause,
     } });
     try tx.end(arena, stop, steps, null);
     deltas.mutex.lock();
@@ -993,8 +1001,14 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     deltas.mutex.unlock();
     return try std.fmt.allocPrint(
         arena,
-        "{{\"stop\":{f},\"steps\":{d},\"deltas\":{f},\"transcript\":[{s}]}}",
-        .{ json.fmt(stop, .{}), steps, json.fmt(delta_text, .{}), try joinComma(arena, transcript.items) },
+        "{{\"stop\":{f},\"steps\":{d}{s},\"deltas\":{f},\"transcript\":[{s}]}}",
+        .{
+            json.fmt(stop, .{}),
+            steps,
+            if (cause != null) ",\"cause\":\"repeat\"" else "",
+            json.fmt(delta_text, .{}),
+            try joinComma(arena, transcript.items),
+        },
     );
 }
 
@@ -3892,6 +3906,8 @@ test "pacing: the same call with the same result three times is nudged, six time
     try testing.expectEqual(@as(usize, 0), countIn(res.ok, "run this 6 times"));
     try testing.expectEqual(@as(usize, 6), h.tool.calls);
     try expectAlternating(h.provider.all.items[5]);
+    // The reply says why, so a mission can tell it from running out of steps.
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"cause\":\"repeat\"") != null);
 }
 
 test "pacing: the same call with a different result is not a repeat" {
@@ -3904,6 +3920,8 @@ test "pacing: the same call with a different result is not a repeat" {
     try testing.expectEqualStrings("max_steps", out.stop);
     try testing.expectEqual(@as(i64, 9), out.steps);
     try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+    // Plain exhaustion carries no cause.
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "\"cause\""));
 }
 
 test "pacing: a change in the middle starts the count over" {
@@ -3965,4 +3983,92 @@ test "pacing: a cut-off reply between the repeats neither counts nor breaks the 
     // sits between), so it first appears in the request after it (index 4).
     try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[3], "times with the same result"));
     try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[4], nudge_3));
+}
+
+test "pacing: the repeat stop is marked on the turn_end trace event, plain exhaustion is not" {
+    var h = try Harness.init(testing.allocator, &.{runnerStep("{\"command\":\"echo hi\"}")});
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{dir});
+    defer testing.allocator.free(tpath);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator,
+        \\{"model":"fake-1","system":"s","max_steps":60,"turn_id":"tr","trace_path":TRACEPATH,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+    , "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"stop\":\"max_steps\",\"steps\":6,\"cause\":\"repeat\"") != null);
+}
+
+test "pacing: a call whose arguments were malformed is never part of a repeat" {
+    const bad =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_bad","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_bad","name":"runner","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{bad});
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("9"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 9), out.steps);
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "\"cause\""));
+}
+
+test "pacing: operator steering resets the repeat count" {
+    var h = try Harness.init(testing.allocator, &.{tool_use_msg});
+    defer h.deinit();
+    // The tool steers the turn on every run, so every step carries steering.
+    const steerer = try CallingTool.start(
+        testing.allocator,
+        &h.actor,
+        &h.registry,
+        "zygos::turns::steer",
+        "{\"turn_id\":\"t-steer\",\"text\":\"keep going\"}",
+    );
+    defer steerer.stop();
+    const res = try h.runTurnCall(
+        \\{"model":"fake-1","system":"s","max_steps":8,"turn_id":"t-steer",
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+    );
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 8), out.steps); // not 6: no repeat stop
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
+}
+
+test "pacing: a cut-off on the five-left step moves the note to the next results, with the true count" {
+    var script: [9][]const u8 = undefined;
+    for (distinct_steps[0..6], 0..) |m, i| script[i] = m;
+    script[6] = cut_empty_msg; // step 7 of 12: five left, but no results to carry the note
+    script[7] = distinct_steps[6];
+    script[8] = end_turn_msg;
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("12"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[7], "steps left"));
+    try testing.expectEqual(@as(usize, 1), countIn(h.provider.all.items[8], "4 steps left. Finish and check your work."));
+    try testing.expectEqual(@as(usize, 0), countIn(h.provider.all.items[8], steps_left_note));
+    try expectAlternating(h.provider.all.items[8]);
 }

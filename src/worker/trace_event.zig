@@ -151,6 +151,8 @@ pub const TraceEvent = union(enum) {
         steps: i64 = 0,
         /// serialized as "error"
         err: ?[]const u8 = null,
+        /// Why a `max_steps` stop came, when not plain exhaustion: "repeat".
+        cause: ?[]const u8 = null,
     };
 };
 
@@ -220,14 +222,18 @@ pub fn body(arena: std.mem.Allocator, ev: TraceEvent) error{OutOfMemory}![]const
             "\"event\":\"steer\",\"text\":{f}",
             .{json.fmt(s.text, .{})},
         ),
-        .turn_end => |te| if (te.err) |e| std.fmt.allocPrint(
+        .turn_end => |te| try std.fmt.allocPrint(
             arena,
-            "\"event\":\"turn_end\",\"turn_id\":{f},\"stop\":{f},\"steps\":{d},\"error\":{f}",
-            .{ json.fmt(te.turn_id, .{}), json.fmt(te.stop, .{}), te.steps, json.fmt(e, .{}) },
-        ) else std.fmt.allocPrint(
-            arena,
-            "\"event\":\"turn_end\",\"turn_id\":{f},\"stop\":{f},\"steps\":{d}",
-            .{ json.fmt(te.turn_id, .{}), json.fmt(te.stop, .{}), te.steps },
+            "\"event\":\"turn_end\",\"turn_id\":{f},\"stop\":{f},\"steps\":{d}{s}{s}{s}{s}",
+            .{
+                json.fmt(te.turn_id, .{}),
+                json.fmt(te.stop, .{}),
+                te.steps,
+                if (te.err != null) ",\"error\":" else "",
+                if (te.err) |e| try std.fmt.allocPrint(arena, "{f}", .{json.fmt(e, .{})}) else "",
+                if (te.cause != null) ",\"cause\":" else "",
+                if (te.cause) |c| try std.fmt.allocPrint(arena, "{f}", .{json.fmt(c, .{})}) else "",
+            },
         ),
     };
 }
@@ -372,6 +378,7 @@ pub fn parse(arena: std.mem.Allocator, line: []const u8) ?Parsed {
         .stop = str(obj, "stop") orelse "?",
         .steps = int(obj, "steps"),
         .err = str(obj, "error"),
+        .cause = str(obj, "cause"),
     } } else return null;
 
     return .{ .ts = ts, .event = ev };
@@ -527,6 +534,9 @@ test "body: every variant serializes byte-identical to the legacy emitters" {
     try expectBody(
         \\"event":"turn_end","turn_id":"t1","stop":"failed","steps":0,"error":"route_exhausted"
     , .{ .turn_end = .{ .turn_id = "t1", .stop = "failed", .steps = 0, .err = "route_exhausted" } });
+    try expectBody(
+        \\"event":"turn_end","turn_id":"t1","stop":"max_steps","steps":6,"cause":"repeat"
+    , .{ .turn_end = .{ .turn_id = "t1", .stop = "max_steps", .steps = 6, .cause = "repeat" } });
 }
 
 test "parse: body round-trips through a full line for every variant" {

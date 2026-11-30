@@ -846,6 +846,30 @@ mutate "turn: every step is observed for repeats" "$U" \
 mutate "mission boot: a role turn gets 60 steps by default" "src/worker/mission_boot.zig" \
   "s#role_max_steps: i64 = 60,#role_max_steps: i64 = 24,#"
 
+mutate "pace: a broken step (malformed call, steering) is never a repeat" "$P" \
+  "s#if \\(sig\\.calls == 0 or sig\\.broken\\)#if (sig.calls == 0)#"
+
+mutate "turn: a malformed call makes its step incomparable" "$U" \
+  "s#results\\.sig\\.broken = true; // its input[^\\n]*\\n##"
+
+mutate "turn: operator steering makes its step incomparable" "$U" \
+  "s#results\\.sig\\.broken = true; // the operator[^\\n]*\\n##"
+
+mutate "turn: a repeat stop is marked with its cause" "$U" \
+  "s#if \\(repeat_stop\\) cause = \x22repeat\x22;##"
+
+mutate "turn: the reply carries the cause" "$U" \
+  "s#if \\(cause != null\\) \x22,\\\\\x22cause\\\\\x22:\\\\\x22repeat\\\\\x22\x22 else \x22\x22#\x22\x22#"
+
+mutate "trace: turn_end writes the cause" "src/worker/trace_event.zig" \
+  "s#if \\(te\\.cause != null\\) \x22,\\\\\x22cause\\\\\x22:\x22 else \x22\x22#\x22\x22#"
+
+mutate "role turn: a repeat cause is read from the reply" "src/worker/mission/role_turn.zig" \
+  "s#\\.repeat else \\.steps#.steps else .steps#"
+
+mutate "mission: a repeat stop gets its own feedback" "src/worker/mission.zig" \
+  "s#the previous attempt repeated the same tool call 6 times#the previous attempt ran out of steps#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
