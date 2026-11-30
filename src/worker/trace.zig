@@ -223,6 +223,9 @@ fn renderLine(
             try appendFmt(gpa, &w, "  step {d}: {s} via {s}", .{ s.step, try safe(arena, s.model), try safe(arena, s.provider) });
             if (s.attempt > 0) try appendFmt(gpa, &w, " (attempt {d})", .{s.attempt});
         },
+        .provider_retry => |r| try appendFmt(gpa, &w, "    ↻ {s} answered {d}; try {d} after {d} ms", .{
+            try safe(arena, r.provider), r.status, r.try_no, r.wait_ms,
+        }),
         .tool_call => |tc| try appendFmt(gpa, &w, "    tool {s} {s}", .{ try safe(arena, tc.tool), try safe(arena, tc.input) }),
         .tool_result => |tr| try appendFmt(gpa, &w, "      → {d}B{s}: {s}", .{
             tr.bytes, if (tr.is_error) " ERROR" else "", try safe(arena, tr.output),

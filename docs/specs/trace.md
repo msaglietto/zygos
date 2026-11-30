@@ -47,6 +47,7 @@ Variants: `mission`, `pipeline`, `policy`, `approval_asked`, `approval_decided`,
   pipeline existed carry neither field and the old state names; parse
   reads them as "cursor not recorded".
 - `step` carries `provider`, `model` and `attempt` (the router rung). When the turn sends a step again because the provider refused the request as too long, the repeated `step` event also carries `"retry":"context_too_long"`; when it continues after a reply cut off at the output limit the next `step` event carries `"retry":"cut_off"`. The line is absent on a first send.
+- `provider_retry` is written after a provider call returns, once per time the call asked the provider again (docs/specs/retry.md): `{"event":"provider_retry","turn_id","step","provider","model","try":3,"status":429,"wait_ms":8000}`. `try` is the try number the wait led to (the first retry is 2, so a call that succeeded on its third try has `try` 2 and 3); `status` is the provider's HTTP status, 0 for a connection that dropped before any output. `attempt` on `step` is the router rung and does not count retries. A call that gave up writes none (it has no reply to carry them); the next rung's `step` shows it.
 - `role_start` and `role_end` carry `role` = the step id.
 
 - `body()` serializes byte-identical to the historical fmt-string emitters —

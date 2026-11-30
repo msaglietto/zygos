@@ -408,6 +408,12 @@ pub const Model = struct {
                 self.attempt = s.attempt;
                 try self.replaceOwned(&self.step_model, s.model);
             },
+            .provider_retry => |r| {
+                var color: [24]u8 = undefined;
+                try self.log.appendFmt("{s}↻ {s} answered {d}; try {d} after {d} ms{s}", .{
+                    theme.fg(&color, theme.Color.accent), r.provider, r.status, r.try_no, r.wait_ms, theme.reset,
+                });
+            },
             .tool_call => |tc| {
                 // Dispatch: the streaming box (if any) hands over to the running
                 // tool list fed by this event. Narration streamed before this

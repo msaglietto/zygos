@@ -21,6 +21,7 @@ pub const TraceEvent = union(enum) {
     task_start: Task,
     task_done: Task,
     step: Step,
+    provider_retry: ProviderRetry,
     tool_call: ToolCall,
     tool_result: ToolResult,
     usage: Usage,
@@ -111,6 +112,20 @@ pub const TraceEvent = union(enum) {
         /// first send.
         retry: ?[]const u8 = null,
     };
+    /// One retry of a step's provider call, written after the call returns
+    /// (docs/specs/retry.md): the provider answered `status` (0 = the
+    /// connection dropped before any output), the call waited `wait_ms` and
+    /// asked again as try number `try_no` (2 is the first retry). `attempt` on
+    /// the step is the router rung and is not touched by retries.
+    pub const ProviderRetry = struct {
+        turn_id: []const u8 = "",
+        step: i64 = 0,
+        provider: []const u8 = "?",
+        model: []const u8 = "?",
+        try_no: i64 = 0,
+        status: i64 = 0,
+        wait_ms: i64 = 0,
+    };
     pub const ToolCall = struct {
         turn_id: []const u8 = "",
         step: i64 = 0,
@@ -180,6 +195,11 @@ pub fn body(arena: std.mem.Allocator, ev: TraceEvent) error{OutOfMemory}![]const
                 .{ json.fmt(s.turn_id, .{}), s.step, json.fmt(s.provider, .{}), json.fmt(s.model, .{}), s.attempt, retry },
             );
         },
+        .provider_retry => |r| std.fmt.allocPrint(
+            arena,
+            "\"event\":\"provider_retry\",\"turn_id\":{f},\"step\":{d},\"provider\":{f},\"model\":{f},\"try\":{d},\"status\":{d},\"wait_ms\":{d}",
+            .{ json.fmt(r.turn_id, .{}), r.step, json.fmt(r.provider, .{}), json.fmt(r.model, .{}), r.try_no, r.status, r.wait_ms },
+        ),
         .tool_call => |tc| std.fmt.allocPrint(
             arena,
             "\"event\":\"tool_call\",\"turn_id\":{f},\"step\":{d},\"tool\":{f},\"input\":{f}",
@@ -321,6 +341,14 @@ pub fn parse(arena: std.mem.Allocator, line: []const u8) ?Parsed {
         .model = str(obj, "model") orelse "?",
         .attempt = int(obj, "attempt"),
         .retry = str(obj, "retry"),
+    } } else if (std.mem.eql(u8, name, "provider_retry")) .{ .provider_retry = .{
+        .turn_id = str(obj, "turn_id") orelse "",
+        .step = int(obj, "step"),
+        .provider = str(obj, "provider") orelse "?",
+        .model = str(obj, "model") orelse "?",
+        .try_no = int(obj, "try"),
+        .status = int(obj, "status"),
+        .wait_ms = int(obj, "wait_ms"),
     } } else if (std.mem.eql(u8, name, "tool_call")) .{ .tool_call = .{
         .turn_id = str(obj, "turn_id") orelse "",
         .step = int(obj, "step"),
@@ -482,6 +510,9 @@ test "body: every variant serializes byte-identical to the legacy emitters" {
         \\"event":"step","turn_id":"t1","step":4,"provider":"p","model":"m","attempt":0,"retry":"context_too_long"
     , .{ .step = .{ .turn_id = "t1", .step = 4, .provider = "p", .model = "m", .retry = "context_too_long" } });
     try expectBody(
+        \\"event":"provider_retry","turn_id":"t1","step":2,"provider":"p","model":"m","try":3,"status":429,"wait_ms":8000
+    , .{ .provider_retry = .{ .turn_id = "t1", .step = 2, .provider = "p", .model = "m", .try_no = 3, .status = 429, .wait_ms = 8000 } });
+    try expectBody(
         \\"event":"tool_call","turn_id":"t1","step":1,"tool":"bash","input":"{\"command\":\"ls\"}"
     , .{ .tool_call = .{ .turn_id = "t1", .step = 1, .tool = "bash", .input = "{\"command\":\"ls\"}" } });
     try expectBody(
@@ -525,6 +556,7 @@ test "parse: body round-trips through a full line for every variant" {
         .{ .task_start = .{ .index = 1, .total = 2, .desc = "d" } },
         .{ .task_done = .{ .index = 2, .total = 2, .desc = "d" } },
         .{ .step = .{ .turn_id = "t", .step = 3, .provider = "p", .model = "m", .attempt = 1 } },
+        .{ .provider_retry = .{ .turn_id = "t", .step = 3, .provider = "p", .model = "m", .try_no = 2, .status = 0, .wait_ms = 2000 } },
         .{ .tool_call = .{ .turn_id = "t", .step = 3, .tool = "bash", .input = "{}" } },
         .{ .tool_result = .{ .step = 3, .tool = "bash", .is_error = true, .bytes = 9, .output = "no" } },
         .{ .usage = .{ .turn_id = "t", .step = 3, .input_tokens = 10, .output_tokens = 2 } },

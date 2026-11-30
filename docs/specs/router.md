@@ -23,6 +23,11 @@ the config is operator-authored).
 }
 ```
 
+A rung is only left after the call to it has failed for good: the provider
+clients first ask the same model again on 429, 500, 502, 503, 529 or a dropped
+connection, up to three times (docs/specs/retry.md), and only then answer
+`Failed`.
+
 `attempts` is the escalation ladder: attempt N uses entry N; N beyond the end
 ⇒ `route_exhausted` (the caller fails its turn). Unknown `step_id` falls back
 to `default` (same exhaustion rule). Empty/absent `default` + unknown step ⇒

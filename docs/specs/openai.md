@@ -39,6 +39,14 @@ terminal message **in the provider-neutral shape the turn driver consumes**
   mirrored to `worker/stream_tap.zig` (fail-open, TUI live view); thinking
   rides `reasoning_content` on this dialect.
 
+## Retries
+
+`streamChat` (and `anthropic.streamMessages`) wrap one request/response cycle in
+`retry.run`: 429, 500, 502, 503, 529 and a connection that drops before any
+output are asked again, up to three times, never after output streamed
+(docs/specs/retry.md). Errors: `RetriesExhausted` once the retries are used up
+(the provider worker maps every client error to `Failed`).
+
 ## API (mirrors anthropic.Assembler)
 
 `Assembler.init/deinit`, `onEvent(data_json) !?[]const u8` (no event name —

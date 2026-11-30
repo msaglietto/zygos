@@ -511,6 +511,57 @@ mutate "providers: the diagnostic names the row" "src/config/providers.zig" \
 mutate "openai translate: text blocks of one user message are separated" "src/worker/openai.zig" \
   "s|if \\(texts\\.items\\.len > 0\\) try texts\\.appendSlice\\(arena, \"\\\\n\\\\n\"\\);\n||"
 
+mutate "retry: a 400 is not a retryable status" "src/net/retry.zig" \
+  "s|429, 500, 502, 503, 529 => true|400, 429, 500, 502, 503, 529 => true|"
+
+mutate "retry: a provider's Retry-After replaces the backoff" "src/net/retry.zig" \
+  "s#    if \\(retry_after_ms\\) \\|ra\\| return \@min\\(ra, retry_after_cap_ms\\);\n##"
+
+mutate "retry: a provider's Retry-After is capped at 60 s" "src/net/retry.zig" \
+  "s#return \@min\\(ra, retry_after_cap_ms\\);#return ra;#"
+
+mutate "retry: at most three retries" "src/net/retry.zig" \
+  "s|            if \\(retries >= max_retries\\) return err;\n||"
+
+mutate "retry: a wait never runs past the caller's wall clock" "src/net/retry.zig" \
+  "s#                if \\(elapsed \\+\\| wait > budget\\) return err;\n##"
+
+mutate "retry: output that already streamed is never asked again" "src/net/retry.zig" \
+  "s|return self\\.dropped and !self\\.output;|return self.dropped;|"
+
+mutate "trace: a provider_retry line keeps its try number" "src/worker/trace_event.zig" \
+  "s|\\.try_no = int\\(obj, \"try\"\\),|.try_no = 0,|"
+
+mutate "turn: the provider's retries are traced" "$U" \
+  "s|    try emitProviderRetries\\([^\n]*\n||"
+
+mutate "turn: the provider is told the wall clock left" "$U" \
+  "s#\\.\\{wall -\\| elapsedMs\\(started_ms\\)\\}#.{\@as(u64, 0) *\\| wall}#"
+
+mutate "net openai: a retryable status is asked again" "src/net/openai.zig" \
+  "s#if \\(retry\\.retryableStatus\\(status\\)\\) \\{#if (false) {#"
+
+mutate "net openai: Retry-After is read from the response" "src/net/openai.zig" \
+  "s#\\.retry_after_ms = retry\\.retryAfterFromHeaders\\(&it, ticker\\.nowMs\\(\\)\\)#.retry_after_ms = null#"
+
+mutate "net openai: a connection that drops before any reply is asked again" "src/net/openai.zig" \
+  "s#(response head failed: \\{t\\}\", \\.\\{err\\}\\);\n[^\n]*\n            )return error\\.Retryable;#\$1return error.HttpReceiveFailed;#"
+
+mutate "net openai: a stream cut after output is not asked again" "src/net/openai.zig" \
+  "s#err == error\\.BadStream and progress\\.retryable\\(\\) and !idle_cut#err == error.BadStream and !idle_cut#"
+
+mutate "net anthropic: a retryable status is asked again" "src/net/anthropic.zig" \
+  "s#if \\(retry\\.retryableStatus\\(status\\)\\) \\{#if (false) {#"
+
+mutate "net anthropic: Retry-After is read from the response" "src/net/anthropic.zig" \
+  "s#\\.retry_after_ms = retry\\.retryAfterFromHeaders\\(&it, ticker\\.nowMs\\(\\)\\)#.retry_after_ms = null#"
+
+mutate "net anthropic: a connection that drops before any reply is asked again" "src/net/anthropic.zig" \
+  "s#(response head failed: \\{t\\}\", \\.\\{err\\}\\);\n[^\n]*\n            )return error\\.Retryable;#\$1return error.HttpReceiveFailed;#"
+
+mutate "net anthropic: a stream cut after output is not asked again" "src/net/anthropic.zig" \
+  "s#err == error\\.BadStream and progress\\.retryable\\(\\) and !idle_cut#err == error.BadStream and !idle_cut#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

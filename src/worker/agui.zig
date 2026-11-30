@@ -194,6 +194,13 @@ const Projector = struct {
                 const route: Route = .{ .provider = s.provider, .model = s.model };
                 if (p.top()) |lane| lane.route = route else p.run_route = route;
             },
+            .provider_retry => |r| try p.emit(
+                "CUSTOM",
+                ts,
+                ",\"name\":\"zygos.provider_retry\",\"value\":{{\"step\":{d},\"provider\":{f},\"model\":{f},\"try\":{d},\"status\":{d},\"wait_ms\":{d}}}",
+                .{ r.step, jstr(r.provider), jstr(r.model), r.try_no, r.status, r.wait_ms },
+                .{ .lane = p.laneId() },
+            ),
             .tool_call => |tc| {
                 p.calls += 1;
                 const id = try std.fmt.allocPrint(a, "call-{d}", .{p.calls});
