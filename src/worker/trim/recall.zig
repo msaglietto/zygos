@@ -53,15 +53,18 @@ pub const Store = struct {
         return seq;
     }
 
-    /// Drop an entry whose id never reached the model.
-    pub fn remove(self: *Store, gpa: std.mem.Allocator, seq: u64) void {
-        for (self.entries.items, 0..) |e, i| {
-            if (e.seq != seq) continue;
-            _ = self.entries.orderedRemove(i);
-            self.total_bytes -= e.text.len;
-            gpa.free(e.text);
-            return;
-        }
+    /// Forget every entry. `next_seq` keeps counting: an old id never names a
+    /// later output.
+    pub fn clear(self: *Store, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |e| gpa.free(e.text);
+        self.entries.clearRetainingCapacity();
+        self.total_bytes = 0;
+    }
+
+    /// Whether an entry of `len` bytes would be stored at all. Asked before
+    /// `put`, so an entry that is refused never evicts a live one.
+    pub fn fits(len: usize) bool {
+        return len <= max_entry_bytes;
     }
 
     pub fn get(self: *const Store, seq: u64) ?[]const u8 {
@@ -87,36 +90,77 @@ pub const Window = struct {
     limit: usize = default_limit,
     /// Plain substring: only lines containing it are returned.
     grep: ?[]const u8 = null,
+    /// Start the first returned line at this byte, to page through a line
+    /// longer than one reply. Moved forward to a codepoint boundary.
+    byte_offset: usize = 0,
 };
+
+fn isContinuation(b: u8) bool {
+    return b & 0xC0 == 0x80;
+}
 
 /// Numbered lines of `text` (`<n>\t<line>`, the original line numbers, also
 /// under `grep`), at most `win.limit` of them and `reply_cap_bytes`, with a
-/// trailing note naming the offset to continue from when more remain.
+/// trailing note naming the offset to continue from when more remain. Exactly
+/// what was stored comes back: only one final newline is dropped. A line
+/// longer than one reply is cut on a codepoint boundary and the note says
+/// which bytes were shown and the `offset` and `byte_offset` that continue it.
 pub fn render(arena: std.mem.Allocator, id: []const u8, text: []const u8, win: Window) error{OutOfMemory}![]const u8 {
-    const body = std.mem.trimEnd(u8, text, "\n");
-    var total: usize = 0;
-    if (text.len > 0) total = std.mem.count(u8, body, "\n") + 1;
+    const body = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    const total: usize = if (text.len == 0) 0 else std.mem.count(u8, body, "\n") + 1;
     if (win.offset > total) {
         return std.fmt.allocPrint(arena, "output_recall {s}: {d} lines stored; offset {d} is past the end", .{ id, total, win.offset });
     }
 
+    // Slack for the line number and the notes.
+    const room = reply_cap_bytes - 512;
     var out: std.ArrayList(u8) = .empty;
     var shown: usize = 0;
     var next: ?usize = null; // line number to resume from
+    var note: ?[]const u8 = null;
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |line| {
         n += 1;
         if (n < win.offset) continue;
         if (win.grep) |g| if (std.mem.indexOf(u8, line, g) == null) continue;
-        if (shown >= win.limit or (shown > 0 and out.items.len + line.len + 16 > reply_cap_bytes)) {
+        if (shown >= win.limit) {
             next = n;
             break;
         }
-        // One line alone can exceed the cap (minified output): cut it, say so.
-        const room = reply_cap_bytes -| 16;
-        const cut = line.len > room and shown == 0;
-        try out.print(arena, "{d}\t{s}{s}\n", .{ n, if (cut) line[0..room] else line, if (cut) " [line cut]" else "" });
+        const first = shown == 0;
+        var start: usize = 0;
+        if (first and win.byte_offset > 0) {
+            start = @min(win.byte_offset, line.len);
+            while (start < line.len and isContinuation(line[start])) start += 1;
+        }
+        const rest = line[start..];
+        if (rest.len > room) {
+            if (!first) {
+                next = n;
+                break;
+            }
+            var end = start + room;
+            while (end > start and isContinuation(line[end])) end -= 1;
+            try out.print(arena, "{d}\t{s}\n", .{ n, line[start..end] });
+            note = try std.fmt.allocPrint(
+                arena,
+                "[... output_recall {s}: line {d} is {d} bytes; bytes {d}-{d} shown; continue with offset={d}, byte_offset={d} ...]",
+                .{ id, n, line.len, start, end, n, end },
+            );
+            shown += 1;
+            break;
+        }
+        if (!first and out.items.len + rest.len + 16 > reply_cap_bytes) {
+            next = n;
+            break;
+        }
+        try out.print(arena, "{d}\t{s}\n", .{ n, rest });
+        if (start > 0) note = try std.fmt.allocPrint(
+            arena,
+            "[... output_recall {s}: line {d} shown from byte {d} ...]",
+            .{ id, n, start },
+        );
         shown += 1;
     }
     if (shown == 0) {
@@ -124,7 +168,9 @@ pub fn render(arena: std.mem.Allocator, id: []const u8, text: []const u8, win: W
             id, std.json.fmt(win.grep orelse "", .{}), win.offset, total,
         });
     }
+    if (note) |nt| try out.print(arena, "{s}", .{nt});
     if (next) |nx| {
+        if (note != null) try out.append(arena, '\n');
         try out.print(arena, "[... output_recall {s}: more lines remain; continue with offset={d} ...]", .{ id, nx });
     }
     return out.items;
@@ -186,15 +232,14 @@ test "store: an entry over the per-entry cap is not stored" {
     try testing.expectEqual(@as(u64, 1), s.next_seq);
 }
 
-test "store: remove drops one entry and its bytes" {
+test "store: clear forgets entries but ids keep counting" {
     var s: Store = .{};
     defer s.deinit(testing.allocator);
     const a = (try s.put(testing.allocator, "abc")).?;
-    const b = (try s.put(testing.allocator, "de")).?;
-    s.remove(testing.allocator, a);
+    s.clear(testing.allocator);
     try testing.expect(s.get(a) == null);
-    try testing.expectEqualStrings("de", s.get(b).?);
-    try testing.expectEqual(@as(usize, 2), s.total_bytes);
+    try testing.expectEqual(@as(usize, 0), s.total_bytes);
+    try testing.expect((try s.put(testing.allocator, "d")).? > a);
 }
 
 test "ids: format and parse round-trip; foreign strings do not parse" {
@@ -251,13 +296,61 @@ test "render: the byte cap stops before the limit and says where to resume" {
     try testing.expect(std.mem.indexOf(u8, out, "more lines remain; continue with offset=") != null);
 }
 
-test "render: one line over the cap is cut, not dropped" {
+test "render: a line over the cap is cut on a codepoint boundary and says where to continue" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const huge = try arena.alloc(u8, reply_cap_bytes * 2);
-    @memset(huge, 'y');
-    const out = try render(arena, "r1", huge, .{});
-    try testing.expect(out.len <= reply_cap_bytes + 64);
-    try testing.expect(std.mem.indexOf(u8, out, "[line cut]") != null);
+    var text: std.ArrayList(u8) = .empty;
+    try text.append(arena, 'a');
+    for (0..100_000) |_| try text.appendSlice(arena, "\u{20AC}");
+    const out = try render(arena, "r1", text.items, .{});
+    try testing.expect(out.len <= reply_cap_bytes);
+    const nl = std.mem.indexOfScalar(u8, out, '\n').?;
+    try testing.expect(std.unicode.utf8ValidateSlice(out[2..nl]));
+    try testing.expect(std.mem.indexOf(u8, out, "line 1 is 300001 bytes; bytes 0-") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "continue with offset=1, byte_offset=") != null);
+    // A byte offset in the middle of a codepoint moves to the next boundary.
+    const mid = try render(arena, "r1", text.items, .{ .byte_offset = 3 });
+    try testing.expect(std.unicode.utf8ValidateSlice(mid[2..std.mem.indexOfScalar(u8, mid, '\n').?]));
+}
+
+test "render: text past the reply cap inside one long line is reachable by byte_offset" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const line = try arena.alloc(u8, 768 * 1024);
+    @memset(line, 'x');
+    line[line.len - 10] = 'Z';
+    var win: Window = .{};
+    var found = false;
+    for (0..6) |_| {
+        const out = try render(arena, "r1", line, win);
+        if (std.mem.indexOfScalar(u8, out, 'Z') != null) {
+            found = true;
+            break;
+        }
+        const key = "byte_offset=";
+        const at = std.mem.lastIndexOf(u8, out, key) orelse break;
+        const tail = out[at + key.len ..];
+        win.byte_offset = try std.fmt.parseInt(usize, tail[0..std.mem.indexOfScalar(u8, tail, ' ').?], 10);
+    }
+    try testing.expect(found);
+}
+
+test "render: a long line after a short one waits for the next reply instead of being cut" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const big = try arena.alloc(u8, reply_cap_bytes);
+    @memset(big, 'q');
+    const text = try std.fmt.allocPrint(arena, "short\n{s}\n", .{big});
+    const out = try render(arena, "r1", text, .{});
+    try testing.expectEqualStrings("1\tshort\n[... output_recall r1: more lines remain; continue with offset=2 ...]", out);
+}
+
+test "render: trailing blank lines come back; only one final newline is dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const out = try render(arena_state.allocator(), "r1", "a\n\n\n", .{});
+    try testing.expectEqualStrings("1\ta\n2\t\n3\t\n", out);
 }

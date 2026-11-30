@@ -34,11 +34,23 @@ memory, for the life of the worker. Never written to disk.
   entry or byte cap the oldest entries are evicted first (FIFO). An entry over
   8 MiB is not stored and its reply carries no id. Bash output is already cut
   at 1 MiB (`tools_ops.output_cap`) before the seam.
-- Ids are `r<n>` with `n` counting up from 1 per worker, never reused within a
-  run. A mission queue shares one worker, so ids stay unique across missions
-  of a queue; an id from an evicted entry is unknown, never another's text.
-- Off by default: `TrimWorker.enableRecall()`. The mission CLI turns it on.
-  `zygos task run` does not (see "Who is offered it").
+- Ids are `r<n>` with `n` counting up from 1 per worker, never reused. A
+  mission queue shares one worker, so the CLI calls `TrimWorker.resetRecall()`
+  at the start of each queued mission: mission 2 cannot read mission 1's
+  output (it may come from another worktree), and mission 1's ids stay
+  unknown, never another's text. Numbering continues across the reset.
+- Off by default: `TrimWorker.enableRecall()`. The mission CLI turns it on
+  only when the effective policy would allow the call
+  (`policy_config.recallAllowed`: the first matching rule for `output_recall`
+  is `allow` in at least one pipeline step; `ask` does not count), so a marker
+  never advertises a tool the policy denies. `zygos task run` does not turn it
+  on (see "Who is offered it").
+- The fit decision comes first: an entry over the per-entry cap, or one whose
+  id would make the reply as big as the raw output, is not stored and evicts
+  nothing.
+- Stats: `zygos::output::stats` adds `recalled_bytes`, the bytes recall handed
+  back. The true sent total is `sent_bytes + recalled_bytes`; `sent_bytes`
+  alone overstates the compression ratio by that much.
 
 ## The marker
 
@@ -82,7 +94,8 @@ contract and its tests for no saving.
       "id":     { "type": "string" },
       "offset": { "type": "integer" },
       "limit":  { "type": "integer" },
-      "grep":   { "type": "string" } }, "required": ["id"] } }
+      "grep":   { "type": "string" },
+      "byte_offset": { "type": "integer" } }, "required": ["id"] } }
 ```
 
 - `id`: as printed in the marker (`r3`).
@@ -94,7 +107,15 @@ contract and its tests for no saving.
 - Reply `{"content":"<n>\t<line>\n..."}`. When more lines remain (the `limit`
   or the 256 KiB reply cap was reached) the content ends with
   `[... output_recall rN: more lines remain; continue with offset=K ...]`.
-  A single line longer than the cap is cut and marked `[line cut]`.
+  The text comes back exactly as stored: only one final newline is dropped,
+  blank lines included.
+- A line longer than one reply (about 256 KiB, minified JSON for instance) is
+  cut on a codepoint boundary and the note says which bytes were shown:
+  `[... output_recall r3: line 1 is 786432 bytes; bytes 0-261632 shown;
+  continue with offset=1, byte_offset=261632 ...]`. `byte_offset` (0-based,
+  moved forward to a codepoint boundary) starts the first returned line at
+  that byte, so the rest is reachable page by page. A long line that does not
+  come first waits for the next reply instead of being cut.
 - Failures are ok replies in the error shape `{"error":"..."}`, never a bus
   error: an unknown or evicted id says the id may be wrong or evicted and to
   re-run the command with `"raw":true`; a bad `offset`, `limit` or `grep` type

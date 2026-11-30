@@ -193,12 +193,13 @@ pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
         \\   "input_schema":{{"type":"object","properties":{{"url":{{"type":"string",
         \\    "description":"the absolute http(s) URL to fetch"}}}},"required":["url"]}}}},
         \\  {{"name":"output_recall","function_id":"zygos::output::recall",
-        \\   "description":"Return the full, untrimmed output of an earlier tool call whose result was shortened. A shortened result says `output_recall id=rN` inside its `[... zygos ...]` marker; pass that id here. Use it instead of re-running the command: it costs no execution and shows exactly what the tool printed then, while a re-run may print something different. It returns numbered lines, `limit` of them (default 2000) from line `offset` (default 1), with a note giving the next offset when more remain. Pass `grep` (a plain substring, not a regex) to get only matching lines, still numbered as in the full output. An unknown or evicted id is reported in the reply; then re-run the command with \"raw\":true.",
+        \\   "description":"Return the full, untrimmed output of an earlier tool call whose result was shortened. A shortened result says `output_recall id=rN` inside its `[... zygos ...]` marker; pass that id here. Use it instead of re-running the command: it costs no execution and shows exactly what the tool printed then, while a re-run may print something different. It returns numbered lines, `limit` of them (default 2000) from line `offset` (default 1), with a note giving the next offset when more remain. Pass `grep` (a plain substring, not a regex) to get only matching lines, still numbered as in the full output. A line longer than one reply is cut and the note says which bytes were shown; pass `byte_offset` with the same `offset` to read on. An unknown or evicted id is reported in the reply; then re-run the command with \"raw\":true.",
         \\   "input_schema":{{"type":"object","properties":{{
         \\    "id":{{"type":"string","description":"the id from the marker, such as r3"}},
         \\    "offset":{{"type":"integer","description":"first line to return, 1-based (default 1)"}},
         \\    "limit":{{"type":"integer","description":"most lines to return (default 2000)"}},
-        \\    "grep":{{"type":"string","description":"only return lines containing this plain substring"}}}},"required":["id"]}}}}{s}]}}
+        \\    "grep":{{"type":"string","description":"only return lines containing this plain substring"}},
+        \\    "byte_offset":{{"type":"integer","description":"start the first returned line at this byte (0-based), to page through a very long line"}}}},"required":["id"]}}}}{s}]}}
     , .{
         mission_id_key,       json.fmt(p.mission_id, .{}),
         planning_root_key,    json.fmt(p.planning, .{}),
@@ -470,7 +471,7 @@ test "mission start offers bash, web_search, web_fetch, and output_recall only" 
             // when to use it instead of re-running.
             const schema = item.object.get("input_schema").?.object;
             try testing.expectEqualStrings("id", schema.get("required").?.array.items[0].string);
-            for ([_][]const u8{ "id", "offset", "limit", "grep" }) |prop|
+            for ([_][]const u8{ "id", "offset", "limit", "grep", "byte_offset" }) |prop|
                 try testing.expect(schema.get("properties").?.object.get(prop) != null);
             try testing.expect(std.mem.indexOf(u8, strField(item.object, "description").?, "instead of re-running") != null);
         } else {

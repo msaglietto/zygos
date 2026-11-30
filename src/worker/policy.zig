@@ -84,12 +84,7 @@ pub const PolicyWorker = struct {
 
         const step_id = strField(root.object, "step_id") orelse "";
 
-        for (self.rules) |r| {
-            if (r.step) |sp| if (!matches(sp, step_id)) continue;
-            if (matches(r.tool, tool) or matches(r.tool, function_id)) {
-                return replyRule(arena, r.verdict, r.tool);
-            }
-        }
+        if (firstMatch(self.rules, tool, function_id, step_id)) |r| return replyRule(arena, r.verdict, r.tool);
         return reply(arena, .deny, "no rule matched");
     }
 
@@ -104,6 +99,16 @@ pub const PolicyWorker = struct {
         return reply(arena, verdict, reason);
     }
 };
+
+/// The rule a request meets first (file order), or null: no rule matched,
+/// which the worker answers with a deny.
+pub fn firstMatch(rules: []const Rule, tool: []const u8, function_id: []const u8, step_id: []const u8) ?Rule {
+    for (rules) |r| {
+        if (r.step) |sp| if (!matches(sp, step_id)) continue;
+        if (matches(r.tool, tool) or matches(r.tool, function_id)) return r;
+    }
+    return null;
+}
 
 /// The one pattern matcher for `Rule.tool` and `Rule.step`: an exact name or
 /// a prefix ending in one trailing '*'. An empty name never matches.
