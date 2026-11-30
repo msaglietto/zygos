@@ -15,6 +15,17 @@ const guard = @import("guard.zig");
 const max_names: usize = 200;
 
 pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    return filter(arena, text, false);
+}
+
+/// `wc` and `du`: a closing `total` line is the answer the command was run
+/// for and rides outside the entry cap. Only these two commands print one; in
+/// a `find` it would be a file named `123 total`.
+pub fn runWithTotal(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    return filter(arena, text, true);
+}
+
+fn filter(arena: std.mem.Allocator, text: []const u8, promote_total: bool) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkipOrErrored(text)) return null;
 
     var out: std.ArrayList(u8) = .empty;
@@ -23,7 +34,7 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     var stripped: usize = 0;
     // A closing `total` line (`wc -l *`, `du -c`) is the answer the command
     // was run for; it rides outside the entry cap, after the marker.
-    const tail_total = trailingTotal(text);
+    const tail_total = if (promote_total) trailingTotal(text) else null;
     var held_total: ?[]const u8 = null;
     var it = guard.lines(text);
     while (it.next()) |line| {
@@ -76,7 +87,8 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
 }
 
 /// The last non-blank line (trimmed) when its last whitespace-separated
-/// token is `total`; null otherwise.
+/// token is `total` and its first is a count or size (`wc`: `123`; `du`:
+/// `4.0M`); null otherwise. A `find` path that ends in `total` is an entry.
 fn trailingTotal(text: []const u8) ?[]const u8 {
     var last: ?[]const u8 = null;
     var it = guard.lines(text);
@@ -86,9 +98,24 @@ fn trailingTotal(text: []const u8) ?[]const u8 {
     }
     const t = last orelse return null;
     var toks = std.mem.tokenizeAny(u8, t, " \t");
-    var tok: []const u8 = "";
+    const first = toks.next() orelse return null;
+    var tok = first;
     while (toks.next()) |x| tok = x;
-    return if (std.mem.eql(u8, tok, "total")) t else null;
+    if (!std.mem.eql(u8, tok, "total") or !isCountOrSize(first)) return null;
+    return t;
+}
+
+/// `123`, `4.0`, `4.0M`, `12K`: digits, optional fraction, optional unit.
+fn isCountOrSize(tok: []const u8) bool {
+    var end = tok.len;
+    if (end > 1 and std.mem.indexOfScalar(u8, "KMGTPB", tok[end - 1]) != null) end -= 1;
+    const num = tok[0..end];
+    if (num.len == 0 or !std.ascii.isDigit(num[0])) return false;
+    var dots: usize = 0;
+    for (num) |c| {
+        if (c == '.') dots += 1 else if (!std.ascii.isDigit(c)) return false;
+    }
+    return dots <= 1;
 }
 
 /// Recognize an `ls -l` row and return just the name column. Conservative:
@@ -191,7 +218,7 @@ test "listing: trailing wc total survives the cap" {
         try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "{d:>7} src/gen/file_{d}.zig\n", .{ 100 + i, i }));
     }
     try buf.appendSlice(arena, "  12345 total\n");
-    const got = (try run(arena, buf.items)).?;
+    const got = (try runWithTotal(arena, buf.items)).?;
     try testing.expect(std.mem.indexOf(u8, got, "file_0.zig") != null);
     try testing.expect(std.mem.indexOf(u8, got, "file_240.zig") == null);
     try testing.expect(std.mem.indexOf(u8, got, "50 more entries not shown (250 total)") != null);
@@ -212,7 +239,7 @@ test "listing: du -c total survives the cap" {
         try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "4.0K\tsrc/gen/file_{d}.zig\n", .{i}));
     }
     try buf.appendSlice(arena, "4.0M\ttotal\n");
-    const got = (try run(arena, buf.items)).?;
+    const got = (try runWithTotal(arena, buf.items)).?;
     try testing.expect(std.mem.indexOf(u8, got, "100 more entries not shown (300 total)") != null);
     try testing.expect(std.mem.endsWith(u8, got, "4.0M\ttotal\n"));
 }
@@ -233,6 +260,22 @@ test "listing: a total line that is not last gets no special treatment" {
     try testing.expect(std.mem.indexOf(u8, got, "51 more entries not shown (251 total)") != null);
 }
 
+test "a find path ending in total is not promoted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..249) |i| {
+        try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "./src/gen/file_{d}.zig\n", .{i}));
+    }
+    try buf.appendSlice(arena, "./src/monthly total\n");
+    const got = (try run(arena, buf.items)).?;
+    // An ordinary entry: counted and elided like any other, not held back.
+    try testing.expect(std.mem.indexOf(u8, got, "50 more entries not shown (250 total)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "monthly total") == null);
+}
+
 test "S8.3 listing: error output passes through untouched" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -250,4 +293,22 @@ test "S8.3 listing: no leaks over repeated filtering" {
         const arena = arena_state.allocator();
         _ = try run(arena, ls_fixture);
     }
+}
+
+test "find path named like a total is not promoted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..249) |i| {
+        try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "./src/gen/file_{d}.zig\n", .{i}));
+    }
+    try buf.appendSlice(arena, "123 total\n");
+    const got = (try run(arena, buf.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "50 more entries not shown (250 total)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "123 total") == null);
+    // The same bytes through the wc/du variant are the command's total.
+    const with = (try runWithTotal(arena, buf.items)).?;
+    try testing.expect(std.mem.endsWith(u8, with, "123 total\n"));
 }

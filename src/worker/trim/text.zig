@@ -150,13 +150,16 @@ fn byteFallback(arena: std.mem.Allocator, text: []const u8, limits: Limits, mode
     const middle = text[front_end..back_start];
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, text[0..front_end]);
-    try out.append(arena, '\n');
+    // Plain mode breaks the line before its marker. Read mode must not: the
+    // cut is mid-line and a line break here would not be in the file, so the
+    // marker sits inline and kept bytes stay exact slices of the input.
+    if (mode == .plain) try out.append(arena, '\n');
     switch (mode) {
         .plain => try out.appendSlice(arena, try marker(arena, std.mem.count(u8, middle, "\n"), middle.len)),
         // Offsets are 0-based, half-open [front_end, back_start).
         .read => try out.appendSlice(arena, try std.fmt.allocPrint(
             arena,
-            "[... zygos elided bytes {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]\n",
+            "[... zygos elided bytes {d}-{d} of {d} ({d} bytes); " ++ read_warning ++ " ...]",
             .{ front_end, back_start, text.len, middle.len },
         )),
     }
@@ -298,7 +301,7 @@ test "trimRead byte fallback names the cut offsets" {
     const out = try trimRead(a, long, tiny);
     // keep = 100 each side: bytes 100-400 of 500 dropped (300 bytes).
     try testing.expect(std.mem.indexOf(u8, out, "[... zygos elided bytes 100-400 of 500 (300 bytes); this is not the whole file: re-read with \"raw\":true before write_file ...]") != null);
-    try testing.expect(std.mem.startsWith(u8, out, "x" ** 100 ++ "\n[..."));
+    try testing.expect(std.mem.startsWith(u8, out, "x" ** 100 ++ "[..."));
 }
 
 test "trimRead leaves text within limits untouched" {
@@ -382,4 +385,26 @@ test "trimRead kept bytes are exact slices of the input" {
     const mk_end = std.mem.indexOfPos(u8, out, mk, "...]\n").? + 5;
     try testing.expect(std.mem.startsWith(u8, input, out[0..mk]));
     try testing.expect(std.mem.endsWith(u8, input, out[mk_end..]));
+}
+
+test "trimRead byte fallback inserts no bytes the file lacks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // One long line, cut mid-line: a line break at the cut would not be in the file.
+    const input = "0123456789abcdef" ** 40;
+    const out = try trimRead(a, input, tiny);
+    const mk = std.mem.indexOf(u8, out, "[... zygos elided bytes ").?;
+    const mk_end = std.mem.indexOfPos(u8, out, mk, " ...]").? + " ...]".len;
+    try testing.expect(std.mem.startsWith(u8, input, out[0..mk]));
+    try testing.expect(std.mem.endsWith(u8, input, out[mk_end..]));
+    try testing.expect(std.mem.indexOfScalar(u8, out[mk..mk_end], '\n') == null);
+    // The many-line path whose head+tail still overflows falls back to bytes too.
+    const wide = ("0123456789" ** 12 ++ "\n") ** 30;
+    const out2 = try trimRead(a, wide, tiny);
+    const mk2 = std.mem.indexOf(u8, out2, "[... zygos elided bytes ").?;
+    const mk2_end = std.mem.indexOfPos(u8, out2, mk2, " ...]").? + " ...]".len;
+    try testing.expect(std.mem.startsWith(u8, wide, out2[0..mk2]));
+    try testing.expect(std.mem.endsWith(u8, wide, out2[mk2_end..]));
 }

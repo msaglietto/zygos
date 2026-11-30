@@ -83,18 +83,39 @@ fn classifyDiffLine(line: []const u8) Kind {
     return .context;
 }
 
+/// `commit <7-40 hex>` optionally followed by ` (decorations)`; a subject that
+/// merely starts with "commit " is not a header.
+fn isCommitHeader(line: []const u8) bool {
+    if (!std.mem.startsWith(u8, line, "commit ")) return false;
+    const rest = line["commit ".len..];
+    var n: usize = 0;
+    while (n < rest.len and std.ascii.isHex(rest[n])) n += 1;
+    if (n < 7 or n > 40) return false;
+    return n == rest.len or rest[n] == ' ';
+}
+
 /// `git log`: keep the commit subject line (and the short sha), drop author,
 /// date and body. `--oneline` output is already minimal and passes through.
 pub fn log(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkipOrErrored(text)) return null;
-    if (std.mem.indexOf(u8, text, "commit ") == null) return null; // already --oneline
+    // No `commit SHA` header line: --oneline or a custom --format. Without
+    // headers every line would be taken for body and dropped.
+    var has_header = false;
+    var scan = guard.lines(text);
+    while (scan.next()) |line| {
+        if (isCommitHeader(line)) {
+            has_header = true;
+            break;
+        }
+    }
+    if (!has_header) return null;
 
     var out: std.ArrayList(u8) = .empty;
     var dropped: usize = 0;
     var it = guard.lines(text);
     var pending_sha: ?[]const u8 = null;
     while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "commit ")) {
+        if (isCommitHeader(line)) {
             const sha = line["commit ".len..];
             pending_sha = sha[0..@min(sha.len, 8)];
             continue;
@@ -332,4 +353,24 @@ test "S8.3 git: no leaks over repeated filtering" {
         _ = try log(arena, log_fixture);
         _ = try status(arena, status_fixture);
     }
+}
+
+test "git log custom format mentioning commit is not wiped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    for (0..20) |i| try b.print(arena, "a1b2c3{d} | fix the commit message parser, case {d}\n", .{ i, i });
+    try testing.expect((try log(arena, b.items)) == null);
+}
+
+test "a subject starting with commit is not a header" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    for (0..20) |i| try b.print(arena, "commit hooks: tighten the pre-commit check, case {d}\nand a second line of that subject {d}\nand a third line {d}\n", .{ i, i, i });
+    try testing.expect((try log(arena, b.items)) == null);
 }

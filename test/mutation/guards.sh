@@ -119,6 +119,78 @@ mutate "trim: read_file treatment is gated on the bus function id (elision)" "$T
 mutate "turn: seam carries the bus function id" "$U" \
   "s|json\.fmt\(function_id, \.\{\}\), try rawJson\(arena, input\)|json.fmt(\x22\x22, .{}), try rawJson(arena, input)|"
 
+mutate "trim: a filtered read gets the plain trim, not read-mode elision" "$T" \
+  "s|if \(read_mode and !did_filter\)|if (read_mode)|"
+
+mutate "search: filename-less N:content lines fall back to flat" "$S" \
+  "s|        if \(d > 0 and d < line\.len and line\[d\] == [^\n]*\n||"
+
+mutate "dispatch: dollar-quote opens ANSI-C quoting only outside quotes" "$D" \
+  "s| and q == \.none\) or|) or|"
+
+mutate "dispatch: an unquoted glob or brace cat operand is not a plain read" "$D" \
+  "s|    if \(path\.len == operand\.len and [^\n]*\n||"
+
+mutate "read: an incomplete lockfile record never yields a collapsed count" "$R" \
+  "s|if \(!complete or pkgs\.items\.len == 0\)|if (!complete and false or pkgs.items.len == 0)|"
+
+mutate "dispatch: grep flags are classified after the shell strips their quotes" "$D" \
+  "s|            if \(c == \x27\x5c\x27\x27 or c == \x27\x22\x27\) \{\n                quote = c;|            if (false) {\n                quote = c;|"
+
+mutate "dispatch: filename-less flags (-h, -I, --no-filename) select flat" "$D" \
+  "s| and !no_filename\)|)|"
+
+mutate "dispatch: a cat operand is judged after unquoting (dash check)" "$D" \
+  "s|path\.len == 0 or path\[0\] == \x27-\x27|path.len == 0 or operand[0] == \x27-\x27|"
+
+mutate "dispatch: a cat operand with parameter expansion is not a plain read" "$D" \
+  "s|    if \(std\.mem\.indexOfScalar\(u8, path, [^\n]*\n||"
+
+mutate "search: grouped output stays under its byte budget" "$S" \
+  "s|max_output_bytes: usize = 12 \* 1024;|max_output_bytes: usize = 1 << 30;|"
+
+mutate "trim: capped bash output gets no completeness-claiming treatment" "$T" \
+  "s|raw\.len >= tools_ops\.output_cap|false|"
+
+mutate "search: grouped output stays under its line budget at record boundaries" "$S" \
+  "s|out_lines \+ record_lines > max_output_lines - marker_reserve_lines|false|"
+
+mutate "dispatch: escaped or expanded search tokens fail open" "$D" \
+  "s|        if \(escapedOrExpanded\(raw_tok\)\) return null;\n||"
+
+mutate "dispatch: git global option values are not the subcommand" "$D" \
+  "s|            if \(gitOptionTakesValue\(t\)\) _ = it\.next\(\) orelse return null;\n||"
+
+mutate "trim: bash cat read mode is gated on the bus function id" "$T" \
+  "s|const cat = harness_bash and|const cat = std.mem.eql(u8, tool, \x22bash\x22) and|"
+
+mutate "dispatch: find with -exec/-ok output is not a listing" "$D" \
+  "s|    if \(std\.mem\.eql\(u8, exe, \x22find\x22\) and findRunsCommands\(cmd\)\) return null;\n||"
+
+mutate "git: log needs a commit header line" "src/worker/filter/git.zig" \
+  "s|    if \(!has_header\) return null;|    if (false) return null;|"
+
+mutate "dispatch: an unquoted expansion in a flag value fails open" "$D" \
+  "s|            if \(unquotedExpansion\(raw_tok\)\) return null;\n||"
+
+mutate "search: a prefix-less file list over the byte budget is still cut" "$S" \
+  "s| and text\.len <= max_output_bytes - marker_reserve_bytes\) return null;|) return null;|"
+
+mutate "trim: a bare-text reply never grows" "$T" \
+  "s|        if \(compressed\.len >= raw\.len\) return self\.sentRaw\(compressed\.len, raw\.len, raw\);\n||"
+
+mutate "dispatch: the executable must be literal (select)" "$D" \
+  "s|        if \(!literalExecutable\(first\.next\(\) orelse return null\)\) return null;|        _ = first.next() orelse return null;|"
+
+mutate "dispatch: cat executable is checked for literalness (plainCatPath)" "$D" \
+  "s|    if \(!literalExecutable\(head\)\) return null;\n||"
+
+mutate "dispatch: git log with an explicit format bypasses the filter" "$D" \
+  "s|            if \(explicitLogFormat\(&argv\)\) return null;\n||"
+
+mutate "git: a log header is commit plus hex" "src/worker/filter/git.zig" \
+  "s|    if \(n < 7 or n > 40\) return false;\n    return n == rest\.len or rest\[n\] == ' ';|    return true;|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

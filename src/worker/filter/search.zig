@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const guard = @import("guard.zig");
+const Limits = @import("../trim/text.zig").Limits;
 
 /// Bytes kept per line before it is cut (on a UTF-8 boundary).
 pub const max_line_bytes: usize = 240;
@@ -17,6 +18,16 @@ pub const max_line_bytes: usize = 240;
 pub const max_per_file: usize = 25;
 /// Matches kept overall in `grouped`; lines kept in `flat`; paths in `fileList`.
 pub const max_total: usize = 200;
+/// Output bytes kept, well under the generic trim's 16 KiB cap: that cap would
+/// cut mid-file and strip the path header from the surviving match lines.
+pub const max_output_bytes: usize = 12 * 1024;
+/// Output lines kept, headers and markers included. Below the generic trim's
+/// line cap (asserted in a test): that cap would cut mid-record too.
+pub const max_output_lines: usize = 240;
+/// Room kept for the closing markers (skipped records, cut lines) so that the
+/// byte and line budgets hold with them included.
+const marker_reserve_bytes: usize = 256;
+const marker_reserve_lines: usize = 2;
 
 /// One parsed `PATH:DIGITS:rest` match line.
 const Match = struct { path: []const u8, num: []const u8, rest: []const u8 };
@@ -42,10 +53,14 @@ fn parseMatch(line: []const u8) ?Match {
 /// failure signal is the tool's own stderr, folded into stdout.
 fn shouldBail(text: []const u8) bool {
     if (guard.shouldSkip(text)) return true;
+    // A NUL means binary or `--null-data` output: line parsing would misread it.
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return true;
     var it = guard.lines(text);
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "grep:") or
             std.mem.startsWith(u8, line, "rg:") or
+            std.mem.startsWith(u8, line, "egrep:") or
+            std.mem.startsWith(u8, line, "fgrep:") or
             std.mem.startsWith(u8, line, "fatal:")) return true;
     }
     return false;
@@ -93,6 +108,11 @@ pub fn grouped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[
     var it = guard.lines(text);
     while (it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        // `N:content` with no filename (`-h`, a single file) would parse the
+        // content's own `:DIGITS:` (a timestamp) as a path.
+        var d: usize = 0;
+        while (d < line.len and std.ascii.isDigit(line[d])) d += 1;
+        if (d > 0 and d < line.len and line[d] == ':') return flat(arena, text);
         const m = parseMatch(line) orelse return flat(arena, text);
         try matches.append(arena, m);
     }
@@ -103,6 +123,8 @@ pub fn grouped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[
     var cuts: usize = 0;
     var skipped_matches: usize = 0;
     var skipped_files: usize = 0;
+    var full = false;
+    var out_lines: usize = 0;
     var i: usize = 0;
     while (i < matches.items.len) {
         const path = matches.items[i].path;
@@ -111,12 +133,15 @@ pub fn grouped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[
         const count = j - i;
         defer i = j;
 
-        if (kept >= max_total) {
+        if (kept >= max_total or full) {
             skipped_matches += count;
             skipped_files += 1;
             continue;
         }
         const keep = @min(count, max_per_file, max_total - kept);
+        // Whole records only: a match line never loses its header to the budget.
+        const mark = out.items.len;
+        const cuts_before = cuts;
         try out.print(arena, "{s} ({d} matches)\n", .{ path, count });
         for (matches.items[i .. i + keep]) |m| {
             try out.print(arena, "{s}:", .{m.num});
@@ -127,6 +152,17 @@ pub fn grouped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[
         if (keep < count) {
             try appendMarker(arena, &out, "{d} more matches in this file not shown", .{count - keep});
         }
+        const record_lines = std.mem.count(u8, out.items[mark..], "\n");
+        if (mark > 0 and (out.items.len > max_output_bytes - marker_reserve_bytes or
+            out_lines + record_lines > max_output_lines - marker_reserve_lines))
+        {
+            out.shrinkRetainingCapacity(mark);
+            cuts = cuts_before;
+            kept -= keep;
+            full = true;
+            skipped_matches += count;
+            skipped_files += 1;
+        } else out_lines += record_lines;
     }
     if (skipped_files > 0) {
         try appendMarker(arena, &out, "{d} more matches in {d} more files not shown", .{ skipped_matches, skipped_files });
@@ -142,19 +178,28 @@ pub fn flat(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]co
 
     var out: std.ArrayList(u8) = .empty;
     var total: usize = 0;
+    var shown: usize = 0;
     var cuts: usize = 0;
     var it = guard.lines(text);
     while (it.next()) |line| {
         total += 1;
-        if (total > max_total) continue;
+        if (total > max_total or total - 1 > shown) continue;
+        const mark = out.items.len;
+        const cuts_before = cuts;
         try appendCut(arena, &out, line, &cuts);
         try out.append(arena, '\n');
+        if (mark > 0 and out.items.len > max_output_bytes - marker_reserve_bytes) {
+            out.shrinkRetainingCapacity(mark);
+            cuts = cuts_before;
+            continue;
+        }
+        shown += 1;
     }
-    if (total > max_total) {
-        try appendMarker(arena, &out, "{d} more lines not shown ({d} total)", .{ total - max_total, total });
+    if (shown < total) {
+        try appendMarker(arena, &out, "{d} more lines not shown ({d} total)", .{ total - shown, total });
     }
     try appendCutMarker(arena, &out, cuts);
-    if (cuts == 0 and total <= max_total) return null;
+    if (cuts == 0 and shown == total) return null;
     return guard.keepIfSmaller(text, out.items);
 }
 
@@ -187,16 +232,20 @@ pub fn fileList(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
 
     const dir = commonDir(paths.items);
     const prefix_len = if (dir.len > 0) dir.len + 1 else 0;
-    if (prefix_len == 0 and paths.items.len <= max_total) return null;
+    // Nothing to fold: only worth a pass when the list must be cut anyway.
+    if (prefix_len == 0 and paths.items.len <= max_total and text.len <= max_output_bytes - marker_reserve_bytes) return null;
 
     var out: std.ArrayList(u8) = .empty;
     if (prefix_len > 0) try out.print(arena, "{s}/ ({d} files)\n", .{ dir, paths.items.len });
+    var shown: usize = 0;
     for (paths.items[0..@min(paths.items.len, max_total)]) |p| {
+        if (shown > 0 and out.items.len + p.len - prefix_len + 1 > max_output_bytes - marker_reserve_bytes) break;
         try out.appendSlice(arena, p[prefix_len..]);
         try out.append(arena, '\n');
+        shown += 1;
     }
-    if (paths.items.len > max_total) {
-        try appendMarker(arena, &out, "{d} more files not shown ({d} total)", .{ paths.items.len - max_total, paths.items.len });
+    if (shown < paths.items.len) {
+        try appendMarker(arena, &out, "{d} more files not shown ({d} total)", .{ paths.items.len - shown, paths.items.len });
     }
     return guard.keepIfSmaller(text, out.items);
 }
@@ -284,6 +333,107 @@ const rg_files_fixture =
 ;
 
 const testing = std.testing;
+
+fn wideMatches(arena: std.mem.Allocator, files: usize, per_file: usize, with_path: bool) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    for (0..files) |f| for (0..per_file) |m| {
+        if (with_path) try b.print(arena, "src/file{d}.zig:{d}:", .{ f, m + 1 }) else try b.print(arena, "{d}:", .{m + 1});
+        try b.appendNTimes(arena, 'x', 240);
+        try b.append(arena, '\n');
+    };
+    return b.items;
+}
+
+test "grouped stays under its byte budget and every kept match has its header" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const out = (try grouped(arena, try wideMatches(arena, 8, 25, true))).?;
+    try testing.expect(out.len <= max_output_bytes + 512);
+    try testing.expect(out.len < 16 * 1024);
+    var headers: usize = 0;
+    var body: usize = 0;
+    var it = guard.lines(out);
+    var first = true;
+    while (it.next()) |l| {
+        if (l.len == 0 or isMarker(l)) continue;
+        if (isBodyLine(l)) {
+            // A match line is never the first record line: a header precedes it.
+            try testing.expect(!first);
+            body += 1;
+        } else {
+            try testing.expect(std.mem.indexOf(u8, l, " matches)") != null);
+            headers += 1;
+        }
+        first = false;
+    }
+    try testing.expect(headers >= 1 and headers < 8);
+    try testing.expectEqual(headers * 25, body);
+    try testing.expect(std.mem.indexOf(u8, out, "more matches in") != null);
+}
+
+test "flat stays under its byte budget at a line boundary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const out = (try flat(arena, try wideMatches(arena, 1, 100, false))).?;
+    try testing.expect(out.len <= max_output_bytes + 512);
+    try testing.expect(std.mem.indexOf(u8, out, "more lines not shown (100 total)") != null);
+}
+
+test "grouped many one-match files stays under its line budget at record boundaries" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b: std.ArrayList(u8) = .empty;
+    for (0..300) |i| try b.print(arena, "src/pkg{d}/module_file.zig:{d}:    // TODO: x\n", .{ i, i + 3 });
+    const out = (try grouped(arena, b.items)).?;
+    try testing.expect(guard.countLines(out) <= max_output_lines);
+    try testing.expect(max_output_lines < (Limits{}).max_lines);
+    try testing.expect(std.mem.indexOf(u8, out, "more matches in") != null);
+    var path: []const u8 = "";
+    var it = guard.lines(out);
+    while (it.next()) |l| {
+        if (l.len == 0 or isMarker(l)) continue;
+        if (isBodyLine(l)) {
+            // The header just above names this match's own file.
+            const want = try std.fmt.allocPrint(arena, "src/pkg{d}/", .{leadingNum(l) - 3});
+            try testing.expect(std.mem.startsWith(u8, path, want));
+        } else path = l;
+    }
+}
+
+test "flat never exceeds its byte budget including markers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b: std.ArrayList(u8) = .empty;
+    for (0..300) |i| {
+        try b.appendNTimes(arena, 'x', if (i == 3) 300 else 100);
+        try b.append(arena, '\n');
+    }
+    const out = (try flat(arena, b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, out, "more lines not shown") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "lines cut to") != null);
+    try testing.expect(out.len <= max_output_bytes);
+    try testing.expect(guard.countLines(out) <= max_output_lines);
+
+    var p: std.ArrayList(u8) = .empty;
+    for (0..300) |i| try p.print(arena, "/home/user/project/dir/{d:0>4}_a_rather_long_file_name_to_fill_the_budget.zig\n", .{i});
+    const list = (try fileList(arena, p.items)).?;
+    try testing.expect(std.mem.indexOf(u8, list, "more files not shown") != null);
+    try testing.expect(list.len <= max_output_bytes);
+    try testing.expect(guard.countLines(list) <= max_output_lines);
+}
+
+test "NUL-bearing search output is null" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try std.fmt.allocPrint(arena, "{s}src/a.bin:9:x\x00y\n", .{try wideMatches(arena, 2, 25, true)});
+    try testing.expect(try grouped(arena, text) == null);
+    try testing.expect(try flat(arena, text) == null);
+}
 
 const minified_fixture = "var a=function(){return 1};" ** 190;
 
@@ -453,6 +603,31 @@ test "a match line reading error: still compresses" {
     try testing.expect(std.mem.startsWith(u8, out, "src/a.zig (6 matches)\n12:    return error.Foo;\n30:error: x\n"));
 }
 
+test "grouped falls back to flat on filename-less N:content lines" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    for (0..300) |_| try b.appendSlice(arena.allocator(), "1:2026-11-29 10:00:00 ERROR x\n");
+    const out = (try grouped(arena.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, out, "(1 matches)") == null);
+    try testing.expect(std.mem.startsWith(u8, out, "1:2026-11-29 10:00:00 ERROR x\n"));
+    // The marker counts lines, not files.
+    try testing.expect(std.mem.indexOf(u8, out, "[... zygos search: 100 more lines not shown (300 total) ...]") != null);
+}
+
+test "egrep/fgrep stderr lines bail out" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "egrep: nope: No such file or directory\n", "fgrep: nope: No such file or directory\n" }) |err| {
+        // The long line gives `flat` something to cut, so only the bail returns null.
+        const mixed = try std.mem.concat(a, u8, &.{ grep_rn_fixture, minified_fixture, "\n", err });
+        try testing.expect((try grouped(a, mixed)) == null);
+        try testing.expect((try flat(a, mixed)) == null);
+        try testing.expect((try fileList(a, mixed)) == null);
+    }
+}
+
 test "output under 80 bytes ⇒ null" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -556,4 +731,33 @@ test "search no leaks (testing.allocator)" {
     _ = try grouped(a, try synthMatches(a, 10, 30));
     _ = try flat(a, minified_fixture ++ "\nsecond line that makes this long enough to matter\n");
     _ = try fileList(a, rg_files_fixture);
+}
+
+test "fileList without a shared prefix is cut at whole entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const a = arena.allocator();
+    defer arena.deinit();
+
+    // Too many entries (over the 200 cap), nothing shared.
+    var many: std.ArrayList(u8) = .empty;
+    for (0..300) |i| try many.print(a, "mod{d}/f.zig\n", .{i});
+    const capped = (try fileList(a, many.items)).?;
+    try testing.expect(std.mem.indexOf(u8, capped, "[... zygos search: 100 more files not shown (300 total) ...]") != null);
+    try testing.expect(std.mem.startsWith(u8, capped, "mod0/f.zig\n"));
+
+    // Few entries but over the byte budget: every kept line is a whole original entry.
+    var wide: std.ArrayList(u8) = .empty;
+    for (0..150) |i| try wide.print(a, "mod{d}/{s}.zig\n", .{ i, "n" ** 120 });
+    const out = (try fileList(a, wide.items)).?;
+    try testing.expect(out.len <= max_output_bytes);
+    try testing.expect(std.mem.indexOf(u8, out, " more files not shown (150 total) ...]") != null);
+    var it = guard.lines(out);
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "[... zygos")) break;
+        try testing.expect(std.mem.indexOf(u8, wide.items, line) != null);
+        try testing.expect(std.mem.endsWith(u8, line, ".zig"));
+        n += 1;
+    }
+    try testing.expect(n > 0 and n < 150);
 }

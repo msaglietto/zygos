@@ -231,7 +231,7 @@ calls the seam on the `.ok` arm.
 
 | File | Covers | Keeps | Drops |
 |---|---|---|---|
-| `filter/git.zig` | `git diff`, `git log`, `git status` | hunk headers + `+`/`-` lines, commit subjects, changed paths | `index abc..def`, `old/new mode`, `similarity index`, context lines beyond 1, log bodies/authors |
+| `filter/git.zig` | `git diff`, `git log`, `git status` | hunk headers + `+`/`-` lines, commit subjects, changed paths | `index abc..def`, `old/new mode`, `similarity index`, context lines beyond 1, log bodies/authors. `git log` is touched only when a line is a `commit <7-40 hex>` header (optionally followed by ` (decorations)`): `--oneline` output and a subject that merely starts with "commit " pass through, and an explicit `--format=…`/`--pretty=…` (or the flag followed by its value) other than `medium` is not selected at all |
 | `filter/testrun.zig` | `zig build test`, `cargo test`, `pytest`, `go test`, `npm/pnpm/yarn test`, `jest`, `vitest` | every failure + its assertion/trace, the final tally line | per-test PASS lines, progress spinners, timing noise |
 | `filter/listing.zig` | `ls`, `find`, `tree`, `wc`, `du` | file/dir **names** (bounded head), the total count | permission bits, owner/group, sizes, timestamps |
 | `filter/search.zig`, `filter/read.zig` | `grep`/`rg`/`git grep`; `read_file`, `cat FILE` | see S8.6 | see S8.6 |
@@ -319,9 +319,29 @@ file. So read output must never silently change bytes:
   dropped line range** and tells the model to re-read with `"raw":true` before
   any `write_file`. `src/worker/trim/text.zig` gains a line-range marker variant
   for this; the default marker text is unchanged for every other tool.
+- In read mode the byte-fallback cut (one giant line, or head+tail still over
+  the cap) inserts no line break: the marker sits inline between the two kept
+  slices, so the kept bytes are exact slices of the file and no break appears
+  that the file lacks.
 - `head` and `tail` get no filter: the agent picked the window.
 - `cat FILE` with exactly one operand and no flags shares the `read_file` path
-  (same read table, same marker, same cache key shape).
+  (same read table, same read-mode elision and marker). Like `read_file`, the
+  read mode is gated on the bus function id (`zygos::tools::bash`), not the tool
+  name: an MCP tool named `bash`, or a reply with no function id, gets none. Its cache key is the
+  full command under tool `bash`; `read_file` is keyed by its path.
+  The operand is unquoted first and must be non-empty and not start with `-`
+  (so `cat '-n'` and `cat ''` are not plain reads). An **unquoted** operand
+  containing `*`, `?`, `[`, `{` or `~` expands to several files and is not a
+  plain read; the same characters inside quotes are literal. A `$` in the
+  operand (`cat $D/Cargo.lock`, `cat "$F"`, `cat ${F}`) names a path the shell
+  chooses and is not a plain read unless the whole operand is single-quoted.
+  The executable must be literal here too (same check as `select`): `$X/cat f`,
+  `'/bin'/cat f` and `/b\in/cat f` are not plain reads.
+- **Capped bash output.** `bash` output is cut at `output_cap` (1 MiB,
+  `tools_ops.zig`). A payload at least that long is a prefix, so no treatment
+  may claim completeness: for `bash` (function id `zygos::tools::bash`) it gets no read-mode elision and no
+  `lockfile` or `search` selection, only the plain generic trim. Other families
+  are unchanged.
 
 ### `filter/read.zig` — lockfile collapse
 
@@ -335,7 +355,24 @@ Output is a sorted, deduplicated `name@version` list, one per line, plus a
 marker such as
 `[... zygos read: Cargo.lock, 214 packages; checksums/sources/deps dropped ...]`.
 A parse failure or zero packages ⇒ null (raw text survives to the generic trim).
-Each parser is written from the file format itself.
+A record the parser started but could not complete (a `[[package]]` with a name
+and no version, a `[[package...` line that is not the exact header (a trailing
+`# comment` is fine), a yarn entry with no `version` line, a top-level yarn
+line not ending in `:` or a `version "1.0` with no closing quote, a composer or npm entry
+without a version; npm workspace `link` entries excepted; a go.sum line with
+fewer than three fields, no `h1:` hash, an empty hash after `h1:`, or a version
+that does not start with `v`; a bun.lock `"name": [` entry whose
+`"name@version"` string is unclosed or has no version; a pnpm package key with
+no parseable `name@version`) ⇒ null, and so is any record whose name or version
+is empty, so the marker count is never a silent undercount. Each parser is written from the file format
+itself.
+
+The collapse marker carries the same `write_file` warning as the elision
+marker: `...; checksums/sources/deps dropped; this is not the file: re-read with
+"raw":true before write_file ...]`. A collapsed text is a summary, not the
+file, so when it is still over the generic line or byte cap it gets the **plain**
+trim marker (`zygos trimmed ...`), never the read-mode line range: the
+summary's line numbers are not the file's.
 
 ### `filter/search.zig`
 
@@ -345,13 +382,28 @@ Covers `grep`, `egrep`, `fgrep`, `rg`, `git grep`. Three output shapes:
   at the first `:DIGITS:`; `git grep` `rev:path:N:rest` is handled. Output is a
   `PATH (K matches)` header followed by `N:rest` lines. Caps: 25 matches per
   file, 200 total, each line cut at 240 bytes on a UTF-8 boundary. Any line that
-  does not parse ⇒ fall back to `flat` for the whole output.
+  does not parse ⇒ fall back to `flat` for the whole output. Output is held to
+  `max_output_bytes` (12 KiB) and `max_output_lines` (240, headers and markers
+  included), both under the generic trim's 16 KiB / 256-line caps, which would
+  cut mid-record and strip the path header from the tail (a test pins the line
+  budget below the generic default): `grouped` stops at a whole file record,
+  never emitting a match line without its header, and ends with
+  `N more matches in M more files not shown`. Room for the closing markers is
+  reserved before a record is admitted, so the budgets hold with them. So does any line
+  that starts with `DIGITS:` (filename-less `N:content` output, whose content
+  may itself hold `:DIGITS:` such as a timestamp).
 - **`flat`**: per-line truncation (240 bytes, UTF-8 safe) plus the 200-line total
-  cap, with an honest marker.
-- **`fileList`**: fold the shared directory prefix, cap 200 entries.
+  cap and the byte budget (stopping at a line boundary, markers included), with
+  an honest marker.
+- **`fileList`**: fold the shared directory prefix, cap 200 entries and the byte
+  budget (line boundary, marker included). With no shared prefix the list is
+  still emitted, cut at whole entries with the marker, when it exceeds the cap
+  or the byte budget; null only when nothing would shrink.
 
-Output whose first line starts with `grep:` or `rg:`, or with git-grep `fatal:`,
-⇒ null.
+Output containing a NUL byte ⇒ null (binary or `--null-data` output).
+
+Output with a line starting `grep:`, `egrep:`, `fgrep:` or `rg:`, or with
+git-grep `fatal:`, ⇒ null.
 
 **Shape and bypass, decided from the flags** (parsed per engine, including
 bundled short flags such as `-rnc`):
@@ -361,25 +413,76 @@ bundled short flags such as `-rnc`):
   --json --vimgrep --column --passthru -r/--replace`. (rg `-L` is *follow*, not
   a bypass.)
 - `-l`, `-L` (grep only), `--files` ⇒ `fileList`.
-- `-n` without context flags ⇒ `grouped`.
+- `-n` without context flags ⇒ `grouped`, unless the invocation drops the
+  filename (grep and `git grep` `-h`/`--no-filename`, rg `-I`/`--no-filename`),
+  which ⇒ `flat`.
 - Anything else ⇒ `flat`.
+- Each token is unquoted before it is classified (quoted spans are
+  concatenated, as the shell does), so `grep "-o" x f` bypasses like
+  `grep -o x f`. A token that starts with `-` or a quote and cannot be decoded
+  (a backslash, concatenated spans that overflow) ⇒ `select` returns null.
+- rg also bypasses on `--null-data`, as grep and `git grep` already do.
+- A token the shell would rewrite before the program sees it makes `select`
+  return null: a backslash outside quotes (`grep \-o x f`), or a parameter
+  expansion (`$PAT`, `${VAR:--o}`, `$1`, `$@`) outside single quotes, including
+  inside double quotes. Single-quoted `'$x'` and `'a\b'` stay literal; a lone or
+  trailing `$` (`"foo$"`) is not an expansion. A backslash inside double quotes
+  skips the next byte (`\"` does not close them). The value of `-e`, `-A` and
+  the other value-taking flags is not a flag position, so it is not classified,
+  but an expansion outside every quote there (`rg -e $PAT src`) word-splits
+  into extra arguments and ⇒ null; `-e "$P"` stays allowed.
+- `argv[0]` must be literal: a `$`, backslash or quote in it (`$DIR/cat`,
+  `'/usr/bin'/git`) ⇒ null for every route.
+- `git log` with `--format`/`--pretty` set to anything but `medium` ⇒ null: custom
+  formats pass through untouched.
+- `find` with `-exec`, `-execdir`, `-ok` or `-okdir` ⇒ null: its output is the
+  command's, not a listing.
+- rg `-N` / `--no-line-number` turn line numbers off and the last of
+  `-n`/`-N` wins, so `rg -n -N` is `flat`.
+- `git` global options that take a value (`-C`, `-c`, `--git-dir`,
+  `--work-tree`, `--namespace`, `--config-env`, `--super-prefix`, as a separate
+  token) have it consumed before the subcommand is resolved, so
+  `git -C grep log` is `log`, not `git grep`. `--opt=value` forms need nothing;
+  other flags are skipped as before.
+
+Pipeline detection treats `$'` as ANSI-C quoting only outside quotes: inside
+single or double quotes it is a literal (`grep -rn 'foo$' src` selects), while
+`$(` still fails open outside single quotes.
 
 **Deviation from the universal error rule**, as `testrun` has: search uses
 `shouldSkip` plus its own stderr bail, **not** `shouldSkipOrErrored`. A match
 line containing `error:` is search content and must still compress; only
-`grep:`/`rg:`/`fatal:` diagnostics bail.
+`grep:`/`egrep:`/`fgrep:`/`rg:`/`fatal:` diagnostics bail.
 
 ### Listing change
 
 `wc` is routed to `listing`. A trailing `total` line (from `wc`, `du -c`) is
-kept **outside** the 200-entry cap, so the grand total is never dropped.
+kept **outside** the 200-entry cap, so the grand total is never dropped. The
+line counts as a total only when its first column is a count or size (`wc`:
+digits; `du`: digits, optional fraction, optional `K/M/G/T/P/B`) and its last
+token is `total`; a `find` path such as `./src/monthly total` is an entry.
+Only `wc` and `du` are routed to the variant that keeps a total
+(`listing.runWithTotal`); `ls`, `find` and `tree` use `listing.run`, which
+never promotes one, so a `find` path named `123 total` is an entry too.
+
+### Envelope size
+
+The same strict-size rule covers a bare-text (non-envelope) reply: if the
+trimmed text is not strictly shorter than the original (a line one byte over
+the cap whose byte cut plus marker is longer), the original goes out and
+`sent_bytes` counts it.
+
+A tool reply envelope that was trimmed is sent only when it is strictly shorter
+than the original once the marker is JSON-escaped; otherwise the original goes
+out untouched, and `sent_bytes` counts that untouched payload, not the discarded
+compression.
 
 ### Test contract
 
 Per filter (`search`, `read`), on top of S8.3's list, tests live in each file:
 1. `<filter> golden fixture compresses` (inline const)
 2. `error / stderr output passes through (null)`; search: a match line with
-   `error:` still compresses, `grep:`/`rg:`/`fatal:` ⇒ null
+   `error:` still compresses, `grep:`/`egrep:`/`fgrep:`/`rg:`/`fatal:` ⇒ null
 3. `output under 80 bytes ⇒ null`
 4. `JSON ⇒ null`, except the named lockfiles which collapse
 5. `marker counts are accurate` (packages, matches, dropped lines)
@@ -394,10 +497,15 @@ Per filter (`search`, `read`), on top of S8.3's list, tests live in each file:
 10. `dedup key uses command orelse path` (two files never share a key)
 11. `listing keeps a trailing total outside the cap`
 
-**Mutation guards** (`test/mutation/guards.sh`, to add): removing the search
+**Mutation guards** (`test/mutation/guards.sh`): the search line budget, the
+escaped/expanded token bail, git option-value consumption and the `bash`
+function-id gate for `cat` each have a mutant too. Also removing the search
 stderr bail; removing the bypass-flag check; removing the unbalanced-quote
 check; relaxing the lockfile basename gate; dropping the path from the cache
-key; dropping the listing total keep. Each must turn a test red.
+key; dropping the listing total keep; the `find -exec` rejection; the `git log`
+commit-header requirement; the unquoted-expansion check on a flag value; the
+literal `argv[0]` check; capping a prefix-less file list; the bare-text
+strict-size rule. Each must turn a test red.
 
 ---
 

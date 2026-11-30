@@ -54,16 +54,18 @@ const Pkgs = std.ArrayList([]const u8);
 pub fn collapse(arena: std.mem.Allocator, kind: Kind, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (text.len < min_bytes) return null;
     var pkgs: Pkgs = .empty;
-    switch (kind) {
+    // False when a record was started but never completed (a truncated file):
+    // the count in the marker would look authoritative and be wrong.
+    const complete = switch (kind) {
         .cargo, .poetry, .uv => try parseToml(arena, text, &pkgs),
         .yarn_v1 => try parseYarn(arena, text, &pkgs),
+        .npm => try parseNpm(arena, text, &pkgs),
+        .composer => try parseComposer(arena, text, &pkgs),
         .pnpm => try parsePnpm(arena, text, &pkgs),
         .go_sum => try parseGoSum(arena, text, &pkgs),
-        .npm => try parseNpm(arena, text, &pkgs),
         .bun => try parseBun(arena, text, &pkgs),
-        .composer => try parseComposer(arena, text, &pkgs),
-    }
-    if (pkgs.items.len == 0) return null;
+    };
+    if (!complete or pkgs.items.len == 0) return null;
 
     std.mem.sort([]const u8, pkgs.items, {}, lessThan);
     var n: usize = 0;
@@ -80,7 +82,7 @@ pub fn collapse(arena: std.mem.Allocator, kind: Kind, text: []const u8) error{Ou
     }
     const marker = try std.fmt.allocPrint(
         arena,
-        "[... zygos read: {s}, {d} package{s}; checksums/sources/deps dropped ...]",
+        "[... zygos read: {s}, {d} package{s}; checksums/sources/deps dropped; this is not the file: re-read with \"raw\":true before write_file ...]",
         .{ fileName(kind), n, if (n == 1) "" else "s" },
     );
     try out.appendSlice(arena, marker);
@@ -92,9 +94,12 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn add(arena: std.mem.Allocator, pkgs: *Pkgs, name: []const u8, version: []const u8) error{OutOfMemory}!void {
-    if (name.len == 0 or version.len == 0) return;
+/// False (nothing added) when the name or version is empty: the record was
+/// started but is not a package, so the caller must treat the file as incomplete.
+fn add(arena: std.mem.Allocator, pkgs: *Pkgs, name: []const u8, version: []const u8) error{OutOfMemory}!bool {
+    if (name.len == 0 or version.len == 0) return false;
     try pkgs.append(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ name, version }));
+    return true;
 }
 
 fn lineIter(text: []const u8) std.mem.SplitIterator(u8, .scalar) {
@@ -114,7 +119,16 @@ fn tomlString(line: []const u8, key: []const u8) ?[]const u8 {
     return rest[1..end];
 }
 
-fn parseToml(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
+/// `[[package]]`, optionally followed by blanks and a `#` comment.
+fn isPackageHeader(line: []const u8) bool {
+    if (!std.mem.startsWith(u8, line, "[[package]]")) return false;
+    const rest = std.mem.trim(u8, line["[[package]]".len..], " \t");
+    return rest.len == 0 or rest[0] == '#';
+}
+
+/// False when a `[[package]]` block ended without both a name and a version.
+fn parseToml(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
     var in_pkg = false;
     var name: ?[]const u8 = null;
     var version: ?[]const u8 = null;
@@ -123,10 +137,15 @@ fn parseToml(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutO
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len == 0) continue;
         if (line[0] == '[') {
-            if (name != null and version != null) try add(arena, pkgs, name.?, version.?);
+            if (name != null and version != null) {
+                if (!try add(arena, pkgs, name.?, version.?)) complete = false;
+            } else if (in_pkg) complete = false;
             name = null;
             version = null;
-            in_pkg = std.mem.eql(u8, std.mem.trimEnd(u8, line, " \t"), "[[package]]");
+            in_pkg = isPackageHeader(line);
+            // `[[package]x`, `[[package.dependencies]]`: a package-like header
+            // that is not the exact one is a shape this parser does not know.
+            if (!in_pkg and std.mem.startsWith(u8, line, "[[package")) complete = false;
             continue;
         }
         if (!in_pkg) continue;
@@ -136,7 +155,10 @@ fn parseToml(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutO
             version = v;
         }
     }
-    if (name != null and version != null) try add(arena, pkgs, name.?, version.?);
+    if (name != null and version != null) {
+        if (!try add(arena, pkgs, name.?, version.?)) complete = false;
+    } else if (in_pkg) complete = false;
+    return complete;
 }
 
 // ---- yarn.lock (v1; berry's `version: x` form also reads) -------------------
@@ -148,13 +170,18 @@ fn yarnName(header: []const u8) ?[]const u8 {
     return first[0..at];
 }
 
-fn parseYarn(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
+/// False when an entry header never reached its `version` line.
+fn parseYarn(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
     var cur: ?[]const u8 = null;
     var lines = lineIter(text);
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r \t");
         if (line.len == 0 or line[0] == '#') continue;
         if (line[0] != ' ' and line[0] != '\t') {
+            if (cur != null) complete = false;
+            // A top-level line that is not `header:` is a truncated one.
+            if (line[line.len - 1] != ':') complete = false;
             cur = if (line[line.len - 1] == ':') yarnName(line[0 .. line.len - 1]) else null;
             continue;
         }
@@ -166,14 +193,20 @@ fn parseYarn(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutO
         if (rest.len == 0 or (rest[0] != ' ' and rest[0] != ':')) continue;
         if (rest[0] == ':') rest = rest[1..];
         const v = std.mem.trim(u8, rest, " \t\"");
-        try add(arena, pkgs, name, v);
+        // `version "1.0` lost its closing quote: the value is cut short.
+        const open_quote = std.mem.trim(u8, rest, " \t");
+        if (open_quote.len > 0 and open_quote[0] == '"' and (open_quote.len < 2 or open_quote[open_quote.len - 1] != '"')) complete = false;
+        if (!try add(arena, pkgs, name, v)) complete = false;
         cur = null;
     }
+    return complete and cur == null;
 }
 
 // ---- pnpm-lock.yaml (v6-v9 key forms) -----------------------------------------
 
-fn parsePnpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
+/// False when a package key line has no parseable `name@version`.
+fn parsePnpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
     var in_packages = false;
     var lines = lineIter(text);
     while (lines.next()) |raw| {
@@ -188,35 +221,63 @@ fn parsePnpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutO
         const body = line[2..];
         var key: []const u8 = undefined;
         if (body[0] == '\'' or body[0] == '"') {
-            const close = std.mem.indexOfScalarPos(u8, body, 1, body[0]) orelse continue;
+            const close = std.mem.indexOfScalarPos(u8, body, 1, body[0]) orelse {
+                complete = false;
+                continue;
+            };
             key = body[1..close];
         } else {
-            const colon = std.mem.indexOfScalar(u8, body, ':') orelse continue;
+            const colon = std.mem.indexOfScalar(u8, body, ':') orelse {
+                complete = false;
+                continue;
+            };
             key = body[0..colon];
         }
         if (key.len > 0 and key[0] == '/') key = key[1..];
         if (std.mem.indexOfScalar(u8, key, '(')) |p| key = key[0..p];
-        const at = std.mem.indexOfScalarPos(u8, key, 1, '@') orelse continue;
+        const at = std.mem.indexOfScalarPos(u8, key, 1, '@') orelse {
+            complete = false;
+            continue;
+        };
         const version = key[at + 1 ..];
-        if (version.len == 0 or !std.ascii.isDigit(version[0])) continue;
-        try add(arena, pkgs, key[0..at], version);
+        if (version.len == 0 or !std.ascii.isDigit(version[0])) {
+            complete = false;
+            continue;
+        }
+        if (!try add(arena, pkgs, key[0..at], version)) complete = false;
     }
+    return complete;
 }
 
 // ---- go.sum ---------------------------------------------------------------------
 
-fn parseGoSum(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
+/// False when a non-blank line is not `module version h1:hash`.
+fn parseGoSum(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
     var lines = lineIter(text);
     while (lines.next()) |raw| {
         var it = std.mem.tokenizeAny(u8, raw, " \t\r");
         const module = it.next() orelse continue;
-        var version = it.next() orelse continue;
-        _ = it.next() orelse continue; // the h1: hash
-        version = std.mem.trimEnd(u8, version, "\r");
+        var version = it.next() orelse {
+            complete = false;
+            continue;
+        };
+        const hash = it.next() orelse {
+            complete = false;
+            continue;
+        };
+        if (!std.mem.startsWith(u8, hash, "h1:") or hash.len == "h1:".len) {
+            complete = false;
+            continue;
+        }
         if (std.mem.endsWith(u8, version, "/go.mod")) version = version[0 .. version.len - "/go.mod".len];
-        if (version.len < 2 or version[0] != 'v') continue;
-        try add(arena, pkgs, module, version);
+        if (version.len < 2 or version[0] != 'v') {
+            complete = false;
+            continue;
+        }
+        if (!try add(arena, pkgs, module, version)) complete = false;
     }
+    return complete;
 }
 
 // ---- package-lock.json (v2/v3 `packages`, v1 `dependencies`) ---------------------
@@ -236,8 +297,10 @@ fn objString(v: std.json.Value, key: []const u8) ?[]const u8 {
     return if (f == .string) f.string else null;
 }
 
-fn parseNpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
-    const root = (try parseJson(arena, text)) orelse return;
+/// False when a package entry carries no version (workspace links excepted).
+fn parseNpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
+    const root = (try parseJson(arena, text)) orelse return true;
     if (root.object.get("packages")) |p| {
         if (p == .object) {
             const marker = "node_modules/";
@@ -246,59 +309,101 @@ fn parseNpm(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOf
                 const key = e.key_ptr.*;
                 if (key.len == 0) continue; // the root project
                 const i = std.mem.lastIndexOf(u8, key, marker) orelse continue;
-                const version = objString(e.value_ptr.*, "version") orelse continue;
-                try add(arena, pkgs, key[i + marker.len ..], version);
+                const version = objString(e.value_ptr.*, "version") orelse {
+                    if (!isLink(e.value_ptr.*)) complete = false;
+                    continue;
+                };
+                if (!try add(arena, pkgs, key[i + marker.len ..], version)) complete = false;
             }
         }
     }
     if (pkgs.items.len == 0) {
-        if (root.object.get("dependencies")) |d| try walkNpmV1(arena, d, pkgs);
+        if (root.object.get("dependencies")) |d| {
+            if (!try walkNpmV1(arena, d, pkgs)) complete = false;
+        }
     }
+    return complete;
 }
 
-fn walkNpmV1(arena: std.mem.Allocator, deps: std.json.Value, pkgs: *Pkgs) error{OutOfMemory}!void {
-    if (deps != .object) return;
+fn isLink(v: std.json.Value) bool {
+    if (v != .object) return false;
+    const l = v.object.get("link") orelse return false;
+    return l == .bool and l.bool;
+}
+
+fn walkNpmV1(arena: std.mem.Allocator, deps: std.json.Value, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    if (deps != .object) return true;
+    var complete = true;
     var it = deps.object.iterator();
     while (it.next()) |e| {
         const v = e.value_ptr.*;
-        if (objString(v, "version")) |ver| try add(arena, pkgs, e.key_ptr.*, ver);
+        if (objString(v, "version")) |ver| {
+            if (!try add(arena, pkgs, e.key_ptr.*, ver)) complete = false;
+        } else if (v == .object) complete = false;
         if (v == .object) {
-            if (v.object.get("dependencies")) |sub| try walkNpmV1(arena, sub, pkgs);
+            if (v.object.get("dependencies")) |sub| {
+                if (!try walkNpmV1(arena, sub, pkgs)) complete = false;
+            }
         }
     }
+    return complete;
 }
 
 // ---- bun.lock (JSONC: trailing commas, so a tolerant line scan) -------------------
 
-fn parseBun(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
+/// False when a package entry was started (`"name": [`) but its
+/// `"name@version"` string never closed or has no version.
+fn parseBun(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
+    var in_packages = false;
     var lines = lineIter(text);
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "\"packages\":")) in_packages = true;
         if (line.len == 0 or line[0] != '"') continue;
-        const sep = std.mem.indexOf(u8, line, "\": [\"") orelse continue;
+        const sep = std.mem.indexOf(u8, line, "\": [") orelse continue;
+        if (!in_packages) continue;
         const start = sep + 5;
-        const end = std.mem.indexOfScalarPos(u8, line, start, '"') orelse continue;
+        if (start >= line.len or line[sep + 4] != '"') {
+            complete = false;
+            continue;
+        }
+        const end = std.mem.indexOfScalarPos(u8, line, start, '"') orelse {
+            complete = false;
+            continue;
+        };
         const spec = line[start..end];
-        const at = std.mem.indexOfScalarPos(u8, spec, 1, '@') orelse continue;
+        const at = std.mem.indexOfScalarPos(u8, spec, 1, '@') orelse {
+            complete = false;
+            continue;
+        };
         const version = spec[at + 1 ..];
         if (std.mem.startsWith(u8, version, "workspace:")) continue;
-        try add(arena, pkgs, spec[0..at], version);
+        if (!try add(arena, pkgs, spec[0..at], version)) complete = false;
     }
+    return complete;
 }
 
 // ---- composer.lock ------------------------------------------------------------------
 
-fn parseComposer(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!void {
-    const root = (try parseJson(arena, text)) orelse return;
+/// False when a package entry lacks a name or a version.
+fn parseComposer(arena: std.mem.Allocator, text: []const u8, pkgs: *Pkgs) error{OutOfMemory}!bool {
+    var complete = true;
+    const root = (try parseJson(arena, text)) orelse return true;
     for ([_][]const u8{ "packages", "packages-dev" }) |section| {
         const arr = root.object.get(section) orelse continue;
         if (arr != .array) continue;
         for (arr.array.items) |item| {
-            const name = objString(item, "name") orelse continue;
-            const version = objString(item, "version") orelse continue;
-            try add(arena, pkgs, name, version);
+            const name = objString(item, "name");
+            const version = objString(item, "version");
+            if (name == null or version == null) {
+                complete = false;
+                continue;
+            }
+            if (!try add(arena, pkgs, name.?, version.?)) complete = false;
         }
     }
+    return complete;
 }
 
 const h64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -597,7 +702,7 @@ test "cargo lockfile collapses" {
         \\serde@1.0.200
         \\serde_derive@1.0.200
         \\zygos@0.1.0
-        \\[... zygos read: Cargo.lock, 3 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: Cargo.lock, 3 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -605,7 +710,7 @@ test "poetry lockfile collapses" {
     try expectCollapse(.poetry, poetry_fixture,
         \\certifi@2024.2.2
         \\requests@2.31.0
-        \\[... zygos read: poetry.lock, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: poetry.lock, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -613,7 +718,7 @@ test "uv lockfile collapses" {
     try expectCollapse(.uv, uv_fixture,
         \\anyio@4.3.0
         \\httpx@0.27.0
-        \\[... zygos read: uv.lock, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: uv.lock, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -621,7 +726,7 @@ test "yarn lockfile collapses" {
     try expectCollapse(.yarn_v1, yarn_fixture,
         \\@babel/code-frame@7.12.13
         \\lodash@4.17.21
-        \\[... zygos read: yarn.lock, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: yarn.lock, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -630,7 +735,7 @@ test "pnpm lockfile collapses" {
         \\@babel/code-frame@7.12.13
         \\lodash@4.17.21
         \\react-dom@18.2.0
-        \\[... zygos read: pnpm-lock.yaml, 3 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: pnpm-lock.yaml, 3 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -638,7 +743,7 @@ test "go.sum lockfile collapses" {
     try expectCollapse(.go_sum, go_fixture,
         \\github.com/pkg/errors@v0.9.1
         \\golang.org/x/sys@v0.15.0
-        \\[... zygos read: go.sum, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: go.sum, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -647,12 +752,12 @@ test "npm lockfile collapses" {
         \\@babel/code-frame@7.12.13
         \\lodash@3.10.1
         \\lodash@4.17.21
-        \\[... zygos read: package-lock.json, 3 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: package-lock.json, 3 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
     try expectCollapse(.npm, npm_v1_fixture,
         \\lodash@4.17.21
         \\tiny@0.0.1
-        \\[... zygos read: package-lock.json, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: package-lock.json, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -660,7 +765,7 @@ test "bun lockfile collapses" {
     try expectCollapse(.bun, bun_fixture,
         \\@babel/code-frame@7.12.13
         \\lodash@4.17.21
-        \\[... zygos read: bun.lock, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: bun.lock, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -668,7 +773,7 @@ test "composer lockfile collapses" {
     try expectCollapse(.composer, composer_fixture,
         \\monolog/monolog@3.5.0
         \\phpunit/phpunit@10.5.3
-        \\[... zygos read: composer.lock, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: composer.lock, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -711,7 +816,7 @@ test "multibyte package name survives" {
     try expectCollapse(.go_sum, fixture,
         \\example.com/café@v2.1.0
         \\example.com/日本語@v1.0.0
-        \\[... zygos read: go.sum, 2 packages; checksums/sources/deps dropped ...]
+        \\[... zygos read: go.sum, 2 packages; checksums/sources/deps dropped; this is not the file: re-read with "raw":true before write_file ...]
     );
 }
 
@@ -742,6 +847,72 @@ test "output not shorter than input => null" {
     try std.testing.expect((try collapse(arena.allocator(), .cargo, fixture)) == null);
 }
 
+test "incomplete lockfile record => null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Truncated: the last [[package]] has a name but never reaches its version.
+    try std.testing.expect((try collapse(a, .cargo, cargo_fixture ++ "[[package]]\nname = \"broken\"\n")) == null);
+    try std.testing.expect((try collapse(a, .uv, uv_fixture ++ "[[package]]\nname = \"broken\"\n")) == null);
+    // A yarn header whose entry has no version line.
+    try std.testing.expect((try collapse(a, .yarn_v1, yarn_fixture ++ "broken@^1.0.0:\n  resolved \"https://example.com/broken.tgz\"\n")) == null);
+    const pad = " " ** 80;
+    // composer / npm entries without a version.
+    try std.testing.expect((try collapse(a, .composer, "{\"packages\":[{\"name\":\"a/b\",\"version\":\"1.0.0\"},{\"name\":\"c/d\"}]," ++ pad ++ "\"x\":1}")) == null);
+    try std.testing.expect((try collapse(a, .npm, "{\"packages\":{\"node_modules/a\":{\"version\":\"1.0.0\"},\"node_modules/b\":{\"resolved\":\"x\"}}," ++ pad ++ "\"x\":1}")) == null);
+    // A workspace link has no version and is not a broken record.
+    try std.testing.expect((try collapse(a, .npm, "{\"packages\":{\"node_modules/a\":{\"version\":\"1.0.0\",\"resolved\":\"" ++ "x" ** 80 ++ "\"},\"node_modules/w\":{\"resolved\":\"pkgs/w\",\"link\":true}}}")) != null);
+}
+
+test "go.sum with an empty checksum or non-v version ⇒ null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text v0.14.0 h1:\n")) == null);
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text 0.14.0 h1:abc=\n")) == null);
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text x h1:abc=\n")) == null);
+}
+
+test "go.sum with a truncated last line => null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text v0.14.0")) == null);
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text v0.14.0 sha256:abc\n")) == null);
+    try std.testing.expect((try collapse(a, .go_sum, go_fixture ++ "golang.org/x/text\n")) == null);
+}
+
+test "bun.lock truncated mid-entry => null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try collapse(a, .bun, bun_fixture ++ "    \"broken\": [\"broken@1.0.")) == null);
+    try std.testing.expect((try collapse(a, .bun, bun_fixture ++ "    \"broken\": [\"broken\", \"\"],\n")) == null);
+    try std.testing.expect((try collapse(a, .bun, bun_fixture ++ "    \"broken\": [\n")) == null);
+}
+
+test "pnpm key without a version => null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "packages:\n\n  lodash@4.17.21:\n    resolution: {integrity: " ++ sri ++ "}\n\n";
+    try std.testing.expect((try collapse(a, .pnpm, head)) != null);
+    try std.testing.expect((try collapse(a, .pnpm, head ++ "  broken:\n    resolution: {integrity: " ++ sri ++ "}\n")) == null);
+    try std.testing.expect((try collapse(a, .pnpm, head ++ "  broken@:\n    resolution: {}\n")) == null);
+    try std.testing.expect((try collapse(a, .pnpm, head ++ "  '@scope/broken")) == null);
+}
+
+test "empty version field => null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try collapse(a, .yarn_v1, yarn_fixture ++ "empty@^1.0.0:\n  version \"\"\n  resolved \"https://example.com/e.tgz\"\n")) == null);
+    try std.testing.expect((try collapse(a, .cargo, cargo_fixture ++ "[[package]]\nname = \"empty\"\nversion = \"\"\n")) == null);
+    const pad = " " ** 80;
+    try std.testing.expect((try collapse(a, .npm, "{\"packages\":{\"node_modules/a\":{\"version\":\"1.0.0\"},\"node_modules/b\":{\"version\":\"\"}}," ++ pad ++ "\"x\":1}")) == null);
+    try std.testing.expect((try collapse(a, .composer, "{\"packages\":[{\"name\":\"a/b\",\"version\":\"1.0.0\"},{\"name\":\"c/d\",\"version\":\"\"}]," ++ pad ++ "\"x\":1}")) == null);
+}
+
 test "no leaks (testing.allocator)" {
     // Everything allocates from the caller's arena; the arena's backing is
     // testing.allocator, which fails the test if anything escapes.
@@ -757,4 +928,25 @@ test "no leaks (testing.allocator)" {
         defer arena.deinit();
         try std.testing.expect((try collapse(arena.allocator(), c[0], c[1])) != null);
     }
+}
+
+test "commented package header still counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fx = cargo_fixture ++ "[[package]] # note\nname = \"extra\"\nversion = \"0.2.0\"\n";
+    const out = (try collapse(a, .cargo, fx)).?;
+    try std.testing.expect(std.mem.indexOf(u8, out, "extra@0.2.0\n") != null);
+    // Any other `[[package...` line that is not an exact header is incomplete.
+    try std.testing.expect((try collapse(a, .cargo, cargo_fixture ++ "[[package]]x\nname = \"extra\"\nversion = \"0.2.0\"\n")) == null);
+    try std.testing.expect((try collapse(a, .cargo, cargo_fixture ++ "[[package.dependencies]]\nname = \"extra\"\nversion = \"0.2.0\"\n")) == null);
+    try std.testing.expect((try collapse(a, .cargo, cargo_fixture ++ "[[package]\nname = \"extra\"\nversion = \"0.2.0\"\n")) == null);
+}
+
+test "yarn truncated header or unclosed version ⇒ null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try collapse(a, .yarn_v1, yarn_fixture ++ "\ntruncated@^1.0.0\n")) == null);
+    try std.testing.expect((try collapse(a, .yarn_v1, yarn_fixture ++ "\nbroken@^1.0.0:\n  version \"1.0\n  resolved \"https://example.com/b.tgz\"\n")) == null);
 }
