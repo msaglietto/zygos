@@ -34,10 +34,23 @@ fn compile(arena: std.mem.Allocator, pattern: []const u8) ApplyError!regex.Regex
 }
 
 /// True when any of `res` matches `line`. Budget exhaustion propagates.
-fn anyMatches(arena: std.mem.Allocator, res: []const regex.Regex, line: []const u8) ApplyError!bool {
-    for (res) |re| if (try re.isMatch(arena, line)) return true;
+fn anyMatches(arena: std.mem.Allocator, res: []const regex.Regex, line: []const u8, budget: *regex.Budget) ApplyError!bool {
+    for (res) |re| if (try re.isMatchIn(arena, line, budget)) return true;
     return false;
 }
+
+/// Total regex steps one `apply` may spend over all its lines and patterns.
+fn applyBudget(text_len: usize) usize {
+    return 1_000_000 + 64 * text_len;
+}
+
+/// A `match_output` short-circuit replaces the whole output with one line, so
+/// it may fire only when little else would have been shown anyway: at most
+/// this many non-blank lines survive the entry's own strip/keep stage. More
+/// than that and the output holds content the matched line does not speak for
+/// (a second package, a caveats block, a warning on stderr, which Zygos merges
+/// into the output and rtk did not), so the entry filters line by line instead.
+pub const short_circuit_max_lines = 4;
 
 fn compileAll(arena: std.mem.Allocator, patterns: []const []const u8) ApplyError![]const regex.Regex {
     const out = try arena.alloc(regex.Regex, patterns.len);
@@ -48,36 +61,46 @@ fn compileAll(arena: std.mem.Allocator, patterns: []const []const u8) ApplyError
 /// rtk's pipeline over `text`. Returns the filtered text with no trailing
 /// newline, exactly what rtk's `apply_filter` returns.
 pub fn apply(arena: std.mem.Allocator, entry: *const Entry, text: []const u8) ApplyError![]const u8 {
+    var budget: regex.Budget = .{ .limit = applyBudget(text.len) };
+    return applyIn(arena, entry, text, &budget);
+}
+
+/// `apply` over a caller-owned regex budget, shared by every match it makes.
+pub fn applyIn(arena: std.mem.Allocator, entry: *const Entry, text: []const u8, budget: *regex.Budget) ApplyError![]const u8 {
     var lines = try splitLines(arena, text);
 
     if (entry.strip_ansi) {
         for (lines.items) |*l| l.* = try stripAnsi(arena, l.*);
     }
 
-    if (entry.match_output.len > 0) {
+    // rtk strips after the short-circuit; the stripped set is computed first
+    // because the short-circuit rule needs to know what would survive.
+    var shown = lines;
+    if (entry.strip_lines_matching.len > 0) {
+        const set = try compileAll(arena, entry.strip_lines_matching);
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (lines.items) |l| if (!try anyMatches(arena, set, l, budget)) try kept.append(arena, l);
+        shown = kept;
+    } else if (entry.keep_lines_matching.len > 0) {
+        const set = try compileAll(arena, entry.keep_lines_matching);
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (lines.items) |l| if (try anyMatches(arena, set, l, budget)) try kept.append(arena, l);
+        shown = kept;
+    }
+
+    if (entry.match_output.len > 0 and countNonBlank(shown.items) <= short_circuit_max_lines) {
         const blob = try std.mem.join(arena, "\n", lines.items);
         for (entry.match_output) |rule| {
             const pat = try compile(arena, rule.pattern);
-            if (!try pat.isMatch(arena, blob)) continue;
+            if (!try pat.isMatchIn(arena, blob, budget)) continue;
             if (rule.unless) |u| {
                 const unless_re = try compile(arena, u);
-                if (try unless_re.isMatch(arena, blob)) continue;
+                if (try unless_re.isMatchIn(arena, blob, budget)) continue;
             }
             return rule.message;
         }
     }
-
-    if (entry.strip_lines_matching.len > 0) {
-        const set = try compileAll(arena, entry.strip_lines_matching);
-        var kept: std.ArrayList([]const u8) = .empty;
-        for (lines.items) |l| if (!try anyMatches(arena, set, l)) try kept.append(arena, l);
-        lines = kept;
-    } else if (entry.keep_lines_matching.len > 0) {
-        const set = try compileAll(arena, entry.keep_lines_matching);
-        var kept: std.ArrayList([]const u8) = .empty;
-        for (lines.items) |l| if (try anyMatches(arena, set, l)) try kept.append(arena, l);
-        lines = kept;
-    }
+    lines = shown;
 
     if (entry.truncate_lines_at) |max_chars| {
         for (lines.items) |*l| l.* = try truncateChars(arena, l.*, max_chars);
@@ -122,6 +145,31 @@ pub fn apply(arena: std.mem.Allocator, entry: *const Entry, text: []const u8) Ap
         if (entry.on_empty) |msg| return msg;
     }
     return result;
+}
+
+fn countNonBlank(lines: []const []const u8) usize {
+    var n: usize = 0;
+    for (lines) |l| {
+        if (std.mem.trim(u8, l, " \t\r\x0b\x0c").len != 0) n += 1;
+    }
+    return n;
+}
+
+/// True when the whole text is one JSON value, or every non-blank line is one
+/// (`jq -c`). Such output is data: cutting it would hand the model invalid JSON.
+fn parsesAsJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len == 0) return false;
+    if (try std.json.validate(arena, t)) return true;
+    var any = false;
+    var it = std.mem.splitScalar(u8, t, '\n');
+    while (it.next()) |l| {
+        const lt = std.mem.trim(u8, l, " \t\r");
+        if (lt.len == 0) continue;
+        if (!try std.json.validate(arena, lt)) return false;
+        any = true;
+    }
+    return any;
 }
 
 /// Rust's `str::lines`: split on `\n`, no final empty line, `\r` dropped.
@@ -189,6 +237,7 @@ pub fn commandMatches(entry: *const Entry, command: []const u8) bool {
 /// taken only when strictly smaller than the input.
 pub fn runEntry(arena: std.mem.Allocator, entry: *const Entry, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkipOrErrored(text)) return null;
+    if (try parsesAsJson(arena, text)) return null;
     const body = apply(arena, entry, text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A budget or pattern failure anywhere aborts the entry: the output
@@ -219,10 +268,18 @@ pub fn filterFor(comptime idx: usize) dispatch.Filter {
 /// The first table entry (rtk's order: by filter name) whose `match_command`
 /// matches `command`.
 pub fn select(command: []const u8) ?dispatch.Filter {
+    const word = command[0 .. std.mem.indexOfAny(u8, command, " \t") orelse command.len];
     inline for (&table.entries, 0..) |e, i| {
-        if (commandMatches(&e, command)) return filterFor(i);
+        if (hasTool(&e, word) and commandMatches(&e, command)) return filterFor(i);
     }
     return null;
+}
+
+/// argv[0] must be one of the entry's tool words exactly: `make.sh` and
+/// `jq-wrapper` are scripts of the user's, not `make` and `jq`.
+fn hasTool(entry: *const Entry, word: []const u8) bool {
+    for (entry.tools) |t| if (std.mem.eql(u8, t, word)) return true;
+    return false;
 }
 
 // ===========================================================================
@@ -233,7 +290,18 @@ const testing = std.testing;
 
 /// Ported rtk cases that cannot pass because of a deliberate Zygos difference.
 /// Each carries its reason; the spec (S8.7) lists them too. Never silent.
-const excluded = [_]struct { filter: []const u8, case: []const u8, reason: []const u8 }{};
+const excluded = [_]struct { filter: []const u8, case: []const u8, reason: []const u8 }{
+    .{
+        .filter = "bundle-install",
+        .case = "mixed install keeps Fetching and Installing lines",
+        .reason = "rtk collapses a 10-line install log to one line; 5 lines survive the strip, above short_circuit_max_lines, so Zygos keeps them",
+    },
+    .{
+        .filter = "dotnet-build",
+        .case = "successful build short-circuits to ok",
+        .reason = "rtk drops the project output line and timing; 6 lines survive the strip, above short_circuit_max_lines, so Zygos keeps them",
+    },
+};
 
 fn isExcluded(filter: []const u8, case: []const u8) bool {
     for (excluded) |x| {
@@ -302,6 +370,7 @@ fn synthetic(comptime fields: anytype) Entry {
     var e: Entry = .{
         .name = "synthetic",
         .match_command = "^x",
+        .tools = &.{"x"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -318,10 +387,10 @@ fn synthetic(comptime fields: anytype) Entry {
     return e;
 }
 
-/// A haystack on which `^(a*)*b$` exhausts any budget, padded past 80 bytes.
+/// A haystack on which `^(a|aa)+$` exhausts any budget, padded past 80 bytes.
 const evil_line = "a" ** 64 ++ "!";
 const evil_text = evil_line ++ "\n" ++ "second line of ordinary output, long enough to clear the size floor\n";
-const evil_pat = "^(a*)*b$";
+const evil_pat = "^(a|aa)+$";
 
 test "S8.7: regex budget exhaustion in strip_lines_matching aborts the entry" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -432,4 +501,110 @@ test "S8.7: no leaks through the filter wrapper" {
     defer arena.deinit();
     const f = filterFor(entryIndex("df"));
     _ = try f(arena.allocator(), "Filesystem Size Used Avail Capacity Mounted on\n/dev/disk1 100G 50G 50G 50% /\n");
+}
+
+test "S8.7: one matching line cannot discard the rest of a multi-package brew install" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = &table.entries[entryIndex("brew-install")];
+    const input =
+        "==> Fetching ripgrep\n" ++
+        "==> Downloading https://ghcr.io/v2/homebrew/core/ripgrep/blobs/sha256:abc\n" ++
+        "==> Pouring ripgrep--14.1.0.arm64_sonoma.bottle.tar.gz\n" ++
+        "==> Caveats\n" ++
+        "Bash completion has been installed to:\n" ++
+        "  /opt/homebrew/etc/bash_completion.d\n" ++
+        "==> Summary\n" ++
+        "/opt/homebrew/Cellar/ripgrep/14.1.0: 14 files, 6.2MB\n" ++
+        "Warning: jq 1.7.1 is already installed and up-to-date.\n" ++
+        "To reinstall 1.7.1, run:\n" ++
+        "  brew reinstall jq\n";
+    const body = try apply(a, e, input);
+    try testing.expect(!std.mem.eql(u8, body, "ok (already installed)"));
+    try testing.expect(std.mem.indexOf(u8, body, "Cellar/ripgrep/14.1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "==> Caveats") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "jq 1.7.1 is already installed") != null);
+    // Even two packages with nothing else to show: the install is evidence too.
+    const two = "==> Summary\n/opt/homebrew/Cellar/ripgrep/14.1.0: 14 files, 6.2MB\nWarning: jq 1.7.1 is already installed and up-to-date.\nTo reinstall 1.7.1, run:\n  brew reinstall jq\n";
+    try testing.expect(!std.mem.eql(u8, try apply(a, e, two), "ok (already installed)"));
+}
+
+test "S8.7: the short-circuit rule: it fires only when little else survives the entry's own strip" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = &table.entries[entryIndex("brew-install")];
+    // Noise the entry strips anyway does not count as content.
+    const noisy = "==> Fetching jq\n==> Downloading https://example.invalid/jq\n==> Pouring jq.tar.gz\n###### 100%\n\nWarning: jq 1.7.1 is already installed and up-to-date.\n";
+    try testing.expectEqualStrings("ok (already installed)", try apply(a, e, noisy));
+    const many = "Warning: jq is already installed\nline 2\nline 3\nline 4\nline 5\n";
+    try testing.expect(!std.mem.eql(u8, try apply(a, e, many), "ok (already installed)"));
+    try testing.expectEqual(@as(usize, 4), short_circuit_max_lines);
+}
+
+test "S8.7: ported cases excluded from the short-circuit still never fire it" {
+    for (excluded) |x| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const e = &table.entries[entryIndex(x.filter)];
+        for (e.tests) |c| {
+            if (!std.mem.eql(u8, c.name, x.case)) continue;
+            const body = try apply(arena.allocator(), e, c.input);
+            for (e.match_output) |r| try testing.expect(!std.mem.eql(u8, body, r.message));
+        }
+    }
+}
+
+test "S8.7: output that parses as JSON passes through, however it is shaped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = &table.entries[entryIndex("jq")];
+    // A bare 300-char JSON string: the 120-char line cut would make it invalid.
+    const string = "\"" ++ "x" ** 300 ++ "\"\n";
+    try testing.expect(try runEntry(a, e, string) == null);
+    // A pretty-printed object over the 40-line cap.
+    var obj: std.ArrayList(u8) = .empty;
+    try obj.appendSlice(a, "{\n");
+    for (0..60) |i| try obj.print(a, "  \"key{d}\": \"value number {d} padded out a little\",\n", .{ i, i });
+    try obj.appendSlice(a, "  \"end\": 1\n}\n");
+    try testing.expect(try runEntry(a, e, obj.items) == null);
+    // One value per line (jq -c .[]).
+    var nd: std.ArrayList(u8) = .empty;
+    for (0..60) |i| try nd.print(a, "{{\"id\":{d},\"name\":\"entry number {d} long enough to count\"}}\n", .{ i, i });
+    try testing.expect(try runEntry(a, e, nd.items) == null);
+    // Not JSON: the entry still applies.
+    var text: std.ArrayList(u8) = .empty;
+    for (0..80) |i| try text.print(a, "plain jq error text line number {d} that is not json at all\n", .{i});
+    try testing.expect(try runEntry(a, e, text.items) != null);
+}
+
+test "S8.7: one budget is shared across every line and pattern of a run" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = comptime synthetic(.{ .strip_lines_matching = @as([]const []const u8, &.{ "^abc", "^def", "^ghi" }) });
+    var text: std.ArrayList(u8) = .empty;
+    for (0..200) |_| try text.appendSlice(a, "an ordinary line of output that matches none of the patterns\n");
+    // Plenty for the run...
+    var roomy: regex.Budget = .{ .limit = 10_000_000 };
+    _ = try applyIn(a, &e, text.items, &roomy);
+    try testing.expect(roomy.used > 600);
+    // ...but a total smaller than lines x patterns aborts it, though no single match is near its own cap.
+    var tight: regex.Budget = .{ .limit = roomy.used / 2 };
+    try testing.expectError(error.BudgetExhausted, applyIn(a, &e, text.items, &tight));
+}
+
+test "S8.7: the tool word must be exact; scripts named like a tool are not the tool" {
+    try testing.expect(select("make all") != null);
+    try testing.expect(select("make.sh all") == null);
+    try testing.expect(select("stat.py x") == null);
+    try testing.expect(select("helm.sh x") == null);
+    try testing.expect(select("jq-wrapper .") == null);
+    try testing.expect(select("dfx build") == null);
+    try testing.expect(select("pnpm nx build") != null);
+    try testing.expect(select("pnpm install") == null);
+    try testing.expect(select("g++ -o x x.cc") == null); // rtk's own pattern never matched it
+    try testing.expect(select("gcc -o x x.c") != null);
 }

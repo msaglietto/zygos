@@ -2704,3 +2704,20 @@ test "S8.7: a repeated read-only long-tail command is deduplicated" {
     const again = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
     try testing.expect(std.mem.indexOf(u8, again, "unchanged") != null);
 }
+
+test "S8.7: a multi-package brew install keeps what was installed next to an already-installed warning" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // stdout and stderr arrive merged: rtk saw only stdout.
+    const text = "==> Fetching ripgrep\\n==> Pouring ripgrep--14.1.0.arm64_sonoma.bottle.tar.gz\\n==> Caveats\\nBash completion has been installed to:\\n  /opt/homebrew/etc/bash_completion.d\\n==> Summary\\n/opt/homebrew/Cellar/ripgrep/14.1.0: 14 files, 6.2MB\\nWarning: jq 1.7.1 is already installed and up-to-date.\\nTo reinstall 1.7.1, run:\\n  brew reinstall jq\\n";
+    const got = try seamCall(h, arena, try bashEnvelope(arena, 0, text), "bash", "zygos::tools::bash", "{\"command\":\"brew install ripgrep jq\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "Cellar/ripgrep/14.1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "==> Caveats") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "ok (already installed)") == null);
+}

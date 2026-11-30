@@ -540,16 +540,37 @@ skipped when its `unless` also matches), `strip_lines_matching` or
 uses it (the generator asserts that). `filter_stderr` is carried but inert:
 Zygos's `bash` already merges stderr into the output.
 
-`apply` is exactly that pipeline, so the ported cases pin it. `runEntry` wraps
+`apply` is rtk's pipeline plus the short-circuit rule below, so the ported
+cases pin it. `runEntry` wraps
 it with the universal invariants of S8.3:
 
 - `guard.shouldSkipOrErrored`: under 80 bytes, structured data and error
-  signals pass through untouched.
+  signals pass through untouched. "Structured" is checked by parsing: output
+  that is one JSON value, or one JSON value per non-blank line (`jq -c`), is
+  data and passes through (`jq .description package.json` printing a long JSON
+  string must not be cut into invalid JSON).
 - The result ends with an honest marker,
   `[... zygos long-tail NAME: N lines in, M out ...]`, and is taken only when
   strictly smaller than the input (`keepIfSmaller`).
 - rtk's own `... (N lines omitted)` / `... (N lines truncated)` lines are
   kept as rtk writes them: the ported tests pin that text.
+
+### The short-circuit rule
+
+rtk's `match_output` replaces the whole output with one message when a pattern
+matches anywhere in it. rtk saw stdout only; Zygos merges stderr in, so one
+matching line can sit next to content it says nothing about (`brew install
+ripgrep jq`: a ripgrep install, its Caveats block, and `jq ... is already
+installed`, which would collapse to `ok (already installed)`).
+
+**Rule:** a short-circuit fires only when at most `short_circuit_max_lines` (4)
+non-blank lines survive the entry's own `strip_lines_matching` /
+`keep_lines_matching`. Lines the entry would strip anyway (downloads, `Using`
+lines, blanks) are not content; anything beyond four surviving lines is, so the
+entry filters line by line instead and the matched line is just one of them.
+The `unless` check is unchanged. A single install of `jq` whose only
+surviving lines are the warning and the reinstall hint still collapses; an
+install of anything else next to it does not.
 
 ### Failure and exit status
 
@@ -581,6 +602,10 @@ fall through to a short-circuit that replaces the whole output. Any budget or
 pattern failure while applying an entry aborts that entry, `runEntry` returns
 null, and the command's output is left as it was. The same holds for
 `match_command` selection: a command that cannot be decided is not selected.
+Empty-able loops (`(a?)*`, `(x*)*y`), which never have to advance, are rejected
+at compile time as `InvalidPattern`. The budget is one counter per `apply`
+(`1000000 + 64 * output_bytes` steps, with the per-call cap on top), shared by
+every line and every pattern, so lines times patterns cannot multiply.
 
 ### Dispatch, precedence and dedup
 
@@ -589,9 +614,17 @@ lint, search and reads, so Zygos's own filters keep precedence. The command is
 the same normalised one the other families see (a leading `cd DIR &&` and a
 trailing `2>&1` removed; a pipeline, a second command, a redirect or a
 non-literal `argv[0]` is never selected), with `argv[0]` reduced to its
-basename so `/opt/homebrew/bin/brew install` matches `^brew\s+install`. The
-first entry whose `match_command` matches wins, in rtk's order (by filter
-name). `pnpm nx ...` reaches the table through the `pnpm` branch.
+basename so `/opt/homebrew/bin/brew install` matches `^brew\s+install`. Only
+the tool itself routes: the basename must be exactly one of the entry's tool
+words (generated from `match_command`; `make.sh`, `stat.py` and `jq-wrapper`
+are not `make`, `stat` and `jq`), and an executable with a `/` must be an
+absolute path under `/bin`, `/sbin`, `/usr`, `/opt/homebrew`, `/opt/local`,
+`/snap/bin` or `/run/current-system/sw/bin`. `./scripts/make.sh`, `bin/helm.sh`
+and `~/bin/df` are the user's programs and are never routed. The first entry whose `match_command` matches wins, in rtk's order (by filter
+name). `pnpm nx ...` reaches the table through the `pnpm` branch. `yadm diff`, `yadm
+show` and `yadm log` are routed to the git diff and log filters, not the table
+(its blank-line strip would break whitespace-only diff context lines);
+`yadm status` uses the table; other `yadm` verbs are unfiltered.
 
 Overlaps with Zygos's own families: only `du` (rtk `du.toml`); `du` stays the
 `listing` family. rtk's `make`, `gcc`, `ty`, `biome` and the rest have no Zygos
@@ -599,36 +632,70 @@ counterpart.
 
 `Family.long_tail` has a 30 s dedup TTL. State-changing commands are
 `isMutating`: a table tool is mutating unless it is known read-only (`df`,
-`ps`, `stat`, `ping`, `jq`, linters) or its verb is (`terraform`/`tofu`
-`plan`/`validate`, `pulumi preview`, `helm list|status|template|...`,
-`systemctl status|show|...`, `brew list|info|...`). A mutating command is
+`ps`, `stat`, `ping`, `jq`, linters) or its verb is. `terraform`/`tofu` use an
+allow-list (`plan`, `show`, `validate`, `output`, `version`, `providers`,
+`graph`, `help`, `state list|show|pull`, `fmt -check`): every other verb is
+mutating. `pulumi preview`, `helm list|status|template|...`, `systemctl
+status|show|...` and `brew list|info|...` are read-only. `pnpm`/`npm`/`yarn`
+`install|add|remove|update|...` are mutating, and so is any command carrying
+`--fix`, `--write`, `--apply` or `--unsafe` (oxlint, markdownlint, biome,
+eslint, ...). A mutating command is
 never answered with "unchanged" and clears the cache; this also covers
 `terraform apply` and similar commands the table has no filter for.
 
 ### Excluded rtk cases
 
-None: all 151 ported cases pass against `apply`. Any future exclusion is a
-named entry with a reason in `longtail.zig` (`excluded`) and is listed here.
+149 of 151 ported cases pass against `apply`. Two are excluded, by name in
+`longtail.zig` (`excluded`), because of the short-circuit rule above; a test
+asserts they still never short-circuit:
+
+- `bundle-install` / "mixed install keeps Fetching and Installing lines": rtk
+  collapses the log to `ok bundle: complete`; 5 lines survive the strip.
+- `dotnet-build` / "successful build short-circuits to ok": rtk answers `ok
+  (build succeeded)`; 6 lines survive the strip (the project output line and
+  the timing).
+
+### Lossy entries
+
+These entries cut content on purpose (rtk's design, kept): whoever reads a
+long-tail result should know that the output may be shorter than what the
+command printed. The marker line says how many lines went.
+
+- **Cut within a line** (`truncate_lines_at`, an ellipsis replaces the rest):
+  df, du, gcloud, hadolint, helm, iptables, jira, jj, jq, just, markdownlint, mise, nx, ps, skopeo, ssh, stat, task, turbo, yadm, yamllint. `ssh` is the sharpest: it cuts remote output at 120 characters
+  per line and 200 lines.
+- **Capped line count** (`max_lines`, `head_lines`, `tail_lines`): ansible-playbook, basedpyright, biome, brew-install, bundle-install, composer-install, df, dotnet-build, du, fail2ban-client, gcc, gcloud, hadolint, iptables, jira, jj, jq, just, liquibase, make, markdownlint, mise, mix-compile, mix-format, nx, oxlint, ping, pio-run, poetry-install, pre-commit, ps, quarto-render, rsync, shellcheck, shopify-theme, skopeo, sops, spring-boot, ssh, stat, swift-build, systemctl-status, task, terraform-plan, tofu-fmt, tofu-init, tofu-plan, trunk-build, turbo, ty, uv-sync, xcodebuild, yadm, yamllint.
+  `sops` keeps 40 lines, so `sops -d` of a long file is cut.
+- **Short-circuit to a message** (the rule above): brew-install,
+  bundle-install, composer-install, dotnet-build, poetry-install, pulumi-stack,
+  quarto-render, rsync, swift-build, tofu-validate, uv-sync.
+- **Strip** entries drop lines their patterns name (blank lines, progress,
+  hints); `jq` and any output that parses as JSON are exempt.
 
 ### Test contract
 
 1. `every ported rtk test case passes against the shipped engine` (151, exact
    match after trimming trailing newlines, as rtk's verifier does).
-2. Every table pattern compiles; every `match_command` is `^`-anchored.
+2. Every table pattern compiles; every `match_command` is `^`-anchored; a loop
+   over an empty-able sub-pattern is `InvalidPattern`.
 3. Budget exhaustion aborts the entry in `strip_lines_matching`,
    `keep_lines_matching`, a `match_output` `unless` and a `match_output`
    pattern; a pattern that cannot compile aborts too.
 4. Guards: small, structured and diagnostic output pass through; a result that
    is not smaller is not taken; the marker counts lines.
-5. `select`: table commands pick `long_tail`; `git status`, `ls`, `zig build`,
+5. The short-circuit rule (multi-package brew install), JSON passthrough
+   (a long JSON string, a pretty-printed object, `jq -c` lines), one shared
+   budget per `apply`.
+6. `select`: table commands pick `long_tail`; scripts named like a tool and
+   relative executables do not; `yadm diff|show|log` use the git filters; `git status`, `ls`, `zig build`,
    `du -sh`, `grep` keep their families; pipelines and non-literal executables
    fail open.
-6. `trim`: filtered on exit 0; untouched on exit 1; a failing run never reads
+7. `trim`: filtered on exit 0; untouched on exit 1; a failing run never reads
    as `ok (already installed)` or an `on_empty` message; no filter for an MCP
    `bash`, bare text or an envelope without `exit_code`; a repeated mutating
    command is not deduped, a repeated read-only one is.
-7. `isMutating`: the table's state-changing commands are, the read-only ones
-   are not.
+8. `isMutating`: the table's state-changing commands are, the read-only ones
+   are not; terraform/tofu allow-list; installs and `--fix`.
 
 **Mutation guards** (`test/mutation/guards.sh`): the regex budget error, the
 entry abort on a budget failure, the `unless` skip, the exit-0 gate, the

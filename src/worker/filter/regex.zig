@@ -24,6 +24,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Steps spent so far against `limit`, shared by every match made with it.
+pub const Budget = struct {
+    limit: usize,
+    used: usize = 0,
+};
+
 pub const CompileError = error{ OutOfMemory, InvalidPattern };
 pub const MatchError = error{ OutOfMemory, BudgetExhausted };
 
@@ -98,7 +104,19 @@ pub const Regex = struct {
     }
 
     pub fn isMatchBudget(self: Regex, alloc: Allocator, hay: []const u8, budget: usize) MatchError!bool {
+        var shared: Budget = .{ .limit = budget };
+        return self.isMatchIn(alloc, hay, &shared);
+    }
+
+    /// Match against a budget the caller shares across many calls (every line
+    /// times every pattern of one filter run), so the work cannot multiply.
+    /// The per-call cap of `defaultBudget` applies too.
+    pub fn isMatchIn(self: Regex, alloc: Allocator, hay: []const u8, shared: *Budget) MatchError!bool {
+        const start_used = shared.used;
+        const call_cap = defaultBudget(hay.len);
         var steps: usize = 0;
+        defer shared.used = start_used + steps;
+        const budget = @min(call_cap, shared.limit -| start_used);
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(alloc);
         var start: usize = 0;
@@ -297,6 +315,10 @@ const Parser = struct {
         }
         // `a**`, `a+?` (lazy) and friends: unsupported, never guessed at.
         if (self.peek()) |n| if (n == '*' or n == '+' or n == '?' or n == '{') return error.InvalidPattern;
+        // A loop over something that can match empty never has to advance
+        // (`(a?)*`, `(x*)*y`): the matcher would spin until the budget ends.
+        const loops = max == null or max.? > 1;
+        if (loops and nullable(atom)) return error.InvalidPattern;
         return self.node(.{ .rep = .{ .sub = atom, .min = min, .max = max } });
     }
 
@@ -440,6 +462,21 @@ const Parser = struct {
         }
     }
 };
+
+/// True when `n` can match without consuming input.
+fn nullable(n: *const Node) bool {
+    return switch (n.*) {
+        .empty, .bol, .eol, .word_boundary => true,
+        .char, .any, .class => false,
+        .cat => |items| for (items) |it| {
+            if (!nullable(it)) break false;
+        } else true,
+        .alt => |items| for (items) |it| {
+            if (nullable(it)) break true;
+        } else false,
+        .rep => |r| r.min == 0 or nullable(r.sub),
+    };
+}
 
 fn shorthandRanges(e: u8) []const Range {
     return switch (std.ascii.toLower(e)) {
@@ -680,11 +717,44 @@ test "regex: a pathological pattern exhausts the budget instead of hanging" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const re = try Regex.compile(a, "^(a*)*b$");
+    const re = try Regex.compile(a, "^(a|aa)+$");
     const hay = "a" ** 64 ++ "!";
     try testing.expectError(error.BudgetExhausted, re.isMatchBudget(a, hay, 10_000));
     // The default budget is also finite: this returns, with an error.
     try testing.expectError(error.BudgetExhausted, re.isMatch(a, hay));
+}
+
+test "regex: a loop over a sub-pattern that can match empty is rejected" {
+    try expectInvalid("^(a?)*$");
+    try expectInvalid("(x*)*y");
+    try expectInvalid("(a|b?)+");
+    try expectInvalid("(^)*");
+    try expectInvalid("(\\b)+");
+    try expectInvalid("(a*){2,}");
+    // Not loops, or loops over something that consumes: fine.
+    _ = try matches("^(a?)?$", "a");
+    _ = try matches("^(?:\\[?INFO\\]?\\s*)?#+$", "#");
+    try expectMatch("^(a|b)*$", "abab");
+    try expectMatch("^(a+)*$", "aaa");
+}
+
+test "regex: the shared budget bounds the total across calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const re = try Regex.compile(a, "needle");
+    var shared: Budget = .{ .limit = 60 };
+    var calls: usize = 0;
+    // Each call is far inside its own cap; together they exhaust the shared one.
+    const r = blk: {
+        while (calls < 1000) : (calls += 1) {
+            _ = re.isMatchIn(a, "haystack of hay", &shared) catch |e| break :blk e;
+        }
+        break :blk error.NeverExhausted;
+    };
+    try testing.expectEqual(error.BudgetExhausted, r);
+    try testing.expect(calls < 1000);
+    try testing.expect(shared.used >= shared.limit);
 }
 
 test "regex: nested quantifiers that do terminate still match within budget" {

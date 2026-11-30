@@ -9,6 +9,7 @@ Needs Python 3.11+ (tomllib). Not part of the build: the generated file is
 committed; rerun this only to move to a newer rtk commit.
 """
 import glob
+import re
 import os
 import subprocess
 import sys
@@ -41,6 +42,23 @@ def zstr(s: str) -> str:
             out.append(ch)
     out.append('"')
     return "".join(out)
+
+
+# First words a filter's match_command can start with, when the leading
+# literal run of the pattern is not enough (a group before the tool word).
+TOOL_OVERRIDES = {
+    "gcc": ["gcc", "g++"],
+    "nx": ["nx", "pnpm"],
+    "spring-boot": ["mvn", "java", "gradle"],
+}
+
+
+def tools_of(name, pattern):
+    if name in TOOL_OVERRIDES:
+        return TOOL_OVERRIDES[name]
+    m = re.match(r"\^([A-Za-z0-9_+-]+)", pattern)
+    assert m, (name, pattern)
+    return [m.group(1)]
 
 
 def zopt_int(v):
@@ -98,6 +116,8 @@ def main():
     o.append("pub const Entry = struct {")
     o.append("    name: []const u8,")
     o.append("    match_command: []const u8,")
+    o.append("    /// Exact words argv[0] may be (basename). Keeps `make.sh` and `jq-wrapper` out.")
+    o.append("    tools: []const []const u8,")
     o.append("    strip_ansi: bool,")
     o.append("    match_output: []const MatchRule,")
     o.append("    strip_lines_matching: []const []const u8,")
@@ -119,6 +139,7 @@ def main():
         o.append("    .{")
         o.append("        .name = %s," % zstr(name))
         o.append("        .match_command = %s," % zstr(fd["match_command"]))
+        o.append("        .tools = %s," % zlist(tools_of(name, fd["match_command"])))
         o.append("        .strip_ansi = %s," % ("true" if fd.get("strip_ansi") else "false"))
         rules = []
         for r in fd.get("match_output", []):

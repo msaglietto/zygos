@@ -13,6 +13,8 @@ pub const MatchRule = struct { pattern: []const u8, message: []const u8, unless:
 pub const Entry = struct {
     name: []const u8,
     match_command: []const u8,
+    /// Exact words argv[0] may be (basename). Keeps `make.sh` and `jq-wrapper` out.
+    tools: []const []const u8,
     strip_ansi: bool,
     match_output: []const MatchRule,
     strip_lines_matching: []const []const u8,
@@ -31,6 +33,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ansible-playbook",
         .match_command = "^ansible-playbook\\b",
+        .tools = &.{"ansible-playbook"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^ok: \\[", "^skipping: \\[" },
@@ -49,6 +52,7 @@ pub const entries = [_]Entry{
     .{
         .name = "basedpyright",
         .match_command = "^basedpyright\\b",
+        .tools = &.{"basedpyright"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Searching for source files", "^Found \\d+ source file", "^Pyright \\d+\\.\\d+", "^basedpyright \\d+\\.\\d+" },
@@ -68,6 +72,7 @@ pub const entries = [_]Entry{
     .{
         .name = "biome",
         .match_command = "^biome\\b",
+        .tools = &.{"biome"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Checked \\d+ file", "^Fixed \\d+ file", "^The following command", "^Run it with" },
@@ -87,6 +92,7 @@ pub const entries = [_]Entry{
     .{
         .name = "brew-install",
         .match_command = "^brew\\s+(install|upgrade)\\b",
+        .tools = &.{"brew"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "already installed", .message = "ok (already installed)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^==> Downloading", "^==> Pouring", "^Already downloaded:", "^###", "^==> Fetching" },
@@ -105,6 +111,7 @@ pub const entries = [_]Entry{
     .{
         .name = "bundle-install",
         .match_command = "^bundle\\s+(install|update)\\b",
+        .tools = &.{"bundle"},
         .strip_ansi = true,
         .match_output = &.{ .{ .pattern = "Bundle complete!", .message = "ok bundle: complete", .unless = null }, .{ .pattern = "Bundle updated!", .message = "ok bundle: updated", .unless = null } },
         .strip_lines_matching = &.{ "^Using ", "^\\s*$", "^Fetching gem metadata", "^Resolving dependencies" },
@@ -125,6 +132,7 @@ pub const entries = [_]Entry{
     .{
         .name = "composer-install",
         .match_command = "^composer\\s+(install|update|require)\\b",
+        .tools = &.{"composer"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "Nothing to install, update or remove", .message = "ok (up to date)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^  - Downloading ", "^  - Installing ", "^Loading composer", "^Updating dependencies" },
@@ -143,6 +151,7 @@ pub const entries = [_]Entry{
     .{
         .name = "df",
         .match_command = "^df(\\s|$)",
+        .tools = &.{"df"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -161,6 +170,7 @@ pub const entries = [_]Entry{
     .{
         .name = "dotnet-build",
         .match_command = "^dotnet\\s+build\\b",
+        .tools = &.{"dotnet"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "0 Warning\\(s\\)\\n\\s+0 Error\\(s\\)", .message = "ok (build succeeded)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^Microsoft \\(R\\)", "^Copyright \\(C\\)", "^  Determining projects" },
@@ -180,6 +190,7 @@ pub const entries = [_]Entry{
     .{
         .name = "du",
         .match_command = "^du\\b",
+        .tools = &.{"du"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -198,6 +209,7 @@ pub const entries = [_]Entry{
     .{
         .name = "fail2ban-client",
         .match_command = "^fail2ban-client\\b",
+        .tools = &.{"fail2ban-client"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -216,6 +228,7 @@ pub const entries = [_]Entry{
     .{
         .name = "gcc",
         .match_command = "^g(cc|\\+\\+)\\b",
+        .tools = &.{ "gcc", "g++" },
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s+\\|\\s*$", "^In file included from", "^\\s+from\\s", "^\\d+ warnings? generated", "^\\d+ errors? generated" },
@@ -236,6 +249,7 @@ pub const entries = [_]Entry{
     .{
         .name = "gcloud",
         .match_command = "^gcloud\\b",
+        .tools = &.{"gcloud"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -254,6 +268,7 @@ pub const entries = [_]Entry{
     .{
         .name = "hadolint",
         .match_command = "^hadolint\\b",
+        .tools = &.{"hadolint"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -272,6 +287,7 @@ pub const entries = [_]Entry{
     .{
         .name = "helm",
         .match_command = "^helm\\b",
+        .tools = &.{"helm"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^W\\d{4}" },
@@ -291,6 +307,7 @@ pub const entries = [_]Entry{
     .{
         .name = "iptables",
         .match_command = "^iptables\\b",
+        .tools = &.{"iptables"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Chain DOCKER", "^Chain BR-" },
@@ -309,6 +326,7 @@ pub const entries = [_]Entry{
     .{
         .name = "jira",
         .match_command = "^jira\\b",
+        .tools = &.{"jira"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*--" },
@@ -327,6 +345,7 @@ pub const entries = [_]Entry{
     .{
         .name = "jj",
         .match_command = "^jj\\s+log(\\s.*)?$",
+        .tools = &.{"jj"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Hint:", "^Working copy now at:" },
@@ -345,6 +364,7 @@ pub const entries = [_]Entry{
     .{
         .name = "jq",
         .match_command = "^jq\\b",
+        .tools = &.{"jq"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -363,6 +383,7 @@ pub const entries = [_]Entry{
     .{
         .name = "just",
         .match_command = "^just\\b",
+        .tools = &.{"just"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*Available recipes:", "^\\s*just --list" },
@@ -382,6 +403,7 @@ pub const entries = [_]Entry{
     .{
         .name = "liquibase",
         .match_command = "^liquibase(?:\\s|$)",
+        .tools = &.{"liquibase"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Starting Liquibase at", "^Liquibase (?:Community|Open Source)", "^Liquibase Home:", "^Java Home", "^Libraries:", "^\\s*-\\s+\\S+\\.jar", "^INFO \\[liquibase\\.integration\\]", "^INFO \\[liquibase\\.core\\] Reading resource", "^INFO \\[liquibase\\.core\\] Parsing", "^(?:\\[?INFO\\]?\\s*)?#+$", "^\\s*##" },
@@ -402,6 +424,7 @@ pub const entries = [_]Entry{
     .{
         .name = "make",
         .match_command = "^make\\b",
+        .tools = &.{"make"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^make\\[\\d+\\]:", "^\\s*$", "^Nothing to be done" },
@@ -421,6 +444,7 @@ pub const entries = [_]Entry{
     .{
         .name = "markdownlint",
         .match_command = "^markdownlint\\b",
+        .tools = &.{"markdownlint"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -439,6 +463,7 @@ pub const entries = [_]Entry{
     .{
         .name = "mise",
         .match_command = "^mise\\s+(run|exec|install|upgrade)\\b",
+        .tools = &.{"mise"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^mise\\s+(trust|install|upgrade).*✓", "^mise\\s+Installing\\s", "^mise\\s+Downloading\\s", "^mise\\s+Extracting\\s", "^mise\\s+\\w+@[\\d.]+ installed" },
@@ -458,6 +483,7 @@ pub const entries = [_]Entry{
     .{
         .name = "mix-compile",
         .match_command = "^mix\\s+compile(\\s|$)",
+        .tools = &.{"mix"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^Compiling \\d+ file", "^\\s*$", "^Generated\\s" },
@@ -476,6 +502,7 @@ pub const entries = [_]Entry{
     .{
         .name = "mix-format",
         .match_command = "^mix\\s+format(\\s|$)",
+        .tools = &.{"mix"},
         .strip_ansi = false,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -494,6 +521,7 @@ pub const entries = [_]Entry{
     .{
         .name = "nx",
         .match_command = "^(pnpm\\s+)?nx\\b",
+        .tools = &.{ "nx", "pnpm" },
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*>\\s*NX\\s+Running target", "^\\s*>\\s*NX\\s+Nx read the output", "^\\s*>\\s*NX\\s+View logs", "^———————", "^—————————", "^\\s+Nx \\(powered by" },
@@ -512,6 +540,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ollama",
         .match_command = "^ollama\\s+run\\b",
+        .tools = &.{"ollama"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\\s]*$", "^\\s*$" },
@@ -531,6 +560,7 @@ pub const entries = [_]Entry{
     .{
         .name = "oxlint",
         .match_command = "^oxlint\\b",
+        .tools = &.{"oxlint"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Finished in \\d+", "^Found \\d+ warning" },
@@ -550,6 +580,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ping",
         .match_command = "^ping\\b",
+        .tools = &.{"ping"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^PING ", "^Pinging ", "^\\d+ bytes from ", "^Reply from .+: bytes=", "^\\s*$" },
@@ -569,6 +600,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pio-run",
         .match_command = "^pio\\s+run(\\s|$|[;|&()<>])",
+        .tools = &.{"pio"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Verbose mode", "^CONFIGURATION:", "^LDF:", "^Library Manager:", "^Compiling\\s", "^Linking\\s", "^Building\\s", "^Checking size" },
@@ -587,6 +619,7 @@ pub const entries = [_]Entry{
     .{
         .name = "poetry-install",
         .match_command = "^poetry\\s+(install|lock|update)\\b",
+        .tools = &.{"poetry"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "No dependencies to install or update|No changes\\.", .message = "ok (up to date)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^  [-•] Downloading ", "^  [-•] Installing .* \\(", "^Creating virtualenv", "^Using virtualenv" },
@@ -606,6 +639,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pre-commit",
         .match_command = "^pre-commit\\b",
+        .tools = &.{"pre-commit"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\[INFO\\] Installing environment", "^\\[INFO\\] Once installed this environment will be reused", "^\\[INFO\\] This may take a few minutes", "^\\s*$" },
@@ -624,6 +658,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ps",
         .match_command = "^ps(\\s|$)",
+        .tools = &.{"ps"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -642,6 +677,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pulumi-destroy",
         .match_command = "^pulumi\\s+destroy(\\s|$)",
+        .tools = &.{"pulumi"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Destroying \\(", "^Previewing (update|destroy)", "^View in Browser", "^View Live:", "^Duration:", "^Permalink:", "^\\s*Type\\s+Name\\s+", "^Loading policy packs", "^@ (Previewing (update|destroy)|Destroying)", "^More information at:", "^Use `pulumi ", "^The resources in the stack have been deleted", "^If you want to remove the stack completely", "^\\s+-\\s+.*\\bdeleting\\s+\\(", "^\\s{4,}at\\s+\\S+\\s*\\(", "^\\s{4,}at\\s+/", "^\\s+at\\s+processTicksAndRejections", "^\\s+promise:\\s+Promise", "^\\s+\\[Circular", "^\\s*<ref\\s+\\*\\d" },
@@ -660,6 +696,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pulumi-preview",
         .match_command = "^pulumi\\s+preview(\\s|$)",
+        .tools = &.{"pulumi"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Previewing update", "^View in Browser", "^View Live:", "^Duration:", "^Permalink:", "^\\s*Type\\s+Name\\s+", "^Loading policy packs", "^@ Previewing update", "^More information at:", "^Use `pulumi ", "^\\s{4,}at\\s+\\S+\\s*\\(", "^\\s{4,}at\\s+/", "^\\s+at\\s+processTicksAndRejections", "^\\s+promise:\\s+Promise", "^\\s+\\[Circular", "^\\s*<ref\\s+\\*\\d", "^\\s+pulumi:pulumi:Stack\\s+\\S+\\s+running\\s*$", "^\\s+\\S+\\s+\\S+\\s+\\d+\\s+errors?\\s*$", "^\\s+\\S+\\s+\\S+(?:\\s+\\S+)?\\s+\\d+\\s+errors?\\s*$" },
@@ -678,6 +715,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pulumi-refresh",
         .match_command = "^pulumi\\s+refresh(\\s|$)",
+        .tools = &.{"pulumi"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Refreshing \\(", "^Previewing (refresh|update)", "^View in Browser", "^View Live:", "^Duration:", "^Permalink:", "^\\s*Type\\s+Name\\s+", "^Loading policy packs", "^@ (Previewing refresh|Refreshing)", "^More information at:", "^Use `pulumi ", "^\\s+.*\\brefreshing\\s+\\(", "^\\s+[~+\\-]\\s+[^ ]+\\s+\\S+\\s+refreshing\\s*$", "^\\s{4,}at\\s+\\S+\\s*\\(", "^\\s{4,}at\\s+/", "^\\s+at\\s+processTicksAndRejections", "^\\s+promise:\\s+Promise", "^\\s+\\[Circular", "^\\s*<ref\\s+\\*\\d" },
@@ -696,6 +734,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pulumi-stack",
         .match_command = "^pulumi\\s+stack(\\s+(ls|output|history|select|init|rm|rename|tag|unselect|change-secrets-provider)\\b|\\s*$)",
+        .tools = &.{"pulumi"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "No stacks found", .message = "pulumi stack: empty", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^Please choose a stack", "^More information at:", "^Use `pulumi ", "^Current stack outputs \\(0\\):", "^\\s+No output values currently" },
@@ -714,6 +753,7 @@ pub const entries = [_]Entry{
     .{
         .name = "pulumi-up",
         .match_command = "^pulumi\\s+up(\\s|$)",
+        .tools = &.{"pulumi"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Updating \\(", "^Previewing update", "^View in Browser", "^View Live:", "^Duration:", "^Permalink:", "^\\s*Type\\s+Name\\s+", "^Loading policy packs", "^@ (Previewing update|Updating)", "^More information at:", "^Use `pulumi ", "^\\s+\\+\\s+.*\\bcreating\\s+\\(", "^\\s+~\\s+.*\\bupdating\\s+\\(", "^\\s{4,}at\\s+\\S+\\s*\\(", "^\\s{4,}at\\s+/", "^\\s+at\\s+processTicksAndRejections", "^\\s+promise:\\s+Promise", "^\\s+\\[Circular", "^\\s*<ref\\s+\\*\\d" },
@@ -732,6 +772,7 @@ pub const entries = [_]Entry{
     .{
         .name = "quarto-render",
         .match_command = "^quarto\\s+render(\\s|$|[;|&()<>])",
+        .tools = &.{"quarto"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "Output created:", .message = "ok (output created)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*processing file:", "^\\s*\\d+/\\d+\\s", "^\\s*running", "^\\s*Rendering", "^pandoc ", "^  Validating", "^  Resolving" },
@@ -750,6 +791,7 @@ pub const entries = [_]Entry{
     .{
         .name = "rsync",
         .match_command = "^rsync\\b",
+        .tools = &.{"rsync"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "total size is", .message = "ok (synced)", .unless = "error|failed|No such file" }},
         .strip_lines_matching = &.{ "^\\s*$", "^sending incremental file list", "^sent \\d" },
@@ -769,6 +811,7 @@ pub const entries = [_]Entry{
     .{
         .name = "shellcheck",
         .match_command = "^shellcheck\\b",
+        .tools = &.{"shellcheck"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -787,6 +830,7 @@ pub const entries = [_]Entry{
     .{
         .name = "shopify-theme",
         .match_command = "^shopify\\s+theme\\s+(push|pull)(\\s|$|[;|&()<>])",
+        .tools = &.{"shopify"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*Uploading", "^\\s*Downloading" },
@@ -805,6 +849,7 @@ pub const entries = [_]Entry{
     .{
         .name = "skopeo",
         .match_command = "^skopeo\\b",
+        .tools = &.{"skopeo"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Getting image source signatures", "^Copying blob", "^Copying config", "^Writing manifest", "^Storing signatures" },
@@ -824,6 +869,7 @@ pub const entries = [_]Entry{
     .{
         .name = "sops",
         .match_command = "^sops\\b",
+        .tools = &.{"sops"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -842,6 +888,7 @@ pub const entries = [_]Entry{
     .{
         .name = "spring-boot",
         .match_command = "^(mvn\\s+spring-boot:run|java\\s+-jar\\s+(?:\\S*[/\\\\])?[^/\\\\\\s]*(?i:spring)[^/\\\\\\s]*\\.jar|gradle\\s+.*bootRun)",
+        .tools = &.{ "mvn", "java", "gradle" },
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -860,6 +907,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ssh",
         .match_command = "^ssh(?:\\s|$)",
+        .tools = &.{"ssh"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Warning: Permanently added", "^Connection to .+ closed", "^Authenticated to", "^debug1:", "^OpenSSH_", "^Pseudo-terminal" },
@@ -879,6 +927,7 @@ pub const entries = [_]Entry{
     .{
         .name = "stat",
         .match_command = "^stat\\b",
+        .tools = &.{"stat"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*Device:", "^\\s*Birth:" },
@@ -898,6 +947,7 @@ pub const entries = [_]Entry{
     .{
         .name = "swift-build",
         .match_command = "^swift\\s+build\\b",
+        .tools = &.{"swift"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "Build complete!", .message = "ok (build complete)", .unless = "warning:|error:" }},
         .strip_lines_matching = &.{ "^\\s*$", "^Compiling ", "^Linking " },
@@ -917,6 +967,7 @@ pub const entries = [_]Entry{
     .{
         .name = "systemctl-status",
         .match_command = "^systemctl\\s+status\\b",
+        .tools = &.{"systemctl"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
@@ -935,6 +986,7 @@ pub const entries = [_]Entry{
     .{
         .name = "task",
         .match_command = "^task\\b",
+        .tools = &.{"task"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^task: \\[.*\\] ", "^task: Task .* is up to date" },
@@ -954,6 +1006,7 @@ pub const entries = [_]Entry{
     .{
         .name = "terraform-plan",
         .match_command = "^terraform\\s+plan(\\s|$|[;|&()<>])",
+        .tools = &.{"terraform"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^Refreshing state", "^\\s*#.*unchanged", "^\\s*$", "^Acquiring state lock", "^Releasing state lock" },
@@ -972,6 +1025,7 @@ pub const entries = [_]Entry{
     .{
         .name = "tofu-fmt",
         .match_command = "^tofu\\s+fmt(\\s|$)",
+        .tools = &.{"tofu"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{},
@@ -990,6 +1044,7 @@ pub const entries = [_]Entry{
     .{
         .name = "tofu-init",
         .match_command = "^tofu\\s+init(\\s|$)",
+        .tools = &.{"tofu"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^- Downloading", "^- Installing", "^- Using previously-installed", "^\\s*$", "^Initializing provider", "^Initializing the backend", "^Initializing modules" },
@@ -1008,6 +1063,7 @@ pub const entries = [_]Entry{
     .{
         .name = "tofu-plan",
         .match_command = "^tofu\\s+plan(\\s|$)",
+        .tools = &.{"tofu"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^Refreshing state", "^\\s*#.*unchanged", "^\\s*$", "^Acquiring state lock", "^Releasing state lock" },
@@ -1026,6 +1082,7 @@ pub const entries = [_]Entry{
     .{
         .name = "tofu-validate",
         .match_command = "^tofu\\s+validate(\\s|$)",
+        .tools = &.{"tofu"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "Success! The configuration is valid", .message = "ok (valid)", .unless = null }},
         .strip_lines_matching = &.{},
@@ -1044,6 +1101,7 @@ pub const entries = [_]Entry{
     .{
         .name = "trunk-build",
         .match_command = "^trunk\\s+build(\\s|$|[;|&()<>])",
+        .tools = &.{"trunk"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*Compiling\\s", "^\\s*Downloading\\s", "^\\s*Fetching\\s", "^\\s*Fresh\\s", "^\\s*Checking\\s" },
@@ -1062,6 +1120,7 @@ pub const entries = [_]Entry{
     .{
         .name = "turbo",
         .match_command = "^turbo\\b",
+        .tools = &.{"turbo"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*cache (hit|miss|bypass)", "^\\s*\\d+ packages in scope", "^\\s*Tasks:\\s+\\d+", "^\\s*Duration:\\s+", "^\\s*Remote caching (enabled|disabled)" },
@@ -1081,6 +1140,7 @@ pub const entries = [_]Entry{
     .{
         .name = "ty",
         .match_command = "^ty\\b",
+        .tools = &.{"ty"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^Checking \\d+ file", "^ty \\d+\\.\\d+" },
@@ -1100,6 +1160,7 @@ pub const entries = [_]Entry{
     .{
         .name = "uv-sync",
         .match_command = "^uv\\s+(sync|pip\\s+install)\\b",
+        .tools = &.{"uv"},
         .strip_ansi = true,
         .match_output = &.{.{ .pattern = "Audited \\d+ package", .message = "ok (up to date)", .unless = null }},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s+Downloading ", "^\\s+Using cached ", "^\\s+Preparing " },
@@ -1118,6 +1179,7 @@ pub const entries = [_]Entry{
     .{
         .name = "xcodebuild",
         .match_command = "^xcodebuild\\b",
+        .tools = &.{"xcodebuild"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^CompileC\\s", "^CompileSwift\\s", "^Ld\\s", "^CreateBuildDirectory\\s", "^MkDir\\s", "^ProcessInfoPlistFile\\s", "^CopySwiftLibs\\s", "^CodeSign\\s", "^Signing Identity:", "^RegisterWithLaunchServices", "^Validate\\s", "^ProcessProductPackaging", "^Touch\\s", "^LinkStoryboards", "^CompileStoryboard", "^CompileAssetCatalog", "^GenerateDSYMFile", "^PhaseScriptExecution", "^PBXCp\\s", "^SetMode\\s", "^SetOwnerAndGroup\\s", "^Ditto\\s", "^CpResource\\s", "^CpHeader\\s", "^\\s+cd\\s+/", "^\\s+export\\s", "^\\s+/Applications/Xcode", "^\\s+/usr/bin/", "^\\s+builtin-", "^note: Using new build system" },
@@ -1138,6 +1200,7 @@ pub const entries = [_]Entry{
     .{
         .name = "yadm",
         .match_command = "^yadm\\b",
+        .tools = &.{"yadm"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{ "^\\s*$", "^\\s*\\(use \"git ", "^\\s*\\(use \"yadm " },
@@ -1156,6 +1219,7 @@ pub const entries = [_]Entry{
     .{
         .name = "yamllint",
         .match_command = "^yamllint\\b",
+        .tools = &.{"yamllint"},
         .strip_ansi = true,
         .match_output = &.{},
         .strip_lines_matching = &.{"^\\s*$"},
