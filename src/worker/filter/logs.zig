@@ -463,3 +463,13 @@ test "S8.8 logs: access and connection failures without the word error are error
     const got = (try run(a.allocator(), text)).?;
     try testing.expect(std.mem.indexOf(u8, got, "2 errors (2 unique)") != null);
 }
+
+test "S8.8 logs: a klog error line is an error without any error keyword" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const body = try build(a.allocator(), "", 120, "2026-11-30T10:00:{d:0>2}Z INFO job {d} finished without any problem at all\n");
+    const text = try std.fmt.allocPrint(a.allocator(), "{s}E1130 10:00:01.000000       1 main.go:40] reconcile loop exited\n", .{body});
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "reconcile loop exited") != null);
+}

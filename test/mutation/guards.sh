@@ -270,7 +270,7 @@ mutate "dispatch: docker ps --format and -q bypass the filter" "$D" \
   "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\" \}, \"q\"\)\) return null;\n        return \.\{ \.family = \.docker, \.filter = &container\.dockerPs \};|return .{ .family = .docker, .filter = &container.dockerPs };|"
 
 mutate "dispatch: kubectl get -o and -w bypass the filter" "$D" \
-  "s|\"ignore-not-found\" \}, \"ow\"|\"ignore-not-found\" }, \"\"|"
+  "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"L\"|"
 
 mutate "dispatch: gh, docker and kubectl route only as the tool itself" "$D" \
   "s|        if \(userExecutable\(head\)\) return null;\n||"
@@ -291,7 +291,7 @@ mutate "logs: logs whose first line is a JSON object pass through" "$LG" \
   "s|    if \(firstLineIsJsonObject\(text\)\) return null;\n||"
 
 mutate "logs: error words are filed as errors, not dropped" "$LG" \
-  "s|\"error\", \"fatal\", \"panic\"|\"fatal\", \"panic\"|"
+  "s|\"error\",\\s+\"fatal\"|\"fatal\"|"
 
 mutate "logs: a short log is left alone" "$LG" \
   "s|    if \(guard\.countLines\(text\) < min_lines\) return null;\n||"
