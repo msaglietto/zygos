@@ -6,6 +6,13 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [5.9.0] - 2026-11-30
+
+### Added
+
+- New mission tool `output_recall`: when the output trim shortens or replaces a tool result, the marker now carries an id (`; full output: output_recall id=r3`), and `output_recall {"id":"r3"}` returns the full text the tool printed, as numbered lines, without re-running the command. Optional `offset` (1-based line), `limit` (default 2000 lines) and `grep` (plain substring, original line numbers kept); a reply that stops early says which `offset` continues. The text is kept in memory for the life of the run (256 entries, 32 MiB, oldest evicted first, nothing over 8 MiB); an unknown or evicted id is reported in the reply, and the answer is to re-run the command with `"raw":true`. An id is added only when the reply stays smaller than the raw output with it. The recall reply is never trimmed. The `"raw":true` hint stays.
+- **An existing `.policy` must list `output_recall` (or `*`)** to allow it: a `.policy` replaces the seed and an unlisted tool is denied. The absent-config seed allows it. `zygos task run` does not offer it (ADR 001).
+
 ## [5.8.0] - 2026-11-30
 
 ### Added

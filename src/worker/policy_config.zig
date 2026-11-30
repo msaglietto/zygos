@@ -28,6 +28,7 @@ pub const base_offered = [_]Offered{
     .{ .name = "bash", .function_id = "zygos::tools::bash" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
+    .{ .name = "output_recall", .function_id = "zygos::output::recall" },
 };
 
 /// Outcome of the pre-boot step. Everything referenced lives in the arena
@@ -302,7 +303,7 @@ test "absent policy yields today's seed" {
     const names = [_][]const u8{ "tavily_search", "tavily_extract" };
     const want = try mission_boot.policySeed(testing.allocator, &names);
     defer testing.allocator.free(want);
-    try testing.expectEqual(@as(usize, 5), want.len);
+    try testing.expectEqual(@as(usize, 6), want.len);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {
         try testing.expectEqualStrings(w.tool, g.tool);
@@ -313,10 +314,28 @@ test "absent policy yields today's seed" {
 
     // No MCP tools: the bare base seed.
     const bare = try effective(arena, resolved, &base_offered);
-    try testing.expectEqual(@as(usize, 3), bare.rules.len);
+    try testing.expectEqual(@as(usize, 4), bare.rules.len);
     try testing.expectEqualStrings("bash", bare.rules[0].tool);
     try testing.expectEqualStrings("web_fetch", bare.rules[1].tool);
     try testing.expectEqualStrings("web_search", bare.rules[2].tool);
+    try testing.expectEqualStrings("output_recall", bare.rules[3].tool);
+}
+
+test "a policy naming output_recall is accepted; one that omits it leaves the tool denied by no-match" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(null == try refusalOf(arena,
+        \\.{ .policy = .{ .{ .tool = "output_recall", .verdict = .allow } } }
+    , &default_ids, &.{}));
+
+    // Only `bash` listed: the effective rules hold no output_recall rule, so
+    // the policy worker's no-rule-matched denial applies to it.
+    const resolved = try resolve(testing.allocator, arena,
+        \\.{ .policy = .{ .{ .tool = "bash", .verdict = .allow } } }
+    , &default_ids);
+    const eff = try effective(arena, resolved, &base_offered);
+    for (eff.rules) |r| try testing.expect(!std.mem.eql(u8, r.tool, "output_recall"));
 }
 
 test "present policy replaces the seed in file order" {

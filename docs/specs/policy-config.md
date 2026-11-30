@@ -54,7 +54,7 @@ tuple of rules:
 
 No `.policy` key ⇒ the CLI seeds exactly what it
 seeds today: `policySeed(mcp_names)`, which is `bash`, `web_fetch`,
-`web_search`, then each MCP tool's model-facing name, all `.allow`, none
+`web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written, the start request is unchanged,
 and every existing test stays green. An absent block changes nothing, byte
 for byte.
@@ -126,9 +126,9 @@ Decisions in that table:
   non-empty id.
 - **The tool check is the same rule for tools, and it is the one late row.**
   "Offered" means the tools a mission step can be handed: the base list
-  (`bash`, `web_fetch`, `web_search`, with function ids
+  (`bash`, `web_fetch`, `web_search`, `output_recall`, with function ids
   `zygos::tools::bash`, `zygos::tools::web_fetch`,
-  `zygos::tools::web_search`) plus every MCP tool's name and function id.
+  `zygos::tools::web_search`, `zygos::output::recall`) plus every MCP tool's name and function id.
   The MCP names exist only after the MCP children have spawned and
   answered `tools/list`, which needs the kernel up. So this row refuses
   after kernel boot and the MCP handshake but before
@@ -299,7 +299,7 @@ contract depended on it. That is a minor bump, not a major one.
 Config module (`src/worker/policy_config.zig`, pure, `std.testing.allocator`):
 
 1. `absent policy yields today's seed`: no `.policy` key ⇒ resolve returns
-   the `policySeed` list (bash, web_fetch, web_search, MCP names; all allow;
+   the `policySeed` list (bash, web_fetch, web_search, output_recall, MCP names; all allow;
    no step), equal to what the CLI seeds on `master`.
 2. `present policy replaces the seed in file order`
 3. `step pattern round-trips into Rule.step and absent step is null`

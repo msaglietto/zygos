@@ -584,12 +584,13 @@ test "policySeed: base tools + mcp tools all allow" {
     const mcp = [_][]const u8{ "tessera_orient", "tessera_capture" };
     const rules = try policySeed(t.allocator, &mcp);
     defer t.allocator.free(rules);
-    try t.expectEqual(@as(usize, 5), rules.len);
+    try t.expectEqual(@as(usize, 6), rules.len);
     try t.expectEqualStrings("bash", rules[0].tool);
     try t.expectEqualStrings("web_fetch", rules[1].tool);
     try t.expectEqualStrings("web_search", rules[2].tool);
-    try t.expectEqualStrings("tessera_orient", rules[3].tool);
-    try t.expectEqualStrings("tessera_capture", rules[4].tool);
+    try t.expectEqualStrings("output_recall", rules[3].tool);
+    try t.expectEqualStrings("tessera_orient", rules[4].tool);
+    try t.expectEqualStrings("tessera_capture", rules[5].tool);
     for (rules) |r| try t.expectEqual(policy.Verdict.allow, r.verdict);
 }
 

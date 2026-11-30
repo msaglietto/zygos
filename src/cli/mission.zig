@@ -278,7 +278,9 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
         .head_lines = 120,
         .tail_lines = 80,
     }, mission_id) catch return boot_fail();
-    _ = trim;
+    // The mission executor is offered `output_recall` (start.zig), so a
+    // shortened result may carry an id for it.
+    trim.enableRecall();
     const orch = zygos.mission.MissionOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
     _ = orch;
     const caller = zygos.inproc.Worker.spawn(gpa, &actor, &registry, "mission-cli") catch return boot_fail();

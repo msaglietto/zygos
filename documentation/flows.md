@@ -18,7 +18,7 @@ Actors: **operator** (the OS user), **kernel** (bus), **model** (a provider work
   1. Parse argv (`mission_boot.parseArgs`). Usage errors exit 2.
   2. Load provider catalog. Unknown route slug refuses boot before the kernel runs (X2).
   3. W1 brief lint (`worker/brief.zig`). A failing lint returns a structured refusal and does not start the FSM.
-  4. Boot workers: tools, policy (rules from `.policy` in `zygos.zon` when present, else `policySeed`: bash / web_fetch / web_search / MCP names = allow), web tools, approvals, router, budget, trim, orchestrator. Optional MCP children; spawn or handshake failure exits 2. A malformed `.policy` exits 2 before the kernel boots; a rule naming a tool no step is offered exits 2 after the MCP handshake.
+  4. Boot workers: tools, policy (rules from `.policy` in `zygos.zon` when present, else `policySeed`: bash / web_fetch / web_search / output_recall / MCP names = allow), web tools, approvals, router, budget, trim, orchestrator. Optional MCP children; spawn or handshake failure exits 2. A malformed `.policy` exits 2 before the kernel boots; a rule naming a tool no step is offered exits 2 after the MCP handshake.
   5. `budget::configure` with `budgetMaxTokens`: `ZYGOS_BUDGET_MAX_TOKENS` if set, else the brief's `budget.max_tokens`, else 1_000_000.
   6. If `ZYGOS_VAULT_ROOT` is set, `tessera::checkpoint`. Failure exits 2.
   7. `missions::start` runs the pipeline: state `running` while a cursor walks the steps (by default product-owner, planner, executor, verifier), then `gating`, then `done` or `failed`. The first trace line is a `pipeline` event, followed by a `policy` event when `.policy` is present. Each step run is one turn with its own `step_id`.

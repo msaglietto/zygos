@@ -16,11 +16,13 @@ const inproc = @import("../kernel/inproc.zig");
 const tools_ops = @import("tools_ops.zig");
 
 pub const text_mod = @import("trim/text.zig");
+pub const recall_mod = @import("trim/recall.zig");
 pub const Limits = text_mod.Limits;
 pub const trim = text_mod.trim;
 const trimRead = text_mod.trimRead;
 
 const rawJson = jsonx.rawJson;
+const strField = jsonx.strField;
 
 /// Wall-clock ms (same contract as kernel/inproc.zig — Zig 0.16 std has no
 /// io-free milliTimestamp).
@@ -44,6 +46,10 @@ pub const TrimWorker = struct {
     /// S8.1: the raw-escape hint rides the first marker of the run, once.
     /// Guarded by `mutex`.
     hinted: bool = false,
+    /// Output recall (docs/specs/output-recall.md): the raw text behind every
+    /// shortened reply, while `recall_on`. Both guarded by `mutex`.
+    recall_on: bool = false,
+    recall: recall_mod.Store = .{},
 
     /// S8.5: compression evidence, so a mission's ratio is inspectable
     /// rather than asserted.
@@ -77,12 +83,14 @@ pub const TrimWorker = struct {
         errdefer self.worker.stop();
         try self.worker.registerFunction("zygos::output::compress", self, &handler);
         try self.worker.registerFunction("zygos::output::stats", self, &statsHandler);
+        try self.worker.registerFunction("zygos::output::recall", self, &recallHandler);
         return self;
     }
 
     pub fn stop(self: *TrimWorker) void {
         self.worker.stop();
         if (self.budget_scope) |s| self.gpa.free(s);
+        self.recall.deinit(self.gpa);
         self.mutex.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -152,10 +160,20 @@ pub const TrimWorker = struct {
             const plain = try wrapEnvelope(arena, payload, compressed);
             // JSON-escaping the marker can outweigh the bytes saved.
             if (plain.len >= raw.len) return self.sentRaw(compressed.len, payload.text.len, raw);
+            var shown = compressed;
             if (self.hintOpen()) {
-                if (self.hintEnvelope(arena, payload, raw, compressed)) |hinted| return hinted;
+                if (self.hintEnvelope(arena, payload, raw, compressed)) |hinted| shown = hinted;
             }
-            return plain;
+            const wrapped = if (shown.ptr == compressed.ptr) plain else try wrapEnvelope(arena, payload, shown);
+            if (self.offerRecall(arena, shown, payload.text, &.{ payload.text, raw }, false, true)) |o| {
+                const with_id = try wrapEnvelope(arena, payload, o.text);
+                if (with_id.len < raw.len) {
+                    self.addSent(with_id.len - wrapped.len);
+                    return with_id;
+                }
+                self.retractRecall(o.seq);
+            }
+            return wrapped;
         }
         // Structured data with no text payload (e.g. web_search's
         // `{"results":[...]}`): a byte-level cut lands mid-JSON and hands the
@@ -168,7 +186,8 @@ pub const TrimWorker = struct {
                 self.stats.calls += 1;
                 self.stats.raw_bytes += raw.len;
                 self.mutex.unlock();
-                return self.hintWhole(arena, shorter, true, raw, self.limits.max_bytes);
+                const shown = self.hintWhole(arena, shorter, true, raw, self.limits.max_bytes);
+                return self.recallWhole(arena, shown, raw, true, false);
             }
         }
         const compressed = try self.compress(arena, raw, call);
@@ -177,7 +196,8 @@ pub const TrimWorker = struct {
         // The byte cut and its marker can outweigh a barely-over-cap reply:
         // same strict-size rule as the envelope path.
         if (compressed.len >= raw.len) return self.sentRaw(compressed.len, raw.len, raw);
-        return self.hintWhole(arena, compressed, false, raw, std.math.maxInt(usize));
+        const shown = self.hintWhole(arena, compressed, false, raw, std.math.maxInt(usize));
+        return self.recallWhole(arena, shown, raw, false, true);
     }
 
     /// The raw envelope goes out instead of the `compressed_len` bytes
@@ -189,7 +209,7 @@ pub const TrimWorker = struct {
         return raw;
     }
 
-    /// The hinted envelope, or null to send the plain one. Allocation failure
+    /// The hinted payload text, or null to send the plain one. Allocation failure
     /// here costs only the hint, never the compression; the hint is claimed
     /// last, after every fallible step has succeeded.
     fn hintEnvelope(
@@ -210,7 +230,7 @@ pub const TrimWorker = struct {
         // Both sizes must stay down: the wire form escapes the hint's
         // quotes and the marker's newline, the decoded form does not.
         if (cand.text.len < payload.text.len and hinted.len < raw.len and
-            self.claimHint(cand.hint_len)) return hinted;
+            self.claimHint(cand.hint_len)) return cand.text;
         return null;
     }
 
@@ -243,11 +263,7 @@ pub const TrimWorker = struct {
         json_decoded: bool,
         guards: []const []const u8,
     ) error{OutOfMemory}!?HintCandidate {
-        for (guards) |g| {
-            if (std.ascii.indexOfIgnoreCase(g, "zygos") != null) return null;
-            if (std.mem.indexOfScalar(u8, g, 0x1b) != null) return null;
-            if (json_decoded and std.mem.indexOf(u8, g, "\\u") != null) return null;
-        }
+        if (!guardsClear(guards, json_decoded)) return null;
         const open = std.mem.indexOf(u8, text, "[... zygos") orelse return null;
         const close = std.mem.indexOfPos(u8, text, open, " ...]") orelse return null;
         const hint: []const u8 = if (escaped) "; \\\"raw\\\":true for all" else "; \"raw\":true for all";
@@ -255,6 +271,17 @@ pub const TrimWorker = struct {
             .text = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ text[0..close], hint, text[close..] }),
             .hint_len = hint.len,
         };
+    }
+
+    /// True when none of the tool's own bytes could be mistaken for, or
+    /// rewritten into, a zygos marker (see `hintCandidate`).
+    fn guardsClear(guards: []const []const u8, json_decoded: bool) bool {
+        for (guards) |g| {
+            if (std.ascii.indexOfIgnoreCase(g, "zygos") != null) return false;
+            if (std.mem.indexOfScalar(u8, g, 0x1b) != null) return false;
+            if (json_decoded and std.mem.indexOf(u8, g, "\\u") != null) return false;
+        }
+        return true;
     }
 
     /// Cheap early-out: once spent, skip building candidates.
@@ -292,6 +319,140 @@ pub const TrimWorker = struct {
         if (cand.text.len >= raw.len or cand.text.len > max_len) return text;
         if (!self.claimHint(cand.hint_len)) return text;
         return cand.text;
+    }
+
+    const RecallOffer = struct { text: []const u8, seq: u64 };
+
+    /// Output recall: keep `stored` (what the seam received) and return
+    /// `shown` carrying its id, or null when recall is off, the entry is over
+    /// the store's per-entry cap, or the id cannot be placed. The id is folded
+    /// into the first marker, which is ours only when none of `guards` could
+    /// have written a marker; otherwise (`may_append`) it gets its own
+    /// trailing marker line, leaving the tool's bytes alone. The caller checks
+    /// the final size and calls `retractRecall` when the id does not fit.
+    fn offerRecall(
+        self: *TrimWorker,
+        arena: std.mem.Allocator,
+        shown: []const u8,
+        stored: []const u8,
+        guards: []const []const u8,
+        json_decoded: bool,
+        may_append: bool,
+    ) ?RecallOffer {
+        self.mutex.lock();
+        const seq: ?u64 = if (self.recall_on) (self.recall.put(self.gpa, stored) catch null) else null;
+        self.mutex.unlock();
+        const n = seq orelse return null;
+        if (self.placeRecallId(arena, shown, n, guards, json_decoded, may_append)) |text| return .{ .text = text, .seq = n };
+        self.retractRecall(n);
+        return null;
+    }
+
+    fn placeRecallId(
+        self: *TrimWorker,
+        arena: std.mem.Allocator,
+        shown: []const u8,
+        seq: u64,
+        guards: []const []const u8,
+        json_decoded: bool,
+        may_append: bool,
+    ) ?[]const u8 {
+        _ = self;
+        const id = recall_mod.formatId(arena, seq) catch return null;
+        if (guardsClear(guards, json_decoded)) {
+            if (std.mem.indexOf(u8, shown, "[... zygos")) |open| {
+                if (std.mem.indexOfPos(u8, shown, open, " ...]")) |close| {
+                    return std.fmt.allocPrint(arena, "{s}; full output: output_recall id={s}{s}", .{ shown[0..close], id, shown[close..] }) catch null;
+                }
+            }
+        }
+        if (!may_append) return null;
+        const sep: []const u8 = if (std.mem.endsWith(u8, shown, "\n")) "" else "\n";
+        return std.fmt.allocPrint(arena, "{s}{s}[... zygos full output: output_recall id={s} ...]", .{ shown, sep, id }) catch null;
+    }
+
+    fn retractRecall(self: *TrimWorker, seq: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.recall.remove(self.gpa, seq);
+    }
+
+    /// The bytes an id added count as sent, like the hint's.
+    fn addSent(self: *TrimWorker, bytes: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.stats.sent_bytes += bytes;
+    }
+
+    /// Plain and array replies: offer recall on `shown` when it is a real
+    /// shortening and the id keeps it strictly under `raw`. The id may carry an
+    /// array cut past `limits.max_bytes` by its own length (about 35 bytes).
+    fn recallWhole(
+        self: *TrimWorker,
+        arena: std.mem.Allocator,
+        shown: []const u8,
+        raw: []const u8,
+        json_decoded: bool,
+        may_append: bool,
+    ) []const u8 {
+        if (shown.len >= raw.len) return shown;
+        const o = self.offerRecall(arena, shown, raw, &.{raw}, json_decoded, may_append) orelse return shown;
+        if (o.text.len < raw.len) {
+            self.addSent(o.text.len - shown.len);
+            return o.text;
+        }
+        self.retractRecall(o.seq);
+        return shown;
+    }
+
+    /// Turn on output recall: from now on a shortened reply carries an id the
+    /// `zygos::output::recall` function resolves. Off by default, so a worker
+    /// whose model has no `output_recall` tool never advertises one.
+    pub fn enableRecall(self: *TrimWorker) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.recall_on = true;
+    }
+
+    /// `zygos::output::recall` — the `output_recall` tool. Replies are
+    /// `{"content":"<numbered lines>"}`, or `{"error":"<reason>"}` for a bad
+    /// request or an unknown id: always an ok bus reply, so the model reads
+    /// the reason in words rather than an error code.
+    fn recallHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *TrimWorker = @ptrCast(@alignCast(ctx.?));
+        const usage = "output_recall needs {\"id\": \"r3\"}, optionally \"offset\" (1-based line), \"limit\" (lines) and \"grep\" (plain substring)";
+        const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch return recallReply(arena, "error", usage);
+        if (root != .object) return recallReply(arena, "error", usage);
+        const id = strField(root.object, "id") orelse return recallReply(arena, "error", usage);
+
+        var win: recall_mod.Window = .{};
+        if (root.object.get("offset")) |v| if (v != .null) {
+            if (v != .integer or v.integer < 1) return recallReply(arena, "error", "output_recall: \"offset\" must be an integer >= 1 (1-based line number)");
+            win.offset = @intCast(v.integer);
+        };
+        if (root.object.get("limit")) |v| if (v != .null) {
+            if (v != .integer or v.integer < 1) return recallReply(arena, "error", "output_recall: \"limit\" must be an integer >= 1 (number of lines)");
+            win.limit = @intCast(v.integer);
+        };
+        if (root.object.get("grep")) |v| if (v != .null) {
+            if (v != .string) return recallReply(arena, "error", "output_recall: \"grep\" must be a string (plain substring, not a regex)");
+            win.grep = v.string;
+        };
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const text = (if (recall_mod.parseId(id)) |seq| self.recall.get(seq) else null) orelse
+            return recallReply(arena, "error", try std.fmt.allocPrint(
+                arena,
+                "output_recall: no stored output {f} (the id may be wrong, or the output may have been evicted); " ++
+                    "re-run the command with \"raw\":true to get it in full",
+                .{json.fmt(id, .{})},
+            ));
+        return recallReply(arena, "content", try recall_mod.render(arena, id, text, win));
+    }
+
+    fn recallReply(arena: std.mem.Allocator, key: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {
+        return std.fmt.allocPrint(arena, "{{{f}:{f}}}", .{ json.fmt(key, .{}), json.fmt(text, .{}) });
     }
 
     /// Shrink `{"key":[...]}` by dropping trailing array elements until it
@@ -2852,4 +3013,274 @@ test "S8.8: docker compose up clears the cache and a repeated docker ps is dedup
     _ = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, "Container api  Started\n"), "bash", "zygos::tools::bash", "{\"command\":\"docker compose up -d\"}");
     const after = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
     try testing.expect(std.mem.indexOf(u8, after, "unchanged") == null);
+}
+
+// ===========================================================================
+// output_recall: the store, the id in the marker, the tool
+// (docs/specs/output-recall.md)
+// ===========================================================================
+
+const recall_fn = "zygos::output::recall";
+
+/// What `output_recall` answers for `input_json` (arena-owned).
+fn recallCall(h: *Harness, arena: std.mem.Allocator, input_json: []const u8) ![]const u8 {
+    const res = try h.caller.call(recall_fn, input_json);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const root = try json.parseFromSliceLeaky(json.Value, arena, res.ok, .{});
+    const v = root.object.get("content") orelse root.object.get("error") orelse return error.RecallReplyHasNeither;
+    return v.string;
+}
+
+/// The id a marker carries (`output_recall id=r3` -> `r3`), if any.
+fn idIn(reply: []const u8) ?[]const u8 {
+    const needle = "output_recall id=";
+    const at = std.mem.indexOf(u8, reply, needle) orelse return null;
+    const rest = reply[at + needle.len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \\\"") orelse rest.len;
+    return rest[0..end];
+}
+
+fn recallInput(arena: std.mem.Allocator, id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"id\":{f}}}", .{json.fmt(id, .{})});
+}
+
+fn recallWorker(h: *Harness) !*TrimWorker {
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, tiny, null);
+    tw.enableRecall();
+    return tw;
+}
+
+test "recall: a trimmed plain output carries an id and the id returns the full raw lines" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = try longOutput(arena);
+    const got = try seamCall(h, arena, raw, "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "[... zygos trimmed") != null);
+    // Folded into the existing marker, after the once-per-run raw hint.
+    try testing.expect(std.mem.indexOf(u8, got, "\"raw\":true for all; full output: output_recall id=r1 ...]") != null);
+    try testing.expect(got.len < raw.len);
+
+    const full = try recallCall(h, arena, try recallInput(arena, "r1"));
+    try testing.expect(std.mem.startsWith(u8, full, "1\tunrecognized output line\n2\t"));
+    try testing.expect(std.mem.indexOf(u8, full, "40\tunrecognized output line\n") != null);
+    const tail = try recallCall(h, arena, "{\"id\":\"r1\",\"offset\":39}");
+    try testing.expectEqualStrings("39\tunrecognized output line\n40\tunrecognized output line\n", tail);
+}
+
+test "recall: off unless enabled, so a task-run style trim worker never advertises a tool it lacks" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, tiny, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const got = try seamCall(h, arena, try longOutput(arena), "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "zygos trimmed") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "output_recall") == null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\"}"), "evicted") != null);
+}
+
+test "recall: a bash envelope stores the decoded output, not the JSON" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const env = try bashEnvelopeOf(arena, 3, try longOutput(arena));
+    const got = try seamCall(h, arena, env, "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+    const inner = try json.parseFromSliceLeaky(json.Value, arena, got, .{});
+    try testing.expectEqual(@as(i64, 3), inner.object.get("exit_code").?.integer);
+    try testing.expectEqualStrings("r1", idIn(inner.object.get("output").?.string).?);
+    try testing.expect(got.len < env.len);
+
+    const full = try recallCall(h, arena, "{\"id\":\"r1\",\"limit\":2}");
+    try testing.expect(std.mem.startsWith(u8, full, "1\tunrecognized output line\n2\tunrecognized output line\n[... output_recall r1: more lines remain; continue with offset=3 ...]"));
+}
+
+test "recall: an unchanged-repeat reply stores the current raw output" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    tw.enableRecall();
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const env = try bashEnvelopeOf(arena, 0, status_fixture);
+    const input = "{\"command\":\"git status\"}";
+    _ = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    const again = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    try testing.expect(isUnchanged(again));
+    const id = idIn(again) orelse return error.NoIdOnUnchangedReply;
+    const full = try recallCall(h, arena, try recallInput(arena, id));
+    try testing.expect(std.mem.indexOf(u8, full, "\tOn branch master\n") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "\tno changes added to commit\n") != null);
+}
+
+test "recall: the id never makes a reply as big as the raw output, and a refused id stores nothing" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    tw.enableRecall();
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Just over the byte cap: the cut barely saves anything, so the reply
+    // stays raw (no marker, no id).
+    const x = try arena.alloc(u8, 16_500);
+    @memset(x, 'x');
+    const raw = try envelopeOf(arena, "content", x);
+    const content = try seamCall(h, arena, raw, "read_file", read_fn, try readInput(arena, "notes.txt"));
+    try testing.expectEqualStrings(raw, content);
+    try testing.expect(idIn(content) == null);
+    tw.mutex.lock();
+    const stored = tw.recall.entries.items.len;
+    tw.mutex.unlock();
+    try testing.expectEqual(@as(usize, 0), stored);
+}
+
+test "recall: near the cut's break-even the id is dropped rather than letting a reply reach the raw size" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Around the line cap the cut saves only a little: sometimes the id fits
+    // under the raw size, sometimes it would not and the reply stays id-less.
+    // Either way no reply, plain or enveloped, reaches the raw size.
+    var with_id: usize = 0;
+    var without_id: usize = 0;
+    for ([_]bool{ false, true }) |enveloped| {
+        for (4..24) |width| {
+            for (11..17) |lines| {
+                var b: std.ArrayList(u8) = .empty;
+                for (0..lines) |_| {
+                    try b.appendNTimes(arena, 'a', width - 1);
+                    try b.append(arena, '\n');
+                }
+                const sent_in = if (enveloped) try bashEnvelopeOf(arena, 0, b.items) else b.items;
+                const reply = try seamCall(h, arena, sent_in, "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+                try testing.expect(reply.len <= sent_in.len);
+                if (std.mem.indexOf(u8, reply, "zygos trimmed") == null) continue;
+                if (idIn(reply) != null) with_id += 1 else without_id += 1;
+            }
+        }
+    }
+    try testing.expect(with_id > 0);
+    try testing.expect(without_id > 0);
+    // An id that was not delivered leaves nothing in the store.
+    tw.mutex.lock();
+    defer tw.mutex.unlock();
+    try testing.expectEqual(with_id, tw.recall.entries.items.len);
+}
+
+test "recall: output that mentions zygos gets its id on its own trailing line, the tool's bytes untouched" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try b.print(arena, "see the zygos docs, line {d}\n", .{i});
+    const got = try seamCall(h, arena, b.items, "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+    try testing.expect(std.mem.endsWith(u8, got, "\n[... zygos full output: output_recall id=r1 ...]"));
+    try testing.expect(std.mem.indexOf(u8, got, "see the zygos docs, line 0\n") != null);
+    const full = try recallCall(h, arena, "{\"id\":\"r1\",\"offset\":40}");
+    try testing.expectEqualStrings("40\tsee the zygos docs, line 39\n", full);
+}
+
+test "recall: a structured array cut stays valid JSON and carries the id" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var results: std.ArrayList(u8) = .empty;
+    try results.appendSlice(arena, "{\"results\":[");
+    for (0..40) |i| try results.print(
+        arena,
+        "{s}{{\"title\":\"Result number {d}\",\"url\":\"https://example.com/{d}\",\"snippet\":\"padding padding padding {d}\"}}",
+        .{ if (i == 0) "" else ",", i, i, i },
+    );
+    try results.appendSlice(arena, "]}");
+
+    const got = try seamCall(h, arena, results.items, "web_search", "zygos::tools::web_search", "{}");
+    const inner = try json.parseFromSliceLeaky(json.Value, arena, got, .{});
+    try testing.expect(inner.object.get("results").? == .array);
+    const id = idIn(got) orelse return error.NoIdOnArrayCut;
+    try testing.expectEqualStrings("r1", id);
+    try testing.expect(got.len < results.items.len);
+    const full = try recallCall(h, arena, try recallInput(arena, id));
+    try testing.expect(std.mem.indexOf(u8, full, "Result number 39") != null);
+}
+
+test "recall: unknown, malformed and out-of-range requests answer in words, never an error code" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try seamCall(h, arena, try longOutput(arena), "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+    const unknown = try recallCall(h, arena, "{\"id\":\"r77\"}");
+    try testing.expect(std.mem.indexOf(u8, unknown, "evicted") != null);
+    try testing.expect(std.mem.indexOf(u8, unknown, "\"raw\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"nope\"}"), "evicted") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{}"), "\"id\"") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"offset\":0}"), "offset") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"limit\":\"ten\"}"), "limit") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"grep\":3}"), "grep") != null);
+    try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"offset\":99}"), "past the end") != null);
+    const grep = try recallCall(h, arena, "{\"id\":\"r1\",\"grep\":\"output\",\"limit\":1}");
+    try testing.expect(std.mem.startsWith(u8, grep, "1\tunrecognized output line\n[... output_recall r1: more"));
+    // Not an object: still an ok reply, in the error shape.
+    const res = try h.caller.call(recall_fn, "[1]");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.startsWith(u8, res.ok, "{\"error\":\"output_recall needs"));
+}
+
+test "recall: ids are unique per call and stats count the id's bytes as sent" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var sent: usize = 0;
+    for (1..4) |i| {
+        const got = try seamCall(h, arena, try longOutput(arena), "bash", "zygos::tools::bash", "{\"command\":\"some-unknown-tool\"}");
+        sent += got.len;
+        const want = try std.fmt.allocPrint(arena, "r{d}", .{i});
+        try testing.expectEqualStrings(want, idIn(got).?);
+    }
+    try testing.expectEqual(sent, sentBytes(tw));
 }
