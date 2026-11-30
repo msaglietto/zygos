@@ -338,6 +338,27 @@ mutate "dispatch: a word-initial # makes the pipe a comment, not a cut" "$D" \
 mutate "dispatch: kubectl get -L adds columns and bypasses the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"ow\"|"
 
+mutate "turn: an output_recall reply bypasses the trim seam" "$U" \
+  "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return arena\.dupe\(u8, out\);\n||"
+
+mutate "trim: recall is off until a mission turns it on" "$T" \
+  "s|const seq: \?u64 = if \(self\.recall_on\)|const seq: ?u64 = if (true)|"
+
+mutate "trim: an id never makes a plain reply reach the raw size" "$T" \
+  "s|        if \(o\.text\.len < raw\.len\) \{|        if (true) {|"
+
+mutate "trim: an id never makes an enveloped reply reach the raw size" "$T" \
+  "s|                if \(with_id\.len < raw\.len\) \{|                if (true) {|"
+
+mutate "trim: a plain reply whose id did not fit leaves nothing in the store" "$T" \
+  "s|        self\.retractRecall\(o\.seq\);\n        return shown;|        return shown;|"
+
+mutate "trim: an enveloped reply whose id did not fit leaves nothing in the store" "$T" \
+  "s|                self\.retractRecall\(o\.seq\);\n            \}\n            return wrapped;|            }\n            return wrapped;|"
+
+mutate "trim: a recall that mentions zygos in the tool's bytes is appended, never folded into a tool line" "$T" \
+  "s|        if \(guardsClear\(guards, json_decoded\)\) \{\n            if \(std\.mem\.indexOf\(u8, shown|        if (true) {\n            if (std.mem.indexOf(u8, shown|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
