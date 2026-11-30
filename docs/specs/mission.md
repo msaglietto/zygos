@@ -88,8 +88,19 @@ naming the entry, when:
   `{"tasks":[...]}` instruction) after whichever prompt won. A definition
   holds behaviour only. The built-in file plus the appended contract
   reproduces today's `playbook.defaultSystem` text byte-for-byte, so the
-  default pipeline's prompts do not change. `executor` and custom kinds get
-  no appended contract.
+  default pipeline's prompts do not change, except the executor's (see
+  below). `executor` and custom kinds get no appended contract.
+- **Executor prompt.** `agents/executor.md` is a working prompt (about 25
+  lines): look before changing (`read_file`, `rg`/`grep` in `bash`), change
+  with `edit_file`, create with `write_file`, run the tests or build after a
+  change, read an error before retrying, never sleep or wait, use
+  `output_recall` instead of re-running a shortened command, use
+  `web_search`/`web_fetch` only for outside information, and stop with a
+  summary. A test fails when it does not name (in backticks) every tool in
+  `policy_config.base_offered`, so a built-in tool cannot ship without
+  instructions. MCP tools are dynamic and not covered. An executor step with
+  its own `.definition` (or a `role-executor.md` override) replaces this
+  prompt entirely, so that text must carry its own tool instructions.
 
 ## States & events (V1)
 

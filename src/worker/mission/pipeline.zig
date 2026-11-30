@@ -237,6 +237,7 @@ pub fn parseZon(scratch: std.mem.Allocator, arena: std.mem.Allocator, text: [:0]
 // ===========================================================================
 
 const model = @import("model.zig");
+const policy_config = @import("../policy_config.zig");
 
 pub const Task = model.Task;
 
@@ -1433,10 +1434,6 @@ const legacy_planner = "You are the planner of a mission. Break the objective in
     "validates its own work, so never emit separate verify-only or " ++
     "run-the-tests-again tasks. Reply with ONLY a JSON object: " ++
     "{\"tasks\": [<task description>, ...]}.";
-const legacy_executor = "You are the executor of a mission. Complete the single task you are " ++
-    "given, using the available tools when they help. The bash tool already runs " ++
-    "in the mission workspace — work there with relative paths; do not create " ++
-    "directories elsewhere or probe $HOME.";
 const legacy_verifier = "You are the verifier of a mission. Judge whether the executed plan " ++
     "meets the objective and its acceptance criteria. Reply with ONLY a JSON " ++
     "object: {\"passed\": true|false, \"reason\": <one sentence>}.";
@@ -1448,12 +1445,28 @@ test "built-in file + appended contract equals the legacy defaultSystem text byt
     const cases = [_]struct { id: []const u8, want: []const u8 }{
         .{ .id = "product-owner", .want = legacy_product_owner },
         .{ .id = "planner", .want = legacy_planner },
-        .{ .id = "executor", .want = legacy_executor },
         .{ .id = "verifier", .want = legacy_verifier },
     };
     for (cases) |c| {
         const got = (try systemPrompt(arena, mk(c.id), null)).?;
         try testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "the built-in executor prompt names every built-in tool the executor is offered" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = (try systemPrompt(arena, mk("executor"), null)).?;
+    // Same list the mission start offers (and the seed policy allows), so a
+    // tool added to it cannot ship without a line in executor.md. MCP tools
+    // are dynamic and not covered.
+    for (policy_config.base_offered) |offered| {
+        const quoted = try std.fmt.allocPrint(arena, "`{s}`", .{offered.name});
+        testing.expect(std.mem.indexOf(u8, got, quoted) != null) catch |e| {
+            std.debug.print("executor.md does not mention `{s}`\n", .{offered.name});
+            return e;
+        };
     }
 }
 

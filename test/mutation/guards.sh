@@ -790,6 +790,9 @@ mutate "file tools: the trim seam knows a numbered read" "$T" \
 mutate "file tools: edit_file invalidates the dedup cache" "$D" \
   "s| or std\.mem\.eql\(u8, tool, \x22edit_file\x22\)||"
 
+mutate "executor prompt: names every built-in tool (output_recall dropped)" "src/worker/mission/agents/executor.md" \
+  "s#\x60output_recall\x60#output_recall#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
