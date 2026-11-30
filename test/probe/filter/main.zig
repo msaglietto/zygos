@@ -105,6 +105,10 @@ pub fn main(init: std.process.Init) !void {
         .{ .cmd = "git grep -n \"pub fn\" 9d092cc -- src 2>&1", .label = "git grep -n \"pub fn\" 9d092cc -- src", .max_exit = 0 },
         .{ .cmd = "zig build test 2>&1", .label = "zig build test", .max_exit = 0 },
         .{ .cmd = "zig build 2>&1", .label = "zig build", .max_exit = 0 },
+        // The long-tail table (S8.7) only runs for the harness shell, so the
+        // request below names its function id.
+        .{ .cmd = "df -h 2>&1", .label = "df -h", .max_exit = 0 },
+        .{ .cmd = "ps aux 2>&1", .label = "ps aux", .max_exit = 0 },
     };
 
     var total_raw: usize = 0;
@@ -137,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
         const envelope = try std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"output\":{f}}}", .{ got.exit_code, std.json.fmt(raw, .{}) });
         const req = try std.fmt.allocPrint(
             arena,
-            "{{\"content\":{f},\"tool\":\"bash\",\"input\":{{\"command\":{f}}}}}",
+            "{{\"content\":{f},\"tool\":\"bash\",\"function_id\":\"zygos::tools::bash\",\"input\":{{\"command\":{f}}}}}",
             .{ std.json.fmt(envelope, .{}), std.json.fmt(c.label, .{}) },
         );
         const res = seam.caller.call("zygos::output::compress", req) catch |e| {

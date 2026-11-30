@@ -509,6 +509,136 @@ strict-size rule. Each must turn a test red.
 
 ---
 
+## S8.7 — Long-tail table
+
+rtk ships 62 small TOML filters (`brew install`, `df`, `ps`, `systemctl
+status`, `shellcheck`, `terraform plan`, `helm`, `pulumi`, ...). Zygos carries
+them as a **built-in, compiled-in table** applied to `bash` output. It is not
+configurable: there is no filter file, no `zygos.zon` hook, no environment
+switch. Changing the table means regenerating it from rtk and shipping a new
+binary.
+
+Source: rtk (https://github.com/rtk-ai/rtk) commit
+`1c6fe07c82acff1ef703fc9b750a91776583c5e3`, `src/filters/*.toml` and the
+pipeline of `src/core/toml_filter.rs` (Apache-2.0; attribution in
+`THIRD_PARTY_NOTICES.md` and the headers of the two files below). Nothing from
+rtk's `engine/` or `proxy/` (BUSL-1.1) was read or used.
+
+| File | Role |
+|---|---|
+| `scripts/gen_longtail_table.py` | Reads an rtk checkout, writes `longtail_table.zig` (run `zig fmt` on it). Needs Python 3.11+. Not part of the build. |
+| `src/worker/filter/longtail_table.zig` | Generated, do not edit. 62 entries, 151 ported test cases. |
+| `src/worker/filter/longtail.zig` | The engine: `apply` (rtk's pipeline) and `runEntry` (the seam-facing wrapper). |
+| `src/worker/filter/regex.zig` | The std-only matcher the table's patterns run on. |
+
+### Engine
+
+Stage order is rtk's: `strip_ansi`, `match_output` short-circuit (a rule is
+skipped when its `unless` also matches), `strip_lines_matching` or
+`keep_lines_matching`, `truncate_lines_at`, `head_lines`/`tail_lines`,
+`max_lines`, `on_empty`. `replace` is not implemented because no rtk filter
+uses it (the generator asserts that). `filter_stderr` is carried but inert:
+Zygos's `bash` already merges stderr into the output.
+
+`apply` is exactly that pipeline, so the ported cases pin it. `runEntry` wraps
+it with the universal invariants of S8.3:
+
+- `guard.shouldSkipOrErrored`: under 80 bytes, structured data and error
+  signals pass through untouched.
+- The result ends with an honest marker,
+  `[... zygos long-tail NAME: N lines in, M out ...]`, and is taken only when
+  strictly smaller than the input (`keepIfSmaller`).
+- rtk's own `... (N lines omitted)` / `... (N lines truncated)` lines are
+  kept as rtk writes them: the ported tests pin that text.
+
+### Failure and exit status
+
+The table rewrites or replaces whole outputs (`ok (already installed)`, an
+`on_empty` message), so it must never run on a failing command. The seam
+(`trim.zig`) therefore selects a `long_tail` filter only when the reply is the
+harness shell's own envelope (`function_id` `zygos::tools::bash`) **and** its
+`exit_code` field is the integer 0. A non-zero exit, a missing `exit_code`, a
+bare-text reply, an MCP tool that merely calls itself `bash`, or a reply cut at
+the 1 MiB output cap all get no table filter: the output goes to the generic
+trim as the command wrote it. The text guards above are a second line.
+
+### Regex subset and budget
+
+`regex.zig` is a backtracking matcher over a compiled program. Supported:
+`^ $ .`, `* + ?`, `{n} {n,} {n,m}`, `|`, `(...)`, `(?:...)`, `(?i:...)`,
+`\s \S \d \D \w \W \b`, escaped punctuation and `\n \t \r`, bracket classes
+(members, ranges, `^` negation, `\s \d \w`, UTF-8 members). Groups never
+capture. Anything else (lazy quantifiers, lookaround, backreferences, `\B`,
+named groups, a negated shorthand inside a class) is `InvalidPattern`, and a
+test compiles every pattern in the table. Differences from the Rust `regex`
+crate: `\s \d \w \b` and `(?i)` are ASCII-only; `.` is one UTF-8 codepoint and
+excludes only `\n`; `^`/`$` anchor the whole text.
+
+Every match call has a step budget (`100000 + 16 * haystack_bytes`) and a
+bound on pending alternatives. **Exhaustion is an error, not "no match"**:
+"no match" would drop a line under `keep_lines_matching` and let a `unless`
+fall through to a short-circuit that replaces the whole output. Any budget or
+pattern failure while applying an entry aborts that entry, `runEntry` returns
+null, and the command's output is left as it was. The same holds for
+`match_command` selection: a command that cannot be decided is not selected.
+
+### Dispatch, precedence and dedup
+
+`select` consults the table last, after git, test runners, listings, build and
+lint, search and reads, so Zygos's own filters keep precedence. The command is
+the same normalised one the other families see (a leading `cd DIR &&` and a
+trailing `2>&1` removed; a pipeline, a second command, a redirect or a
+non-literal `argv[0]` is never selected), with `argv[0]` reduced to its
+basename so `/opt/homebrew/bin/brew install` matches `^brew\s+install`. The
+first entry whose `match_command` matches wins, in rtk's order (by filter
+name). `pnpm nx ...` reaches the table through the `pnpm` branch.
+
+Overlaps with Zygos's own families: only `du` (rtk `du.toml`); `du` stays the
+`listing` family. rtk's `make`, `gcc`, `ty`, `biome` and the rest have no Zygos
+counterpart.
+
+`Family.long_tail` has a 30 s dedup TTL. State-changing commands are
+`isMutating`: a table tool is mutating unless it is known read-only (`df`,
+`ps`, `stat`, `ping`, `jq`, linters) or its verb is (`terraform`/`tofu`
+`plan`/`validate`, `pulumi preview`, `helm list|status|template|...`,
+`systemctl status|show|...`, `brew list|info|...`). A mutating command is
+never answered with "unchanged" and clears the cache; this also covers
+`terraform apply` and similar commands the table has no filter for.
+
+### Excluded rtk cases
+
+None: all 151 ported cases pass against `apply`. Any future exclusion is a
+named entry with a reason in `longtail.zig` (`excluded`) and is listed here.
+
+### Test contract
+
+1. `every ported rtk test case passes against the shipped engine` (151, exact
+   match after trimming trailing newlines, as rtk's verifier does).
+2. Every table pattern compiles; every `match_command` is `^`-anchored.
+3. Budget exhaustion aborts the entry in `strip_lines_matching`,
+   `keep_lines_matching`, a `match_output` `unless` and a `match_output`
+   pattern; a pattern that cannot compile aborts too.
+4. Guards: small, structured and diagnostic output pass through; a result that
+   is not smaller is not taken; the marker counts lines.
+5. `select`: table commands pick `long_tail`; `git status`, `ls`, `zig build`,
+   `du -sh`, `grep` keep their families; pipelines and non-literal executables
+   fail open.
+6. `trim`: filtered on exit 0; untouched on exit 1; a failing run never reads
+   as `ok (already installed)` or an `on_empty` message; no filter for an MCP
+   `bash`, bare text or an envelope without `exit_code`; a repeated mutating
+   command is not deduped, a repeated read-only one is.
+7. `isMutating`: the table's state-changing commands are, the read-only ones
+   are not.
+
+**Mutation guards** (`test/mutation/guards.sh`): the regex budget error, the
+entry abort on a budget failure, the `unless` skip, the exit-0 gate, the
+long-tail mutating list and the `du` precedence each have a mutant.
+
+The filter probe (`test/probe/filter`) runs `df -h` and `ps aux` through the
+seam with the harness function id.
+
+---
+
 ## Port vs depend
 
 ztk is MIT, Zig 0.16, zero-dep — the same toolchain. But taking it as a

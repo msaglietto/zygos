@@ -145,7 +145,9 @@ pub const TrimWorker = struct {
         call: Call,
     ) error{OutOfMemory}![]const u8 {
         if (envelopePayload(arena, raw)) |payload| {
-            const compressed = try self.compress(arena, payload.text, call);
+            var c = call;
+            c.exit_zero = payload.exit_code != null and payload.exit_code.? == 0;
+            const compressed = try self.compress(arena, payload.text, c);
             if (compressed.len >= payload.text.len) return self.sentRaw(compressed.len, payload.text.len, raw);
             const plain = try wrapEnvelope(arena, payload, compressed);
             // JSON-escaping the marker can outweigh the bytes saved.
@@ -362,6 +364,8 @@ pub const TrimWorker = struct {
         /// Which field held the payload, so it is re-wrapped under its own name.
         key: []const u8,
         text: []const u8,
+        /// The sibling `exit_code`, when the reply carries an integer one.
+        exit_code: ?i64,
     };
 
     /// The field names tools use for their human-readable payload, in
@@ -391,7 +395,8 @@ pub const TrimWorker = struct {
             const rendered = rawJson(arena, e.value_ptr.*) catch return null;
             prefix.print(arena, "{f}:{s},", .{ json.fmt(e.key_ptr.*, .{}), rendered }) catch return null;
         }
-        return .{ .prefix = prefix.items, .key = key, .text = text };
+        const exit_code: ?i64 = if (root.object.get("exit_code")) |v| (if (v == .integer) v.integer else null) else null;
+        return .{ .prefix = prefix.items, .key = key, .text = text, .exit_code = exit_code };
     }
 
     /// What the seam knows about one tool call (S8.1, S8.6).
@@ -406,6 +411,9 @@ pub const TrimWorker = struct {
         read_mode: bool,
         /// The harness shell: its reply is cut at `tools_ops.output_cap`.
         harness_bash: bool,
+        /// The reply proves the command exited 0. Set from the envelope, never
+        /// from the text; the long-tail table (S8.7) runs only on it.
+        exit_zero: bool = false,
 
         const read_function = "zygos::tools::read_file";
         const bash_function = "zygos::tools::bash";
@@ -445,8 +453,12 @@ pub const TrimWorker = struct {
         // so a treatment that claims completeness (read-mode line ranges,
         // lockfile counts, per-file match counts) would lie. Plain trim only.
         const capped = call.harness_bash and raw.len >= tools_ops.output_cap;
+        // The long-tail table (S8.7) rewrites or replaces whole outputs, so it
+        // runs only when the harness shell vouches the command exited 0: a
+        // failing command must never read as "ok (already installed)" or as an
+        // empty-output success, and a capped prefix is not the whole output.
         const selection: ?dispatch.Selection = if (call.selection) |sel|
-            (if (capped and (sel.family == .search or sel.family == .lockfile)) null else sel)
+            (if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
         else
             null;
         const read_mode = call.read_mode and !capped;
@@ -2550,4 +2562,145 @@ test "bare-text reply never grows" {
     tw.mutex.unlock();
     try testing.expectEqual(x.len, s.raw_bytes);
     try testing.expectEqual(x.len, s.sent_bytes);
+}
+
+// -- S8.7: long-tail table through the seam ----------------------------------
+
+const brew_run =
+    "==> Fetching jq\\n" ++
+    "==> Downloading https://homebrew.bintray.com/bottles/jq-1.7.1.arm64_sonoma.bottle.tar.gz\\n" ++
+    "######################################################################## 100.0%\\n" ++
+    "==> Pouring jq-1.7.1.arm64_sonoma.bottle.tar.gz\\n" ++
+    "==> Summary\\n" ++
+    "/opt/homebrew/Cellar/jq/1.7.1: 18 files, 1.2MB\\n";
+
+fn bashEnvelope(arena: std.mem.Allocator, exit_code: i32, output_json_body: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"output\":\"{s}\"}}", .{ exit_code, output_json_body });
+}
+
+test "S8.7: a successful long-tail command is filtered through the seam" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const env = try bashEnvelope(arena, 0, brew_run);
+    const got = try seamCall(h, arena, env, "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "==> Summary") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "Downloading") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "\"exit_code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "zygos long-tail brew-install") != null);
+}
+
+test "S8.7: a failing long-tail command is never filtered" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Same bytes as the success case; only the exit status differs.
+    const env = try bashEnvelope(arena, 1, brew_run);
+    const got = try seamCall(h, arena, env, "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "Downloading") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "long-tail") == null);
+}
+
+test "S8.7: a failing command never reads as the short-circuit success message" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = "Warning: jq 1.7.1 is already installed and up-to-date.\\nTo reinstall 1.7.1, run:\\n  brew reinstall jq\\n";
+    const ok = try seamCall(h, arena, try bashEnvelope(arena, 0, text), "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, ok, "ok (already installed)") != null);
+    const failed = try seamCall(h, arena, try bashEnvelope(arena, 1, text), "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, failed, "ok (already installed)") == null);
+    try testing.expect(std.mem.indexOf(u8, failed, "already installed and up-to-date") != null);
+}
+
+test "S8.7: a failing command never reads as the on_empty message" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // basedpyright strips all of these lines and answers "basedpyright: ok" when nothing is left.
+    const text = "Searching for source files\\nSearching for source files\\nSearching for source files\\nSearching for source files\\nSearching for source files\\n";
+    const input = "{\"command\":\"basedpyright src\"}";
+    const ok = try seamCall(h, arena, try bashEnvelope(arena, 0, text), "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, ok, "basedpyright: ok") != null);
+    const failed = try seamCall(h, arena, try bashEnvelope(arena, 2, text), "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, failed, "basedpyright: ok") == null);
+    try testing.expect(std.mem.indexOf(u8, failed, "Searching for source files") != null);
+}
+
+test "S8.7: the table needs the harness bash and a known exit status" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const input = "{\"command\":\"brew install jq\"}";
+    // An MCP tool that calls itself `bash`: not our shell, exit status unproven.
+    const mcp = try seamCall(h, arena, try bashEnvelope(arena, 0, brew_run), "bash", "mcp::other::bash", input);
+    try testing.expect(std.mem.indexOf(u8, mcp, "Downloading") != null);
+    // Bare text with no envelope: no exit status to trust.
+    const bare = try seamCall(h, arena, "==> Fetching jq\n==> Downloading https://example.invalid/jq.tar.gz\n==> Summary\n/opt/homebrew/Cellar/jq/1.7.1: 18 files, 1.2MB\n", "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, bare, "Downloading") != null);
+    // An envelope with no exit_code field.
+    const no_status = try seamCall(h, arena, try std.fmt.allocPrint(arena, "{{\"output\":\"{s}\"}}", .{brew_run}), "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, no_status, "Downloading") != null);
+}
+
+test "S8.7: a repeated mutating long-tail command is never served as unchanged" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const env = try bashEnvelope(arena, 0, brew_run);
+    const input = "{\"command\":\"brew install jq\"}";
+    _ = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    const again = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, again, "unchanged") == null);
+    try testing.expect(std.mem.indexOf(u8, again, "==> Summary") != null);
+}
+
+test "S8.7: a repeated read-only long-tail command is deduplicated" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const df_out = "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\\n" ++
+        "/dev/disk3s1s1  460Gi    10Gi   300Gi     4%  426k  3.1G    0%   /\\n" ++
+        "devfs          214Ki   214Ki     0Bi   100%   741     0  100%   /dev\\n" ++
+        "/dev/disk3s6    460Gi   5.0Gi   300Gi     2%     5  3.1G    0%   /System/Volumes/VM\\n";
+    const env = try bashEnvelope(arena, 0, df_out);
+    const input = "{\"command\":\"df -h\"}";
+    _ = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    const again = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
+    try testing.expect(std.mem.indexOf(u8, again, "unchanged") != null);
 }

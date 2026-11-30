@@ -24,12 +24,14 @@ pub const Family = enum {
     buildlint,
     search,
     lockfile,
+    /// The compiled-in rtk table (S8.7), consulted after every family above.
+    long_tail,
 
     /// Commands whose output changes fast are cached briefly; a `git log`
     /// rewrite is rare enough to trust for minutes.
     pub fn ttlMs(self: Family) i64 {
         return switch (self) {
-            .git_status, .listing => 30 * 1000,
+            .git_status, .listing, .long_tail => 30 * 1000,
             .testrun, .buildlint, .search, .lockfile => 120 * 1000,
             .git_diff, .git_log => 300 * 1000,
         };
@@ -66,7 +68,59 @@ pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
     inline for (.{ "rm", "mv", "cp", "touch", "mkdir", "sed", "install" }) |m| {
         if (std.mem.eql(u8, exe, m)) return true;
     }
-    return false;
+    return longTailMutates(exe, &argv);
+}
+
+/// State-changing commands the long-tail table covers (S8.7). A mutating
+/// command is never served from the dedup cache and clears it. Safe
+/// direction: a table tool is mutating unless it is known read-only, or its
+/// verb is.
+fn longTailMutates(exe: []const u8, argv: *Argv) bool {
+    // Read-only whatever the arguments.
+    if (inList(exe, &.{ "df", "ps", "stat", "ping", "jq", "shellcheck", "yamllint", "hadolint", "markdownlint", "oxlint", "basedpyright", "ty", "du" }))
+        return false;
+    // Read-only unless the verb says otherwise.
+    if (inList(exe, &.{ "terraform", "tofu" })) {
+        const sub = nextWord(argv) orelse return false;
+        return inList(sub, &.{ "apply", "destroy", "init", "import", "fmt", "state", "taint", "untaint", "refresh", "workspace", "force-unlock", "login", "logout" });
+    }
+    if (std.mem.eql(u8, exe, "pulumi")) {
+        const sub = nextWord(argv) orelse return true;
+        if (std.mem.eql(u8, sub, "preview")) return false;
+        if (std.mem.eql(u8, sub, "stack")) {
+            const verb = nextWord(argv) orelse return false;
+            return !inList(verb, &.{ "ls", "output", "history" });
+        }
+        return true;
+    }
+    if (std.mem.eql(u8, exe, "helm")) {
+        const sub = nextWord(argv) orelse return false;
+        return !inList(sub, &.{ "list", "ls", "status", "get", "show", "template", "lint", "search", "history", "version", "env", "verify" });
+    }
+    if (std.mem.eql(u8, exe, "systemctl")) {
+        const sub = nextWord(argv) orelse return false;
+        return !inList(sub, &.{ "status", "show", "cat", "list-units", "list-unit-files", "is-active", "is-enabled", "is-failed" });
+    }
+    if (std.mem.eql(u8, exe, "brew")) {
+        const sub = nextWord(argv) orelse return false;
+        return inList(sub, &.{ "install", "upgrade", "reinstall", "uninstall", "remove", "rm", "update", "link", "unlink", "tap", "untap", "services", "cleanup", "autoremove", "pin", "unpin", "bundle", "fetch", "migrate" });
+    }
+    if (std.mem.eql(u8, exe, "biome")) {
+        while (argv.next()) |t| if (inList(t, &.{ "--write", "--apply", "--apply-unsafe", "--fix", "--unsafe" })) return true;
+        return false;
+    }
+    if (std.mem.eql(u8, exe, "pnpm")) {
+        const sub = nextWord(argv) orelse return false;
+        return std.mem.eql(u8, sub, "nx");
+    }
+    // Build, install, deploy and remote-effect tools: they run things.
+    return inList(exe, &.{
+        "bundle",     "composer",         "poetry", "uv",   "mise",            "pre-commit", "rsync",   "make",
+        "task",       "just",             "turbo",  "nx",   "pio",             "dotnet",     "swift",   "mix",
+        "xcodebuild", "ansible-playbook", "gcc",    "g++",  "quarto",          "trunk",      "shopify", "liquibase",
+        "sops",       "skopeo",           "yadm",   "jira", "fail2ban-client", "iptables",   "ollama",  "ssh",
+        "gcloud",     "mvn",              "gradle", "java", "jj",
+    });
 }
 
 /// Null ⇒ no filter applies; the caller falls back to the generic trim.
@@ -157,7 +211,8 @@ pub fn select(tool: []const u8, command: ?[]const u8) ?Selection {
         if (std.mem.eql(u8, s, "run")) s = nextWord(&argv) orelse return null;
         if (std.mem.eql(u8, s, "test") or std.mem.eql(u8, s, "jest") or std.mem.eql(u8, s, "vitest"))
             return .{ .family = .testrun, .filter = &testrun.run };
-        return null;
+        // `pnpm nx ...` is a table command (S8.7); the rest is not ours.
+        return longTailRoute(cmd);
     }
 
     inline for (.{ "pytest", "jest", "vitest" }) |t| {
@@ -175,7 +230,25 @@ pub fn select(tool: []const u8, command: ?[]const u8) ?Selection {
     inline for (.{ "tsc", "eslint", "ruff", "mypy", "clippy", "golangci-lint" }) |t| {
         if (std.mem.eql(u8, exe, t)) return .{ .family = .buildlint, .filter = &buildlint.run };
     }
-    return null;
+    return longTailRoute(cmd);
+}
+
+/// The compiled-in rtk table (S8.7), consulted only after every family above
+/// declined. `rtk`'s patterns are written against the command as typed, so
+/// argv[0] is reduced to its basename first (`/opt/homebrew/bin/brew install`
+/// is `brew install`). `cmd` is already wrapper-stripped and shell-meta free.
+fn longTailRoute(cmd: []const u8) ?Selection {
+    var it = tokenize(cmd);
+    const head = it.next() orelse return null;
+    if (!literalExecutable(head)) return null;
+    const exe = basename(head);
+    const rest = cmd[@min(cmd.len, @intFromPtr(head.ptr) - @intFromPtr(cmd.ptr) + head.len)..];
+    var buf: [1024]u8 = undefined;
+    if (exe.len + rest.len > buf.len) return null;
+    @memcpy(buf[0..exe.len], exe);
+    @memcpy(buf[exe.len..][0..rest.len], rest);
+    const filter = longtail.select(buf[0 .. exe.len + rest.len]) orelse return null;
+    return .{ .family = .long_tail, .filter = filter };
 }
 
 /// True when a `find` carries an action that runs a command, whose output
@@ -646,6 +719,7 @@ const listing = @import("listing.zig");
 const buildlint = @import("buildlint.zig");
 const search = @import("search.zig");
 const read = @import("read.zig");
+const longtail = @import("longtail.zig");
 
 // ===========================================================================
 // Tests (docs/specs/filter.md S8.2 contract)
@@ -1140,4 +1214,112 @@ test "rg -N after -n is not grouped" {
     try testing.expect(routesTo("rg -N -n x", &search.grouped));
     try testing.expect(routesTo("rg -Nn x", &search.grouped));
     try testing.expect(routesTo("rg --no-line-number --line-number x", &search.grouped));
+}
+
+// -- S8.7: long-tail table ---------------------------------------------------
+
+test "S8.7: long-tail commands select the long_tail family" {
+    try testing.expectEqual(Family.long_tail, select("bash", "brew install jq").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "df -h").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "df").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "terraform plan").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "tofu plan -out=x").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "ps aux").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "systemctl status nginx").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "shellcheck run.sh").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "make test").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "pnpm nx build app").?.family);
+}
+
+test "S8.7: wrappers and a path-qualified argv[0] still select the table" {
+    try testing.expectEqual(Family.long_tail, select("bash", "/opt/homebrew/bin/brew install jq").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "/bin/df -h").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "cd /app && terraform plan").?.family);
+    try testing.expectEqual(Family.long_tail, select("bash", "df -h 2>&1").?.family);
+}
+
+test "S8.7: existing families keep precedence over the table" {
+    try testing.expectEqual(Family.git_status, select("bash", "git status").?.family);
+    try testing.expectEqual(Family.listing, select("bash", "ls -la").?.family);
+    try testing.expectEqual(Family.buildlint, select("bash", "zig build").?.family);
+    try testing.expectEqual(Family.testrun, select("bash", "zig build test").?.family);
+    // rtk's du.toml loses to Zygos's own listing filter.
+    try testing.expectEqual(Family.listing, select("bash", "du -sh src").?.family);
+    try testing.expectEqual(Family.search, select("bash", "grep -rn foo src").?.family);
+}
+
+test "S8.7: commands the table does not name select nothing" {
+    try testing.expect(select("bash", "brew list") == null);
+    try testing.expect(select("bash", "terraform apply") == null);
+    try testing.expect(select("bash", "dfx build") == null);
+    try testing.expect(select("bash", "psql -c x") == null);
+    try testing.expect(select("bash", "makefile-lint") == null);
+}
+
+test "S8.7: pipelines, redirects and non-literal executables fail open for the table" {
+    try testing.expect(select("bash", "df -h | sort") == null);
+    try testing.expect(select("bash", "brew install jq && brew list") == null);
+    try testing.expect(select("bash", "terraform plan > plan.txt") == null);
+    try testing.expect(select("bash", "$TOOLS/df -h") == null);
+    try testing.expect(select("bash", "'/bin'/df -h") == null);
+    try testing.expect(select("read_file", "df -h") == null);
+}
+
+test "S8.7: the selected filter is the table entry's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sel = select("bash", "brew install jq").?;
+    const input =
+        "==> Fetching jq\n" ++
+        "==> Downloading https://homebrew.bintray.com/bottles/jq-1.7.1.arm64_sonoma.bottle.tar.gz\n" ++
+        "######################################################################## 100.0%\n" ++
+        "==> Pouring jq-1.7.1.arm64_sonoma.bottle.tar.gz\n" ++
+        "==> Summary\n" ++
+        "/opt/homebrew/Cellar/jq/1.7.1: 18 files, 1.2MB\n";
+    const out = (try sel.filter(arena.allocator(), input)).?;
+    try testing.expect(std.mem.startsWith(u8, out, "==> Summary\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "Downloading") == null);
+}
+
+test "S8.7: long_tail TTL is 30s" {
+    try testing.expectEqual(@as(i64, 30_000), Family.long_tail.ttlMs());
+}
+
+test "S8.7: state-changing long-tail commands are mutating, read-only ones are not" {
+    try testing.expect(isMutating("bash", "brew install jq"));
+    try testing.expect(isMutating("bash", "brew upgrade"));
+    try testing.expect(isMutating("bash", "/opt/homebrew/bin/brew reinstall jq"));
+    try testing.expect(isMutating("bash", "terraform apply -auto-approve"));
+    try testing.expect(isMutating("bash", "tofu apply"));
+    try testing.expect(isMutating("bash", "tofu init"));
+    try testing.expect(isMutating("bash", "terraform destroy"));
+    try testing.expect(isMutating("bash", "pulumi up --yes"));
+    try testing.expect(isMutating("bash", "pulumi destroy"));
+    try testing.expect(isMutating("bash", "pulumi refresh"));
+    try testing.expect(isMutating("bash", "uv sync"));
+    try testing.expect(isMutating("bash", "uv pip install x"));
+    try testing.expect(isMutating("bash", "poetry install"));
+    try testing.expect(isMutating("bash", "bundle install"));
+    try testing.expect(isMutating("bash", "composer require x/y"));
+    try testing.expect(isMutating("bash", "make build"));
+    try testing.expect(isMutating("bash", "pnpm nx build"));
+    try testing.expect(isMutating("bash", "helm upgrade --install x y"));
+    try testing.expect(isMutating("bash", "systemctl restart nginx"));
+    try testing.expect(isMutating("bash", "rsync -a a/ b/"));
+    try testing.expect(isMutating("bash", "cd /app && brew install jq"));
+
+    try testing.expect(!isMutating("bash", "df -h"));
+    try testing.expect(!isMutating("bash", "ps aux"));
+    try testing.expect(!isMutating("bash", "stat file"));
+    try testing.expect(!isMutating("bash", "terraform plan"));
+    try testing.expect(!isMutating("bash", "tofu validate"));
+    try testing.expect(!isMutating("bash", "pulumi preview"));
+    try testing.expect(!isMutating("bash", "pulumi stack ls"));
+    try testing.expect(!isMutating("bash", "helm list"));
+    try testing.expect(!isMutating("bash", "helm status x"));
+    try testing.expect(!isMutating("bash", "systemctl status nginx"));
+    try testing.expect(!isMutating("bash", "shellcheck run.sh"));
+    try testing.expect(!isMutating("bash", "brew list"));
+    try testing.expect(!isMutating("bash", "brew info jq"));
+    try testing.expect(!isMutating("bash", "pnpm test"));
 }
