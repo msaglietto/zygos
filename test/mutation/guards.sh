@@ -209,6 +209,35 @@ mutate "dispatch: state-changing long-tail commands are mutating" "$D" \
 mutate "dispatch: the table is consulted after the other families (du stays listing)" "$D" \
   "s#    // Only these two[^\n]*\n    inline for \(\.\{ \"du\", \"wc\" \}\) \|t\| \{\n        if \(std\.mem\.eql\(u8, exe, t\)\) return \.\{ \.family = \.listing, \.filter = &listing\.runWithTotal \};\n    \}\n##"
 
+LT=src/worker/filter/longtail.zig
+
+mutate "longtail: the short-circuit fires only when little content survives the strip" "$LT" \
+  "s| and countNonBlank\(shown\.items\) <= short_circuit_max_lines||"
+
+mutate "longtail: output that parses as JSON passes through" "$LT" \
+  "s|    if \(try parsesAsJson\(arena, text\)\) return null;\n||"
+
+mutate "longtail: argv[0] must be exactly a tool word" "$LT" \
+  "s|hasTool\(&e, word\) and ||"
+
+mutate "dispatch: relative and non-system executables never route to the table" "$D" \
+  "s|    if \(std\.mem\.indexOfScalar\(u8, head, '/'\) != null and !systemExecutable\(head\)\) return null;\n||"
+
+mutate "dispatch: yadm diff/show/log use the git filters" "$D" \
+  "s|if \(std\.mem\.eql\(u8, exe, \"yadm\"\)\) \{|if (false) {|"
+
+mutate "dispatch: terraform verbs are mutating unless allow-listed" "$D" \
+  "s|\"plan\", \"show\", \"validate\"|\"plan\", \"apply\", \"show\", \"validate\"|"
+
+mutate "dispatch: a --fix or --write flag is mutating" "$D" \
+  "s|\"--fix\", \"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+
+mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/filter/regex.zig" \
+  "s|if \(loops and nullable\(atom\)\) return error\.InvalidPattern;|if (loops and false) return error.InvalidPattern;|"
+
+mutate "regex: the budget is shared across calls" "src/worker/filter/regex.zig" \
+  "s|defer shared\.used = start_used \+ steps;|defer shared.used = start_used;|"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."
