@@ -323,8 +323,8 @@ mutate "dispatch: state-changing kubectl commands are mutating" "$D" \
 mutate "logs: output of one JSON value per line passes through" "$LG" \
   "s|    if \(try longtail\.parsesAsJson\(arena, text\)\) return null;\n||"
 
-mutate "logs: logs whose first line is a JSON object pass through" "$LG" \
-  "s|    if \(firstLineIsJsonObject\(text\)\) return null;\n||"
+mutate "logs: logs with a JSON object on any line pass through" "$LG" \
+  "s|    if \(anyLineIsJsonObject\(text\)\) return null;\n||"
 
 mutate "logs: error words are filed as errors, not dropped" "$LG" \
   "s|\"error\",\\s+\"fatal\"|\"fatal\"|"
@@ -414,13 +414,22 @@ mutate "trim: a capped reply behind a pipeline cut runs no filter" "$T" \
   "s|if \(capped and sel\.cut != null\) null else ||"
 
 mutate "listing: a find, ls or tree diagnostic keeps the listing whole" "src/worker/filter/listing.zig" \
-  "s|inline for \(\.\{ \x22find: \x22, \x22ls: \x22, \x22tree: \x22 \}\)|inline for (.{})|"
+  "s|if \(isToolDiagnostic\(line\)\) return null;||"
+
+mutate "listing: a path-qualified GNU diagnostic keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|std\.fs\.path\.basename\(head\)|head|"
+
+mutate "listing: tree's inline error keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|    if \(std\.mem\.indexOf\(u8, t, \x22\[error opening dir\]\x22\) != null\) return true;\n||"
 
 mutate "container: a build error behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
-  "s|guard\.hasErrorSignal\(body\) or ||"
+  "s|if \(body\.ptr != line\.ptr and stepBodyFailed\(body\)\) return null;||"
+
+mutate "container: a shell not-found diagnostic in a step leaves compose build alone" "src/worker/filter/container.zig" \
+  "s|\x22not found\x22, ||"
 
 mutate "container: npm ERR! behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
-  "s| or std\.mem\.indexOf\(u8, body, \x22ERR!\x22\) != null||"
+  "s|, \x22ERR!\x22 \}| }|"
 
 mutate "gh: a markdown fence closes only on a run at least as long" "src/worker/filter/gh.zig" \
   "s|f\.len >= len and ||"
@@ -433,6 +442,24 @@ mutate "logs: a Go frame with an error word stays in its trace" "src/worker/filt
 
 mutate "logs: prefixed JSON records are structured logs" "src/worker/filter/logs.zig" \
   "s|stripPrefixes\(std\.mem\.trim\(u8, l, \x22 \\\\t\\\\r\x22\)\)|(std.mem.trim(u8, l, \x22 \\\\t\\\\r\x22))|"
+
+mutate "logs: a Go frame needs a qualified symbol, so an ERROR(...) line is an error" "src/worker/filter/logs.zig" \
+  "s|\(std\.mem\.indexOfScalar\(u8, sym, '\.'\) != null or |(true or |"
+
+mutate "logs: a Go frame without an offset stays in its trace" "src/worker/filter/logs.zig" \
+  "s|            if \(hex\.len > 0\) \{|            if (true) {|"
+
+mutate "logs: a prefixed line that reads as an error is never blank" "src/worker/filter/logs.zig" \
+  "s|    return classify\(line\) != \.error_line;|    return true;|"
+
+mutate "logs: blank and prefix-only lines do not count toward the minimum" "src/worker/filter/logs.zig" \
+  "s|    if \(total < min_lines\) return null;\n||"
+
+mutate "gh: a fence behind a blockquote marker is still a fence" "src/worker/filter/gh.zig" \
+  "s| or line\[i\] == '>'\)|)|"
+
+mutate "dispatch: gh pr diff --patch is not filtered" "$D" \
+  "s|\x22name-only\x22, \x22color\x22, \x22patch\x22|\x22name-only\x22, \x22color\x22|"
 
 if [ "$fail" -ne 0 ]; then
   echo
