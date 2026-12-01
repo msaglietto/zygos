@@ -49,7 +49,7 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     // Structured logs (one JSON object per line) are data: folding them would
     // hand back text no parser reads.
     if (try longtail.parsesAsJson(arena, text)) return null;
-    if (firstLineIsJsonObject(text)) return null;
+    if (anyLineIsJsonObject(text)) return null;
 
     var errors: Groups = .empty;
     var warnings: Groups = .empty;
@@ -101,6 +101,9 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
         }
     }
 
+    // Blank and prefix-only lines were not counted: the minimum is of real lines.
+    if (total < min_lines) return null;
+
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "Log summary: {d} lines, {d} errors ({d} unique), {d} warnings ({d} unique), {d} other", .{
         total, n_errors, errors.count(), n_warnings, warnings.count(), n_other,
@@ -146,14 +149,14 @@ fn moreFrequent(groups: []const Group, a: usize, b: usize) bool {
     return a < b;
 }
 
-/// The first non-blank line, read through the compose, kubectl and timestamp
-/// prefixes, opens a JSON object: `api-1  | {"level":50,...}` is structured.
-fn firstLineIsJsonObject(text: []const u8) bool {
+/// Some line, read through the compose, kubectl and timestamp prefixes, is a
+/// JSON object: `worker-1  | {"level":50,...}` is a structured record, even
+/// when another service's plain-text lines come first.
+fn anyLineIsJsonObject(text: []const u8) bool {
     var it = guard.lines(text);
     while (it.next()) |l| {
         const t = std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, l, " \t\r")), " \t\r");
-        if (t.len == 0) continue;
-        return t[0] == '{';
+        if (t.len > 1 and t[0] == '{' and t[t.len - 1] == '}') return true;
     }
     return false;
 }
@@ -161,8 +164,11 @@ fn firstLineIsJsonObject(text: []const u8) bool {
 /// Nothing but whitespace, or nothing after the line prefixes: Go prints a
 /// blank line between `panic:` and `goroutine 1 [running]:`, and compose and
 /// kubectl put their prefix on it.
+/// A line that reads as an error as printed (`migration_0042 | FAILED |`) is
+/// never blank: its text is its body.
 fn isBlankBody(line: []const u8) bool {
-    return std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, line, " \t")), " \t").len == 0;
+    if (std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, line, " \t")), " \t").len != 0) return false;
+    return classify(line) != .error_line;
 }
 
 /// A line shaped like a Go stack frame: `created by ...`, `pkg.f(args)`, or a
@@ -175,15 +181,26 @@ fn goFrameBody(line: []const u8) bool {
     if (line.len == 0) return false;
     if (std.mem.startsWith(u8, line, "created by ")) return true;
     if (line[0] == '\t' or line[0] == ' ') {
-        // `\t/app/main.go:42 +0x1a`
-        const t = std.mem.trim(u8, line, " \t");
-        const at = std.mem.indexOf(u8, t, " +0x") orelse return false;
-        var d = at;
+        // `\t/app/main.go:42 +0x1a`, or `\t/app/errors.go:18` on an inlined frame.
+        var t = std.mem.trim(u8, line, " \t");
+        if (std.mem.lastIndexOf(u8, t, " +0x")) |at| {
+            const hex = t[at + 4 ..];
+            if (hex.len > 0) {
+                for (hex) |c| if (!std.ascii.isHex(c)) return false;
+                t = t[0..at];
+            }
+        }
+        if (std.mem.indexOfScalar(u8, t, ' ') != null) return false;
+        var d = t.len;
         while (d > 0 and std.ascii.isDigit(t[d - 1])) d -= 1;
-        return d < at and d > 1 and t[d - 1] == ':';
+        return d < t.len and d > 1 and t[d - 1] == ':';
     }
+    // `main.handler(0xc0)`, `net/http.(*conn).serve.func1()`, `panic({...})`: a
+    // Go-qualified symbol (a `.` before the first `(`) or the bare `panic`.
     const open = std.mem.indexOfScalar(u8, line, '(') orelse return false;
-    return line[line.len - 1] == ')' and std.mem.indexOfScalar(u8, line[0..open], ' ') == null;
+    const sym = line[0..open];
+    return line[line.len - 1] == ')' and std.mem.indexOfScalar(u8, sym, ' ') == null and
+        (std.mem.indexOfScalar(u8, sym, '.') != null or std.mem.eql(u8, sym, "panic"));
 }
 
 const Noted = struct { index: usize, is_new: bool };
@@ -759,5 +776,70 @@ test "S8.8 logs: compose-prefixed JSON records are structured logs and pass thro
     var i: usize = 0;
     while (i < 120) : (i += 1) try b.print(a.allocator(), "api-1  | {{\"level\":30,\"msg\":\"ok\",\"n\":{d}}}\n", .{i});
     try b.appendSlice(a.allocator(), "api-1  | {\"level\":50,\"msg\":\"connection reset by peer\"}\n");
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a JSON record interleaved after a plain first line passes the log through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), "api-1  | server started\n");
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "api-1  | INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "worker-1  | {\"level\":50,\"msg\":\"connection reset by peer\"}\n");
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a call-shaped error line after a repeated Go panic is an error, not a frame" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    var k: usize = 0;
+    while (k < 2) : (k += 1) try b.appendSlice(a.allocator(), "panic: boom\n\ngoroutine 1 [running]:\nmain.handler(0xc000010000)\n\t/app/main.go:42 +0x1a\n");
+    try b.appendSlice(a.allocator(), "ERROR(database connection refused)\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "3 errors (2 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "ERROR(database connection refused)") != null);
+    try testing.expect(!goFrameBody("ERROR(database connection refused)"));
+    try testing.expect(goFrameBody("net/http.(*conn).serve.func1()"));
+    try testing.expect(goFrameBody("panic({0x6b5f40?, 0x9c2b10?})"));
+}
+
+test "S8.8 logs: an inlined Go frame without an offset stays in its trace" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "panic: bad request\n\ngoroutine 1 [running]:\nmain.checkError(...)\n\t/app/errors.go:18\n" ++
+        "main.handler(0xc000128000)\n\t/app/main.go:42 +0x1a\nmain.main()\n\t/app/main.go:10 +0x25\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/app/main.go:42") != null);
+}
+
+test "S8.8 logs: a prefixed line whose body is blank but whose text says FAILED is counted" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "migration_0042 | FAILED |\n");
+    while (i < 125) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "migration_0042 | FAILED |") != null);
+}
+
+test "S8.8 logs: blank and prefix-only lines do not count toward the 100-line minimum" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "api-1  | INFO tick {d} heartbeat ok and quiet\napi-1  | \n", .{i});
     try testing.expect((try run(a.allocator(), b.items)) == null);
 }
