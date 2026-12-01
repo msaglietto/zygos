@@ -303,7 +303,7 @@ mutate "dispatch: gh --json and friends bypass the filter" "$D" \
   "s|const gh_json_flags = \.\{ \"json\", |const gh_json_flags = .{ |"
 
 mutate "dispatch: docker ps --format and -q bypass the filter" "$D" \
-  "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\" \}, \"q\"\)\) return null;\n        return \.\{ \.family = \.docker, \.filter = &container\.dockerPs \};|return .{ .family = .docker, .filter = &container.dockerPs };|"
+  "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\", \"size\" \}, \"qs\"\)\) return null;\n        return .{ .family = .docker, .filter = &container.dockerPs };|return .{ .family = .docker, .filter = &container.dockerPs };|"
 
 mutate "dispatch: kubectl get -o and -w bypass the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"L\"|"
@@ -341,20 +341,17 @@ mutate "container: a pod that is Running but not ready is listed as an issue" "$
 mutate "container: a compose build with an error line is left alone" "$CT" \
   "s|    if \(guard\.shouldSkipOrErrored\(text\)\) return null;\n\n    var summary|    if (guard.shouldSkip(text)) return null;\n\n    var summary|"
 
-mutate "gh: the latest row per check wins across watch snapshots" "$GH" \
-  "s|                c\.status = status;\n||"
-
 mutate "gh: a run view drops only the successful job and step lines" "$GH" \
   "s|std\.mem\.startsWith\(u8, t, \"[^\"]*2713[^\"]*\"\)|t.len > 0|"
 
 mutate "logs: a klog error line is an error" "$LG" \
-  "s|    if \(isKlogError\(line\)\) return \.error_line;\n||"
+  "s|    if \(isKlogError\(line\) or isServerErrorAccess\(line\)\) return \.error_line;\n||"
 
 mutate "logs: crash words are errors (denied, segmentation fault)" "$LG" \
   "s|\"denied\", |\"\", |"
 
 mutate "logs: stack frames after an error are kept" "$LG" \
-  "s|        if \(kind != \.error_line and in_trace != null and isContinuation\(line\)\) \{|        if (false) {|"
+  "s|        if \(kind != \.error_line and in_trace != null and isContinuation\(line, go_trace\)\) \{|        if (false) {|"
 
 mutate "logs: a source line number after a colon is not normalised" "$LG" \
   "s| and !\(i > 0 and line\[i - 1\] == ':'\)||"
@@ -373,6 +370,33 @@ mutate "dispatch: a word-initial # makes the pipe a comment, not a cut" "$D" \
 
 mutate "dispatch: kubectl get -L adds columns and bypasses the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"ow\"|"
+
+mutate "logs: an access-log 5xx is an error" "$LG" \
+  "s| or isServerErrorAccess\(line\)||"
+
+mutate "logs: line prefixes are read through when classifying" "$LG" \
+  "s|const stripped = classifyBody\(stripPrefixes\(line\)\);|const stripped = Kind.other;|"
+
+mutate "logs: line prefixes are read through when following a trace" "$LG" \
+  "s| or continuationBody\(stripPrefixes\(line\), go_trace\)||"
+
+mutate "logs: Go frames continue a trace after a goroutine line" "$LG" \
+  "s|    if \(!go_trace\) return false;\n||"
+
+mutate "logs: a summary with more lines than the log is not returned" "$LG" \
+  "s|    if \(guard\.countLines\(out\.items\) > guard\.countLines\(text\)\) return null;\n||"
+
+mutate "container: a container still starting its health check survives the row cap" "$CT" \
+  "s| or\n        std\.ascii\.indexOfIgnoreCase\(status, \"health: starting\"\) != null;|;|"
+
+mutate "dispatch: a kubectl bypass flag before the resource is seen" "$D" \
+  "s|hasBypassFlag\(after_get, |hasBypassFlag(it, |"
+
+mutate "dispatch: a compose bypass flag before the verb is seen" "$D" \
+  "s|hasBypassFlag\(all_args, \&\.\{ \"quiet\", \"print\", \"progress\" \}, \"\"\)|hasBypassFlag(it, \&.{ \"quiet\", \"print\", \"progress\" }, \"\")|"
+
+mutate "dispatch: docker images --digests bypasses the filter" "$D" \
+  "s|\"no-trunc\", \"digests\" \}|\"no-trunc\" }|"
 
 if [ "$fail" -ne 0 ]; then
   echo
