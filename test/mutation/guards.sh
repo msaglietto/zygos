@@ -221,7 +221,7 @@ mutate "longtail: output that parses as JSON passes through" "$LT" \
   "s|    if \(try parsesAsJson\(arena, seen\)\) return null;\n||"
 
 mutate "longtail: the guards judge ANSI-stripped text" "$LT" \
-  "s|const seen = if \(entry\.strip_ansi\) try stripAnsi\(arena, text\) else text;|const seen = text;|"
+  "s|const seen = try stripAnsi\(arena, text\);|const seen = text;|"
 
 mutate "longtail: argv[0] must be exactly a tool word" "$LT" \
   "s|hasTool\(&e, word\) and ||"
@@ -237,6 +237,15 @@ mutate "dispatch: terraform verbs are mutating unless allow-listed" "$D" \
 
 mutate "dispatch: a --fix or --write flag is mutating" "$D" \
   "s|\"--fix\", \"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+
+mutate "dispatch: a quoted mutating flag is decoded before the compare" "$D" \
+  "s|const t = decodeWord\(&buf, raw\) orelse return true;\n            if \(inList\(t, &\.\{ \"--fix\"|const t = if (decodeWord(\&buf, raw) != null) raw else raw;\n            if (inList(t, \&.{ \"--fix\"|"
+
+mutate "dispatch: a glob in argv[0] never routes to the table" "$D" \
+  "s|    if \(std\.mem\.indexOfAny\(u8, head, \"\*\?\[\{~\"\) != null\) return null;\n||"
+
+mutate "longtail: brew install collapses only the up-to-date case" "$LT" \
+  "s|return if \(std\.mem\.eql\(u8, entry\.name, \"brew-install\"\)\) \"up-to-date\" else null;|return null;|"
 
 mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/filter/regex.zig" \
   "s|if \(loops and nullable\(atom\)\) return error\.InvalidPattern;|if (loops and false) return error.InvalidPattern;|"
