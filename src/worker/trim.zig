@@ -2873,3 +2873,20 @@ test "S8.8: docker compose up clears the cache and a repeated docker ps is dedup
     const after = try seamCall(h, arena, env, "bash", "zygos::tools::bash", input);
     try testing.expect(std.mem.indexOf(u8, after, "unchanged") == null);
 }
+
+test "S8.8: a find piped to head keeps its diagnostic line" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 300) : (i += 1) try b.print(arena, "./src/file{d}.zig\n", .{i});
+    try b.appendSlice(arena, "find: /nope: No such file or directory\n");
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"find . /nope 2>&1 | head -400\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "find: /nope: No such file or directory") != null);
+}
