@@ -71,6 +71,27 @@ pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
     return longTailMutates(exe, &argv);
 }
 
+/// Whether a raw word, with its quotes and backslashes dropped, contains the
+/// text of a mutating flag (`--wr\ite` still spells `--write`).
+fn hasMutatingFlagText(raw: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (raw) |c| {
+        if (c == '\\' or c == '\'' or c == '"') continue;
+        if (n == buf.len) return true;
+        buf[n] = c;
+        n += 1;
+    }
+    return hasFlagSubstring(buf[0..n]);
+}
+
+fn hasFlagSubstring(raw: []const u8) bool {
+    inline for (.{ "--fix", "--write", "--apply", "--unsafe" }) |f| {
+        if (std.mem.indexOf(u8, raw, f) != null) return true;
+    }
+    return false;
+}
+
 /// State-changing commands the long-tail table covers (S8.7). A mutating
 /// command is never served from the dedup cache and clears it. Safe
 /// direction: a table tool is mutating unless it is known read-only, or its
@@ -81,10 +102,16 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
         var scan = argv.*;
         var buf: [256]u8 = undefined;
         while (scan.next()) |raw| {
-            // The shell hands the program the unquoted word; one that cannot
-            // be decoded counts as mutating.
-            const t = decodeWord(&buf, raw) orelse return true;
-            if (inList(t, &.{ "--fix", "--write", "--apply", "--apply-unsafe", "--unsafe" })) return true;
+            // The shell hands the program the unquoted word. One that cannot
+            // be decoded (an escape) or may expand (`$`) is mutating only if
+            // its raw text could spell a mutating flag.
+            const decoded = decodeWord(&buf, raw);
+            if (decoded == null or std.mem.indexOfScalar(u8, raw, '$') != null) {
+                if (hasMutatingFlagText(raw)) return true;
+            }
+            const t = decoded orelse continue;
+            if (inList(t, &.{ "--write", "--apply", "--apply-unsafe", "--unsafe" }) or std.mem.startsWith(u8, t, "--fix")) return true;
+            if (std.mem.eql(u8, exe, "markdownlint") and std.mem.eql(u8, t, "-f")) return true;
         }
     }
     // Read-only whatever the arguments.
@@ -1292,6 +1319,21 @@ test "S8.7: a quoted mutating flag is still mutating" {
     try testing.expect(isMutating("bash", "biome check '--write' ."));
     try testing.expect(isMutating("bash", "biome check \"--write\" ."));
     try testing.expect(isMutating("bash", "biome check --wr\\ite ."));
+}
+
+test "S8.7: an undecodable argument is not a mutating flag by itself" {
+    try testing.expect(!isMutating("bash", "rg \"fn foo\\(\" src"));
+    try testing.expect(!isMutating("bash", "grep -rn \"a\\.b\" src"));
+    try testing.expect(!isMutating("bash", "cat my\\ file.txt"));
+    try testing.expect(!isMutating("bash", "find . -name \\*.zig"));
+    try testing.expect(isMutating("bash", "biome check ${BIOME_FLAGS:---write} ."));
+}
+
+test "S8.7: --fix-* flags and markdownlint -f are mutating" {
+    try testing.expect(isMutating("bash", "oxlint --fix-suggestions src"));
+    try testing.expect(isMutating("bash", "oxlint --fix-dangerously src"));
+    try testing.expect(isMutating("bash", "markdownlint -f ."));
+    try testing.expect(!isMutating("bash", "markdownlint ."));
 }
 
 test "S8.7: a glob in argv[0] never routes to the table" {
