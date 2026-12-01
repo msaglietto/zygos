@@ -452,13 +452,15 @@ pub const TrimWorker = struct {
         // bash output is cut at `output_cap`: a payload that long is a prefix,
         // so a treatment that claims completeness (read-mode line ranges,
         // lockfile counts, per-file match counts) would lie. Plain trim only.
+        // A pipeline cut (`| head -N`) over a capped reply: the last line may be
+        // partial and would be counted as an entry, so no filter runs.
         const capped = call.harness_bash and raw.len >= tools_ops.output_cap;
         // The long-tail table (S8.7) rewrites or replaces whole outputs, so it
         // runs only when the harness shell vouches the command exited 0: a
         // failing command must never read as "ok (already installed)" or as an
         // empty-output success, and a capped prefix is not the whole output.
         const selection: ?dispatch.Selection = if (call.selection) |sel|
-            (if (sel.family.needsCleanWholeOutput() and (capped or !(call.harness_bash and call.exit_zero))) null else if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
+            (if (capped and sel.cut != null) null else if (sel.family.needsCleanWholeOutput() and (capped or !(call.harness_bash and call.exit_zero))) null else if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
         else
             null;
         const read_mode = call.read_mode and !capped;
@@ -2889,4 +2891,21 @@ test "S8.8: a find piped to head keeps its diagnostic line" {
     try b.appendSlice(arena, "find: /nope: No such file or directory\n");
     const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"find . /nope 2>&1 | head -400\"}");
     try testing.expect(std.mem.indexOf(u8, got, "find: /nope: No such file or directory") != null);
+}
+
+test "S8.8: a capped bash reply behind a head cut is not read as a whole listing" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (b.items.len < tools_ops.output_cap) : (i += 1) try b.print(arena, "./src/some/deeply/nested/directory/file{d}.zig\n", .{i});
+    try b.appendSlice(arena, "./src/some/deeply/nes");
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"find . | head -100000\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by") == null);
 }
