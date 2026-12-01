@@ -208,37 +208,64 @@ pub fn list(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]co
 pub fn markdownBody(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}![]const u8 {
     if (body.len == 0) return "";
     var result: std.ArrayList(u8) = .empty;
-    var rest = body;
-    while (true) {
-        const tick = std.mem.indexOf(u8, rest, "```");
-        const tilde = std.mem.indexOf(u8, rest, "~~~");
-        const start: usize, const fence: []const u8 = blk: {
-            if (tick) |t| {
-                if (tilde) |d| {
-                    if (d < t) break :blk .{ d, "~~~" };
-                }
-                break :blk .{ t, "```" };
+    // Start of the prose not yet filtered, and of the open fence, if any.
+    var seg_start: usize = 0;
+    var open: ?struct { start: usize, ch: u8, len: usize } = null;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.indexOfScalarPos(u8, body, pos, '\n');
+        const end = if (nl) |n| n + 1 else body.len;
+        const line = body[pos..end];
+        if (open) |o| {
+            if (isFenceClose(line, o.ch, o.len)) {
+                try result.appendSlice(arena, body[o.start..end]);
+                open = null;
+                seg_start = end;
             }
-            if (tilde) |d| break :blk .{ d, "~~~" };
-            try result.appendSlice(arena, try markdownSegment(arena, rest));
-            break;
-        };
-        try result.appendSlice(arena, try markdownSegment(arena, rest[0..start]));
-        const after_open = start + fence.len;
-        const code_start = if (std.mem.indexOfScalar(u8, rest[after_open..], '\n')) |p| after_open + p + 1 else rest.len;
-        const close = std.mem.indexOf(u8, rest[code_start..], fence);
-        if (close) |c| {
-            const end = code_start + c + fence.len;
-            const after_close = if (std.mem.indexOfScalar(u8, rest[end..], '\n')) |p| end + p + 1 else rest.len;
-            try result.appendSlice(arena, rest[start..after_close]);
-            rest = rest[after_close..];
-        } else {
-            // An unclosed fence: everything after it is code.
-            try result.appendSlice(arena, rest[start..]);
-            break;
+        } else if (fenceOpen(line)) |f| {
+            try result.appendSlice(arena, try markdownSegment(arena, body[seg_start..pos]));
+            open = .{ .start = pos, .ch = f.ch, .len = f.len };
         }
+        pos = end;
+    }
+    // An unclosed fence: everything after it is code.
+    if (open) |o| {
+        try result.appendSlice(arena, body[o.start..]);
+    } else {
+        try result.appendSlice(arena, try markdownSegment(arena, body[seg_start..]));
     }
     return std.mem.trim(u8, result.items, " \t\r\n");
+}
+
+const Fence = struct { ch: u8, len: usize };
+
+/// A line opening a fenced block: up to three spaces, then three or more
+/// backticks or tildes (a backtick fence's info string has no backtick).
+fn fenceOpen(line: []const u8) ?Fence {
+    const f = fenceRun(line) orelse return null;
+    if (f.ch == '`' and std.mem.indexOfScalar(u8, line[f.after..], '`') != null) return null;
+    return .{ .ch = f.ch, .len = f.len };
+}
+
+/// A line closing a fence of `ch` and `len`: up to three spaces, a run of the
+/// same char at least as long, then only whitespace.
+fn isFenceClose(line: []const u8, ch: u8, len: usize) bool {
+    const f = fenceRun(line) orelse return false;
+    return f.ch == ch and f.len >= len and std.mem.trim(u8, line[f.after..], " \t\r\n").len == 0;
+}
+
+const FenceRun = struct { ch: u8, len: usize, after: usize };
+
+fn fenceRun(line: []const u8) ?FenceRun {
+    var i: usize = 0;
+    while (i < line.len and i < 4 and line[i] == ' ') i += 1;
+    if (i > 3 or i >= line.len) return null;
+    const ch = line[i];
+    if (ch != '`' and ch != '~') return null;
+    var j = i;
+    while (j < line.len and line[j] == ch) j += 1;
+    if (j - i < 3) return null;
+    return .{ .ch = ch, .len = j - i, .after = j };
 }
 
 fn markdownSegment(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
@@ -458,6 +485,22 @@ test "S8.8 markdown body: an unclosed fence keeps everything after it" {
     defer a.deinit();
     const got = try markdownBody(arenaFor(&a), "intro\n```\ncode\n---\n<!-- keep -->\n");
     try testing.expectEqualStrings("intro\n```\ncode\n---\n<!-- keep -->", got);
+}
+
+test "S8.8 markdown body: a fence marker inside a code line does not close the block" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const got = try markdownBody(arenaFor(&a), "intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n<!-- drop -->\nend\n");
+    try testing.expectEqualStrings("intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n\nend", got);
+}
+
+test "S8.8 markdown body: a four-backtick fence closes only on four or more" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const got = try markdownBody(arenaFor(&a), "````md\n```sh\n<!-- example -->\n```\n````\n<!-- drop -->\nafter\n");
+    try testing.expect(std.mem.indexOf(u8, got, "<!-- example -->") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "<!-- drop -->") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "after") != null);
 }
 
 const pr_list =
