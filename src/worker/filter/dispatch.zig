@@ -937,7 +937,7 @@ fn ghRoute(cmd: []const u8) ?Selection {
         }
     } else if (eq(u8, group, "run")) {
         if (eq(u8, verb, "view")) {
-            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "log", "log-failed" }), "qtw")) return null;
+            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "log", "log-failed", "verbose" }), "qtwv")) return null;
             return .{ .family = .gh, .filter = &gh.runView };
         }
         if (eq(u8, verb, "list")) {
@@ -969,7 +969,7 @@ fn dockerRoute(cmd: []const u8, standalone_compose: bool) ?Selection {
     const eq = std.mem.eql;
     if (compose) {
         if (eq(u8, verb, "ps")) {
-            if (hasBypassFlag(all_args, &.{ "format", "quiet", "services", "json" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
+            if (hasBypassFlag(all_args, &.{ "format", "quiet", "services", "json", "no-trunc" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
             return .{ .family = .docker, .filter = &container.composePs };
         }
         if (eq(u8, verb, "logs")) {
@@ -1017,6 +1017,8 @@ const kubectl_value_flags = [_][]const u8{
 fn kubectlRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
     _ = it.next();
+    // Flags before the verb count too: `kubectl -owide get pods`.
+    const all_args = it;
     const verb = nextPositional(&it, &kubectl_value_flags) orelse return null;
     const eq = std.mem.eql;
     if (eq(u8, verb, "logs")) {
@@ -1024,12 +1026,11 @@ fn kubectlRoute(cmd: []const u8) ?Selection {
         return .{ .family = .kubectl, .filter = &logs.run };
     }
     if (!eq(u8, verb, "get")) return null;
-    // Every argument after `get`, including those before the resource:
-    // `kubectl get -owide pods` puts the flag where `nextPositional` skips it.
-    const after_get = it;
+    // `all_args` covers every argument after `kubectl`: `nextPositional` skips
+    // a flag before the verb or the resource, and `-owide` there changes the table.
     const resource = nextPositional(&it, &kubectl_value_flags) orelse return null;
     // `-o` (any format), `-w`/`--watch`, label and kind columns change the table.
-    if (hasBypassFlag(after_get, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
+    if (hasBypassFlag(all_args, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
     if (inList(resource, &.{ "pods", "pod", "po" })) return .{ .family = .kubectl, .filter = &container.kubectlPods };
     if (inList(resource, &.{ "services", "service", "svc" })) return .{ .family = .kubectl, .filter = &container.kubectlServices };
     return null;
@@ -1957,6 +1958,8 @@ test "S8.8: gh bypass flags and untouched subcommands select nothing" {
         "gh issue view 7 --comments",
         "gh run view 123 --log",
         "gh run view 123 --log-failed",
+        "gh run view 123 --verbose",
+        "gh run view 123 -v",
         "gh run list -q '.[0]'",
         "gh pr diff 42 --name-only",
         "gh pr merge 42 --squash",
@@ -2012,6 +2015,7 @@ test "S8.8: docker bypass flags and untouched subcommands select nothing" {
         "docker logs --follow api",
         "docker compose ps -q",
         "docker compose ps --format json",
+        "docker compose ps --no-trunc",
         "docker compose logs -f",
         "docker compose build --quiet",
         "docker compose build --progress plain",
@@ -2059,6 +2063,10 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl get pods --no-headers",
         "kubectl get pods -L app",
         "kubectl get -owide pods",
+        "kubectl -owide get pods",
+        "kubectl --output=wide get pods",
+        "kubectl -Lapp get pods",
+        "kubectl --show-labels get pods",
         "kubectl get --output=wide pods",
         "kubectl get -L app pods",
         "kubectl get -w pods",
@@ -2075,6 +2083,11 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl exec web-1 -- ls",
         "kubectl",
     }) |c| try testing.expect(select("bash", c) == null);
+}
+
+test "S8.8: kubectl flags before the verb that are not bypasses still select" {
+    try testing.expect(select("bash", "kubectl -n x get pods") != null);
+    try testing.expect(select("bash", "kubectl --context prod get pods") != null);
 }
 
 test "S8.8: the new families have a 30 second TTL and need a clean whole output" {
