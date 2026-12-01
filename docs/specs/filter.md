@@ -617,8 +617,8 @@ every line and every pattern, so lines times patterns cannot multiply.
 `select` consults the table last, after git, test runners, listings, build and
 lint, search and reads, so Zygos's own filters keep precedence. The command is
 the same normalised one the other families see (a leading `cd DIR &&` and a
-trailing `2>&1` removed; a pipeline, a second command, a redirect or a
-non-literal `argv[0]` is never selected), with `argv[0]` reduced to its
+trailing `2>&1` removed; a pipeline (but for the S8.8 cut forms), a second
+command, a redirect or a non-literal `argv[0]` is never selected), with `argv[0]` reduced to its
 basename so `/opt/homebrew/bin/brew install` matches `^brew\s+install`. Only
 the tool itself routes: the basename must be exactly one of the entry's tool
 words (generated from `match_command`; `make.sh`, `stat.py` and `jq-wrapper`
@@ -708,6 +708,279 @@ long-tail mutating list and the `du` precedence each have a mutant.
 
 The filter probe (`test/probe/filter`) runs `df -h` and `ps aux` through the
 seam with the harness function id.
+
+---
+
+## S8.8 — gh, containers, kubectl, pipes
+
+Item 3 of the rtk parity milestone. Source: rtk (https://github.com/rtk-ai/rtk)
+commit `1c6fe07c82acff1ef703fc9b750a91776583c5e3`, `src/cmds/git/gh_cmd.rs`,
+`src/cmds/cloud/container.rs` and `src/cmds/system/log_cmd.rs` (Apache-2.0;
+attribution in `THIRD_PARTY_NOTICES.md` and the file headers). Nothing from
+rtk's `engine/` or `proxy/` (BUSL-1.1) was read or used.
+
+| File | Role |
+|---|---|
+| `src/worker/filter/gh.zig` | `gh pr checks`, `run view`, `pr view` / `issue view`, `pr list` / `issue list` / `run list`; the markdown body filter. |
+| `src/worker/filter/container.zig` | `docker ps`, `docker images`, `docker compose ps`, `docker compose build`; `kubectl get pods`, `kubectl get svc`. |
+| `src/worker/filter/logs.zig` | The log summary for `docker logs`, `docker compose logs`, `kubectl logs`. |
+| `src/worker/filter/dispatch.zig` | Routing, `isMutating`, the cut-pipeline allowlist, `run`. |
+
+### What rtk does that Zygos does not
+
+rtk **rewrites** these commands before running them: it adds `--json`,
+`--format`, `-o json`, `--tail 100` and parses the structured result. Zygos
+post-filters the output the model's own command produced and never changes the
+command (the model must be able to rely on `gh`, `docker` and `kubectl` doing
+what it typed). So each filter parses the **default, non-TTY output**:
+
+- `gh` prints tab-separated rows for the list commands and for `pr checks`,
+  and `key:<TAB>value` header lines, a line holding `--`, then the body for the
+  view commands, when stdout is not a terminal (always, for an agent).
+- `docker` and `kubectl` print column tables. The header row fixes where each
+  column starts (columns are two or more spaces apart in the header); every row
+  must line up with those offsets and a table that does not is left alone.
+  Columns are found by name, so extra ones (`-A`'s `NAMESPACE`)
+  are fine and a missing required one means "not this table".
+
+What therefore differs from rtk, by design: no `--tail 100` on logs, no
+`-o json` on `get`, no compact `gh pr list` / `pr view` / `issue list` /
+`run list` / `pr status` / `repo view` from JSON (list and view keep gh's own
+columns and only lose noise), no `pr create` / `pr comment` / `pr edit` /
+`pr merge` confirmation rewriting, no `docker ps -a` running/stopped split, no
+`docker images` size total (sizes are not additive: layers are shared), no
+service port mapping `80→8080` in `kubectl get svc` (the default table has no
+target port). `docker build`, `pull`, `run`, `exec`, `kubectl describe`,
+`apply` and every other resource are left alone, as in rtk.
+
+### Where a filter runs, and where it does not
+
+The S8.8 families (`gh`, `docker`, `kubectl`) summarise a whole command's
+output, so the seam applies them only when the reply is the harness shell's
+envelope (`function_id` `zygos::tools::bash`), its `exit_code` is the integer 0
+**and** the output was not cut at the output cap (`Family.needsCleanWholeOutput`).
+A failing command, a missing status, bare text, an MCP tool that calls itself
+`bash` and a capped prefix all go to the generic trim as the command wrote
+them. `gh pr checks` exits 1 when a check failed and 8 while one is pending, so
+only an all-green table is ever summarised.
+
+Only the tool itself routes: the executable is `gh`, `docker`, `docker-compose`
+or `kubectl`, bare or as an absolute path under a system or package-manager
+prefix (the S8.7 rule). `./gh`, `bin/docker` and `~/bin/kubectl` are the user's
+programs.
+
+Every filter returns null (output untouched) for text it does not recognise,
+and is subject to S8.3: under 80 bytes passes through, the result is taken only
+when strictly smaller (`keepIfSmaller`), and it ends in a marker
+`[... zygos NAME: N lines in, M out ...]`.
+
+### gh
+
+| Command | Filter | Bypass (output untouched) |
+|---|---|---|
+| `gh pr checks` | rtk's `format_pr_checks`: every row is one check (`--watch` bypasses, so there are no snapshots to fold, and two checks sharing a name and link stay two), then counts (`Passed`, `Failed`, `Pending`, `Cancelled`, `Skipped/other`) and the failed and cancelled rows by name. A line that is not a tab row makes the whole output "not understood". | `--json`, `--jq`/`-q`, `--template`/`-t`, `--web`/`-w`, `--watch`, `--required` |
+| `gh run view` | drops the successful job and step lines (those opening with `✓`) after `JOBS`; keeps the header, failed and cancelled jobs with their steps, annotations and hints | the above plus `--log`, `--log-failed`, `--verbose`/`-v` |
+| `gh pr view`, `gh issue view` | keeps the header lines with a value, drops the empty ones; the body goes through rtk's `filter_markdown_body` (HTML comments, badge lines, image-only lines and horizontal rules removed, blank runs collapsed, fenced code untouched: a fence opens after any indent and `>` quote markers (a fence inside a list item or a blockquote is still code; over-protecting only keeps more), with three or more backticks or tildes, and closes only on a line of the same character at least as long, so a fence marker inside a code line or a three-backtick example inside a four-backtick block does not end it; a `---` directly under a text line is a setext heading and stays) | the above plus `--comments`/`-c` |
+| `gh pr diff` | the existing git diff filter | the above plus `--name-only`, `--color`, `--patch` (format-patch headers the diff filter would drop) |
+| `gh pr list`, `gh issue list`, `gh run list` | fields over 120 bytes are cut with `...`; **no row is dropped** | the JSON flags |
+
+Deviations from rtk: `run view` keeps everything that is not a successful line
+(rtk keeps only failure lines and `Status:` / `Conclusion:` headers, which
+`gh` does not print; an exit-0 `gh run view` of a failed run is normal, and its
+`ANNOTATIONS` carry the reason). Lists are not row-capped: they are bounded by
+gh's own `-L` and dropping a `failure` row would hide it. `pr merge` and `api`
+pass through.
+
+### docker
+
+| Command | Shape | Bypass |
+|---|---|---|
+| `docker ps`, `docker container ls` | `[docker] N containers:` then `  id name (image-last-segment) status [host ports]`; COMMAND and CREATED dropped; more than three ports become `a, b, … +N` | `--format`, `-q`/`--quiet`, `--no-trunc`, `-s`/`--size` |
+| `docker images`, `docker image ls` | the classic table (Docker 28 and earlier, or an `imagesFormat` table config): `[docker] N images` then `  repo:tag [size]` (`id=IMAGE_ID` added when the repository or tag is `<none>`), first 50, then `… +N more not shown`. Docker 29's default tree view (`IMAGE` / `ID` / `DISK USAGE` / `CONTENT SIZE`) is not recognised and gets the generic trim | `--format`, `-q`/`--quiet`, `--no-trunc`, `--digests` |
+| `docker compose ps`, `docker-compose ps` | `[compose] N services:` then `  name (image) status [ports]` | `--format`, `-q`, `--services`, `--json`, `--no-trunc` (a long flag anywhere after `compose`) |
+| `docker compose build` | rtk's `format_compose_build`: the `[+] Building ... FINISHED` line (or the first `Building` line), `Services:` from `[svc N/M]` tags, `Steps:`; plain-progress (`#N ...`) output is counted by step id. Lines with `warn` are kept verbatim (10, then a count). Any error signal in the output leaves it alone. A BuildKit step body (after `#N ` and an optional `0.518 `) is checked by a wide, case-insensitive word list (`error`, `fail`, `fatal`, `panic`, `not found`, `denied`, `cannot`, `unable to`, `ERR!`), so `#8 0.518 npm error code ERESOLVE` (npm 10+) and `#3 0.518 /bin/sh: curl: not found` never get summarised from an exit-0 `RUN ... \|\| true`. | `--quiet`, `--print`, `--progress` (also before the verb: `docker compose --progress plain build`) |
+| `docker logs`, `docker compose logs` | the log summary below | `-f`/`--follow`, `--json` |
+
+Listings show the first 20 rows; beyond that **every container that is not
+simply `Up`** (exited, restarting, paused, created, unhealthy, `health: starting`) is still shown
+and only the healthy rows are counted away.
+
+### kubectl
+
+`kubectl get pods`: a table of up to 20 rows is already compact and is left
+alone. Longer, it becomes `N pods: A Running, B Pending, ...; K restarts in
+total`, then **every pod that is not Running with all containers ready and
+fewer than 3 restarts** as its own row (Completed and Succeeded are healthy),
+then a count of the pods not listed. `kubectl get svc` over 20 rows becomes
+one line per service (`ns/name Type cluster-ip [ext=...] [ports]`), age
+dropped, none omitted. `kubectl logs` uses the log summary. Bypass: `-o` /
+`--output` (any format), `-w`, `--watch`, `--watch-only`, `--show-labels`,
+`--show-kind`, `--no-headers`, `--template`, `--label-columns`/`-L`, `-f`/`--follow`
+on logs, wherever they stand in the command, including before the verb or the resource
+(`kubectl -owide get pods`, `kubectl get -owide pods`). Other resources (`get deployments`, `get nodes`, `get pod/NAME`, a
+comma list) and other verbs pass through. Global flags with a value
+(`-n NS`, `--context C`) before or after the verb are skipped.
+
+### The log summary
+
+Lossy by design, so it applies only to a log of at least 100 non-blank lines (a blank or prefix-only line does not count)
+that is not JSON (a whole value, one value per line, or any line that is a
+JSON object, also behind a compose, kubectl or timestamp prefix: `api-1  | {"level":50,...}`, even when another service's plain-text lines come first). It normalises timestamps, UUIDs, `0x` values and numbers of four
+or more digits so repeats fold (status codes and other short numbers stay
+distinct, and paths are not normalised: rtk folds those, which would hide which
+file failed) and buckets lines by severity:
+
+- **errors** (`error`, `fatal`, `panic`, `critical`, `alert`, `emerg`,
+  `severe`, `exception`, `traceback`, `fail`, case-insensitive): **every unique
+  line is kept**, in first-seen order, as `[×N] first occurrence`, with no cap. A klog line (`E1130 ...`) is an error, and the keywords include `denied`, `refused`, `unable to`, `cannot`, `killed`, `out of memory`, `segmentation fault`, `core dumped`. The continuation lines after an error (indented lines, `at ...`, `File "..."`, `goroutine N`, `Caused by:`, `... N more`) are kept under its first occurrence, up to 12, then `... N more trace lines not shown`; later occurrences fold with their count. Digits right after a `:` (`handler.go:1042]`) are not normalised, so the same error at two source lines stays two errors.
+  Panics and signals count too (`segmentation violation`, `SIGSEGV`), and so
+  does an access-log line whose request ended in a 5xx
+  (`"POST /api/pay HTTP/1.1" 500 21`). After a `goroutine N [...]:` line the
+  unindented Go frames (a Go-qualified symbol, a `.` before the first `(`, or
+  bare `panic(`: `main.handler(0xc000010000)`, `main.main()`, so `ERROR(database
+  connection refused)` is an error, not a frame), a tab- or space-indented
+  `path:line` location with or without ` +0x..` (Go omits it on inlined
+  frames: `\t/app/errors.go:18`) and
+  `created by ...` lines are trace lines too, even when the frame holds an
+  error word (`panic({...})`, `.../runtime/panic.go:770 +0x132`,
+  `pkg/errors.Wrap(...)`); elsewhere classification comes first. A line that is
+  blank after its prefix (`api-1  | `, `[pod/x/c]`, a bare timestamp) is a blank
+  line, unless the printed line reads as an error (`migration_0042 | FAILED |`): it is not counted and does not end the trace, so the blank line Go
+  prints before `goroutine 1 [running]:` keeps the frames. The `[pod/...]` and
+  timestamp prefixes also match at the end of a line.
+  Lines are classified without the prefixes `docker compose logs` (`api-1  | `),
+  `kubectl logs --prefix` (`[pod/x/c] `) and `-t` / `--timestamps` add, in any
+  combination, so a klog line or a stack frame behind one is still found; the
+  line is shown as printed. A summary with more lines than the log is not
+  returned (the seam's line limit would elide lines the log would have kept).
+  The bucket is wide on purpose: a line wrongly filed as an error is shown, a
+  line wrongly left out is not.
+- **warnings** (`warn`, `notice`, `deprecat`): the 10 most frequent unique
+  lines; the rest are counted (`... N more distinct warnings (M lines) not shown`).
+- **everything else** is counted in the header, never silently dropped
+  (`Log summary: L lines, E errors (U unique), W warnings (V unique), O other`),
+  and the last 5 lines are kept verbatim.
+- Lines are cut at 240 bytes. The marker says the log was summarised, how many
+  lines, and `pass raw:true for the full log`.
+
+rtk caps errors at 10 and keeps no other line; this keeps every error line and
+accounts for the rest.
+
+### curl and make
+
+**curl is not filtered.** rtk leaves `curl` untouched when stdout is not a TTY
+(and when the body looks like JSON or is under 500 bytes), which is always the
+case for an agent. Zygos does not invent a truncation of API bodies.
+
+**make** needs no new entry: rtk's `make.toml` is already in the S8.7 table
+(`^make\b`), applied on exit 0 only, and `make` is `isMutating`. Zygos's own
+families do not claim it.
+
+### Mutating commands and dedup
+
+`Family.gh`, `Family.docker` and `Family.kubectl` have a 30 s dedup TTL.
+`isMutating` uses allow-lists of read-only verbs, so anything unknown clears the
+cache and is never answered "unchanged":
+
+- `gh`: read-only are `pr|issue|run|release|... list|ls|view|status|diff|checks|show|watch`,
+  `search`, `status`; `gh api` is mutating (it can POST).
+- `docker`: read-only are `ps`, `images`, `logs`, `inspect`, `version`, `info`,
+  `top`, `stats`, `history`, `events`, `port`, `diff`, `search`; for the
+  management groups (`container`, `image`, `volume`, `network`, `system`, ...)
+  `ls|list|ps|inspect|history|df|events|info|version|logs|top|stats|port|diff`;
+  for `compose` / `docker-compose` `ps`, `logs`, `config`, `ls`, `top`,
+  `images`, `port`, `version`, `events`. `compose up|down|build|restart`,
+  `run`, `build`, `rm`, `stop`, `exec`, `pull` are mutating.
+- `find` with `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`,
+  `-fprint0`, `-fprintf` or `-fls` is mutating and selects no filter (its
+  output is not a listing, and a repeat must run).
+- `kubectl`: read-only are `get`, `describe`, `logs`, `top`, `version`,
+  `api-resources`, `api-versions`, `explain`, `cluster-info`, `events`, `diff`,
+  `wait`, `rollout status|history`, `config view|get-*|current-context`,
+  `auth can-i|whoami`. `apply`, `delete`, `create`, `patch`, `scale`,
+  `rollout restart|undo`, `exec`, `config use-context` and the rest are mutating.
+
+### Cut pipelines: `X | head -N`, `X | tail -N`
+
+Until S8.8 any pipeline made every family decline: the output was not the named
+command's. An agent writes `grep ... | head -50` constantly, so exactly this
+form is now routed, and nothing else.
+
+**Allowlist.** The command is `PRODUCER | CONSUMER` where
+
+- there is exactly one unquoted `|` (not `||`, not `|&`, no second pipe) and no word-initial `#` outside quotes (a comment would make the pipe text);
+- CONSUMER is `head` or `tail` followed by `-n N`, `-nN` or `-N`, `N` being 1 to
+  6 digits, nothing after it: no file operand, no `-c`, no `-n +N` (which is not
+  a suffix), no `-f`, `-F`, `--follow`, no quote, no `$`, no redirect, no `;` or
+  `&&` after it;
+- PRODUCER, after removing a leading `cd DIR &&` and a trailing `2>&1`, is an
+  ordinary command with no shell metacharacter.
+
+A refused shape is an ordinary unselected pipeline (generic trim only).
+
+**Which producers.** Only filters that judge each line on its own survive a
+cut:
+
+- `grep`, `egrep`, `fgrep`, `rg`, `git grep` (the search family, any of its
+  three shapes);
+- `ls`, `find`, `tree` (the listing filter without the closing-total rule);
+- long-tail entries with no `match_output` short-circuit, no `on_empty`, and
+  no `head_lines`, `tail_lines` or `max_lines` (today `helm` and `ollama run`).
+
+Everything that summarises is refused, because a cut test log, diff or status
+could read as a pass or as the whole: test runners, build and lint tools, git
+diff / show / log / status, `cat` of a lockfile, `du` and `wc` (whose closing
+total `head` removes), `make` and the other table entries with an `on_empty` or
+a cap, `gh`, `docker`, `kubectl` and the log summary.
+
+**Capped reply.** A bash reply cut at the output cap behind a `head`/`tail` pipeline runs no filter: its last line may be partial and would count as an entry. A `find`, `ls` or `tree` diagnostic line (`find: /x: No such file or directory`, also with argv[0] as written, `/usr/bin/find: ...`, `gls: ...`, or tree's inline `[error opening dir]`) leaves the listing unfiltered, so `2>&1 | head` never drops it past the cap.
+
+**Marker.** A filter result on cut input is followed by
+`[... zygos input may have been cut by `head -n N` before this filter saw it;
+its counts describe only the lines it saw ...]`, and the result is taken only if still smaller
+than the input.
+
+**Exit status.** A pipeline's exit status is the consumer's (no `pipefail`), so
+`exit_code` 0 says nothing about the producer. That is why the exit-0 families
+above refuse pipelines, and why only strip-style table entries (which keep every
+diagnostic) are admitted.
+
+### Test contract
+
+1. Each filter: a realistic non-TTY fixture, every bypass, a short or
+   unrecognised input returning null, and a never-bigger case.
+2. Log summary: repeats fold, every unique error survives, short numbers stay
+   distinct, warnings beyond the cap are counted, the last lines are kept,
+   JSON and short logs pass through.
+3. Routing: each routed command, each bypass flag, `./gh`-style paths, other
+   verbs and resources.
+4. Seam: `gh pr checks` summarised on exit 0 and untouched on 1 and 8; `docker
+   logs` summarised on 0 and untouched on 1; no filter for an MCP `bash`, bare
+   text or an envelope without `exit_code`; a repeated `docker ps` is
+   deduplicated and `docker compose up` clears the cache.
+5. `isMutating` for the three tools; TTL.
+6. Pipes: every allowed shape routes with its cut, every refused shape selects
+   nothing, every summarising producer is refused, the cut note is appended and
+   never makes the result larger, a cut `grep` is grouped through the seam and
+   a cut `cargo test` is not summarised.
+
+**Mutation guards** (`test/mutation/guards.sh`): the line-oriented restriction,
+the `du`/`wc` exclusion, the table-entry restriction, the digit check (`tail
+-f`), the head/tail check, the cut note, the exit-0 gate for the new families,
+the gh `--json`, docker `--format` and kubectl `-o` bypasses, the user-path
+refusal, the three mutating lists, the log JSON passthroughs, the error bucket,
+the minimum log size, the attention rows past the cap, the readiness check, the
+compose-build error check (also behind a step prefix), the capped-cut
+selection drop, the listing diagnostic check, the markdown fence close, the
+find-action checks, the prefixed-blank and prefixed-JSON log rules, the run-view success
+filter, the BuildKit step-body words, the any-line JSON check, the Go-qualified frame
+symbol, the offset-less Go frame (a Go frame holding an error word has a mutant too),
+the error-reading prefixed line, the non-blank log minimum, the blockquote fence and the
+`gh pr diff --patch` bypass each have a mutant.
+
+Not verified against live tools: `docker` and `kubectl` tables and `gh`'s
+non-TTY text were written from their documented and observed formats; the
+fixtures are not captured from a running daemon or cluster.
 
 ---
 
