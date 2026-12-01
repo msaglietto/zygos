@@ -262,11 +262,13 @@ grep -qF 'policy[0]: bad verdict' "$TMP/err9.log" || { echo "M45 E2E FAIL leg8a:
 
 # 8b: a rule naming a tool no step is offered refuses after the handshake but
 # before the mission store is written. The MCP server was spawned first.
+# delete_file is offered to no step; read_file/write_file/edit_file are offered
+# to mission steps, so a rule naming one of them is no longer dead.
 cat > "$TMP/zygos-policy-dead.zon" <<EOF
 .{
     .default = .{ .{ .provider_function = "zygos::providers::stub-one", .model = "stub-model-a" } },
     .mcp_servers = .{ .{ .name = "stub", .argv = .{ "$TMP/mcp-marker.sh", "$TMP/mcp-spawned-8b", "$TMP/mcp-stub.sh" } } },
-    .policy = .{ .{ .tool = "read_file", .verdict = .allow } },
+    .policy = .{ .{ .tool = "delete_file", .verdict = .allow } },
 }
 EOF
 set +e
@@ -275,7 +277,7 @@ CODE=$?
 set -e
 [ "$CODE" = "2" ] || { echo "M45 E2E FAIL leg8b: expected exit 2, got $CODE"; cat "$TMP/err10.log"; exit 1; }
 grep -q 'invalid .policy' "$TMP/err10.log" || { echo "M45 E2E FAIL leg8b: wrong error"; cat "$TMP/err10.log"; exit 1; }
-grep -qF 'policy[0]: tool "read_file" matches no offered tool' "$TMP/err10.log" || { echo "M45 E2E FAIL leg8b: wrong reason"; cat "$TMP/err10.log"; exit 1; }
+grep -qF 'policy[0]: tool "delete_file" matches no offered tool' "$TMP/err10.log" || { echo "M45 E2E FAIL leg8b: wrong reason"; cat "$TMP/err10.log"; exit 1; }
 [ -e "$TMP/mcp-spawned-8b" ] || { echo "M45 E2E FAIL leg8b: MCP server was not spawned before the refusal"; exit 1; }
 [ ! -e "$TMP/planning10/events.jsonl" ] || { echo "M45 E2E FAIL leg8b: trace written before the refusal"; exit 1; }
 [ ! -e "$TMP/planning10/mission.json" ] || { echo "M45 E2E FAIL leg8b: mission store written before the refusal"; exit 1; }
