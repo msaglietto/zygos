@@ -235,17 +235,38 @@ mutate "dispatch: yadm diff/show/log use the git filters" "$D" \
 mutate "dispatch: terraform verbs are mutating unless allow-listed" "$D" \
   "s|\"plan\", \"show\", \"validate\"|\"plan\", \"apply\", \"show\", \"validate\"|"
 
-mutate "dispatch: a --fix or --write flag is mutating" "$D" \
-  "s|\"--fix\", \"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+mutate "dispatch: a --write or --apply flag is mutating" "$D" \
+  "s|\"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+
+mutate "dispatch: a --fix-prefixed flag is mutating" "$D" \
+  "s|or std\.mem\.startsWith\(u8, t, \"--fix\"\)|or false|"
+
+mutate "dispatch: markdownlint -f is mutating" "$D" \
+  "s|std\.mem\.eql\(u8, t, \"-f\"\)\) return true;|false) return true;|"
 
 mutate "dispatch: a quoted mutating flag is decoded before the compare" "$D" \
-  "s|const t = decodeWord\(&buf, raw\) orelse return true;\n            if \(inList\(t, &\.\{ \"--fix\"|const t = if (decodeWord(\&buf, raw) != null) raw else raw;\n            if (inList(t, \&.{ \"--fix\"|"
+  "s|const t = decoded orelse continue;|const t = raw;|"
+
+mutate "dispatch: an undecodable argument is not mutating by itself" "$D" \
+  "s|const t = decoded orelse continue;|const t = decoded orelse return true;|"
+
+mutate "dispatch: an expanding argument is checked for flag text" "$D" \
+  "s| or std\.mem\.indexOfScalar\(u8, raw, '\\\$'\) != null||"
+
+mutate "dispatch: an escaped flag spelling is still mutating" "$D" \
+  "s|if \(c == [^\n]* or c == [^\n]* or c == [^\n]*\) continue;||"
 
 mutate "dispatch: a glob in argv[0] never routes to the table" "$D" \
   "s|    if \(std\.mem\.indexOfAny\(u8, head, \"\*\?\[\{~\"\) != null\) return null;\n||"
 
 mutate "longtail: brew install collapses only the up-to-date case" "$LT" \
-  "s|return if \(std\.mem\.eql\(u8, entry\.name, \"brew-install\"\)\) \"up-to-date\" else null;|return null;|"
+  "s|return if \(std\.mem\.eql\(u8, entry\.name, \"brew-install\"\)\) \"already installed and up-to-date\" else null;|return null;|"
+
+mutate "longtail: the up-to-date phrase is read from the surviving lines" "$LT" \
+  "s|std\.mem\.indexOf\(u8, surviving, n\)|std.mem.indexOf(u8, blob, n)|"
+
+mutate "longtail: stripAnsi accepts colon-form SGR parameters" "$LT" \
+  "s| or line\[j\] == ':'\)|)|"
 
 mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/filter/regex.zig" \
   "s|if \(loops and nullable\(atom\)\) return error\.InvalidPattern;|if (loops and false) return error.InvalidPattern;|"

@@ -67,7 +67,7 @@ fn shortCircuitMax(entry: *const Entry) usize {
 /// waiting prints the same three lines, and the command to run is the
 /// answer; those are not collapsed.
 fn shortCircuitNeeds(entry: *const Entry) ?[]const u8 {
-    return if (std.mem.eql(u8, entry.name, "brew-install")) "up-to-date" else null;
+    return if (std.mem.eql(u8, entry.name, "brew-install")) "already installed and up-to-date" else null;
 }
 
 fn compileAll(arena: std.mem.Allocator, patterns: []const []const u8) ApplyError![]const regex.Regex {
@@ -108,7 +108,8 @@ pub fn applyIn(arena: std.mem.Allocator, entry: *const Entry, text: []const u8, 
 
     if (entry.match_output.len > 0 and countNonBlank(shown.items) <= shortCircuitMax(entry)) {
         const blob = try std.mem.join(arena, "\n", lines.items);
-        const needed = if (shortCircuitNeeds(entry)) |n| std.mem.indexOf(u8, blob, n) != null else true;
+        const surviving = try std.mem.join(arena, "\n", shown.items);
+        const needed = if (shortCircuitNeeds(entry)) |n| std.mem.indexOf(u8, surviving, n) != null else true;
         for (entry.match_output) |rule| {
             if (!needed) break;
             const pat = try compile(arena, rule.pattern);
@@ -202,7 +203,7 @@ fn splitLines(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!std
     return out;
 }
 
-/// rtk's `strip_ansi`: removes `ESC [ [0-9;]* [A-Za-z]` sequences.
+/// rtk's `strip_ansi`: removes `ESC [ [0-9;:]* [A-Za-z]` sequences.
 fn stripAnsi(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
     if (std.mem.indexOfScalar(u8, line, 0x1b) == null) return line;
     var out: std.ArrayList(u8) = .empty;
@@ -210,7 +211,7 @@ fn stripAnsi(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]co
     while (i < line.len) {
         if (line[i] == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
             var j = i + 2;
-            while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == ';')) j += 1;
+            while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == ';' or line[j] == ':')) j += 1;
             if (j < line.len and std.ascii.isAlphabetic(line[j])) {
                 i = j + 1;
                 continue;
@@ -679,4 +680,25 @@ test "S8.7: the tool word must be exact; scripts named like a tool are not the t
     try testing.expect(select("pnpm install") == null);
     try testing.expect(select("g++ -o x x.cc") == null); // rtk's own pattern never matched it
     try testing.expect(select("gcc -o x x.c") != null);
+}
+
+test "S8.7: an unlinked tap named up-to-date does not collapse" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const e = &table.entries[entryIndex("brew-install")];
+    const text = "Warning: acme/up-to-date/widget 1.0 is already installed, it's just not linked.\nTo link this version, run:\n  brew link acme/up-to-date/widget\n";
+    const out = try apply(arena, e, text);
+    try testing.expect(std.mem.indexOf(u8, out, "brew link") != null);
+}
+
+test "S8.7: colon-form SGR is stripped before the guard reads it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const make = &table.entries[entryIndex("make")];
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "\x1b[38:2::255:0:0mError:\x1b[0m code generation skipped\n");
+    for (0..55) |i| try buf.print(arena, "plain line {d}\n", .{i});
+    try testing.expect((try runEntry(arena, make, buf.items)) == null);
 }

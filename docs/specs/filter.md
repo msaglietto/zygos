@@ -573,7 +573,7 @@ entry filters line by line instead and the matched line is just one of them.
 The `unless` check is unchanged. A single install of `jq` whose only
 surviving lines are the warning and the reinstall hint still collapses; an
 install of anything else next to it does not. `brew-install` also needs
-`up-to-date` in the output: an already-installed package that is unlinked or
+`already installed and up-to-date` in a surviving line: an already-installed package that is unlinked or
 has an upgrade waiting prints the same three lines, and the `brew link` or
 `brew upgrade` command stays visible.
 
