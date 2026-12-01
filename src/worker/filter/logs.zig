@@ -68,10 +68,13 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     var it = guard.lines(text);
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        if (isBlankBody(line)) continue;
         total += 1;
         const kind = classify(line);
-        if (kind != .error_line and in_trace != null and isContinuation(line, go_trace)) {
+        // Inside a Go trace a frame is a continuation even when its text holds an
+        // error word (`panic({...})`, `.../panic.go:770 +0x132`, `errors.Wrap(...)`).
+        const go_frame = go_trace and isGoFrame(line);
+        if ((kind != .error_line or go_frame) and in_trace != null and isContinuation(line, go_trace)) {
             n_trace += 1;
             if (startsWithGoroutine(line)) go_trace = true;
             if (trace_is_first) {
@@ -143,14 +146,44 @@ fn moreFrequent(groups: []const Group, a: usize, b: usize) bool {
     return a < b;
 }
 
+/// The first non-blank line, read through the compose, kubectl and timestamp
+/// prefixes, opens a JSON object: `api-1  | {"level":50,...}` is structured.
 fn firstLineIsJsonObject(text: []const u8) bool {
     var it = guard.lines(text);
     while (it.next()) |l| {
-        const t = std.mem.trim(u8, l, " \t\r");
+        const t = std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, l, " \t\r")), " \t\r");
         if (t.len == 0) continue;
         return t[0] == '{';
     }
     return false;
+}
+
+/// Nothing but whitespace, or nothing after the line prefixes: Go prints a
+/// blank line between `panic:` and `goroutine 1 [running]:`, and compose and
+/// kubectl put their prefix on it.
+fn isBlankBody(line: []const u8) bool {
+    return std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, line, " \t")), " \t").len == 0;
+}
+
+/// A line shaped like a Go stack frame: `created by ...`, `pkg.f(args)`, or a
+/// `file:line +0x1c` location. Read through the line prefixes.
+fn isGoFrame(line: []const u8) bool {
+    return goFrameBody(line) or goFrameBody(stripPrefixes(line));
+}
+
+fn goFrameBody(line: []const u8) bool {
+    if (line.len == 0) return false;
+    if (std.mem.startsWith(u8, line, "created by ")) return true;
+    if (line[0] == '\t' or line[0] == ' ') {
+        // `\t/app/main.go:42 +0x1a`
+        const t = std.mem.trim(u8, line, " \t");
+        const at = std.mem.indexOf(u8, t, " +0x") orelse return false;
+        var d = at;
+        while (d > 0 and std.ascii.isDigit(t[d - 1])) d -= 1;
+        return d < at and d > 1 and t[d - 1] == ':';
+    }
+    const open = std.mem.indexOfScalar(u8, line, '(') orelse return false;
+    return line[line.len - 1] == ')' and std.mem.indexOfScalar(u8, line[0..open], ' ') == null;
 }
 
 const Noted = struct { index: usize, is_new: bool };
@@ -209,13 +242,16 @@ fn prefixLen(s: []const u8) usize {
     // `[pod/web-7d9f/app] `
     if (std.mem.startsWith(u8, s, "[pod/")) {
         const close = std.mem.indexOfScalar(u8, s, ']') orelse return 0;
-        if (close + 1 < s.len and s[close + 1] == ' ' and std.mem.indexOfScalar(u8, s[0..close], ' ') == null) return close + 2;
+        if (std.mem.indexOfScalar(u8, s[0..close], ' ') != null) return 0;
+        if (close + 1 == s.len) return close + 1;
+        if (s[close + 1] == ' ') return close + 2;
         return 0;
     }
     // `2026-11-30T10:00:01.123456789Z `
     if (s.len > 11 and digitsAt(s, 0, 4) and (s[4] == '-' or s[4] == '/')) {
         const n = timestampLen(s) orelse return 0;
-        if (n < s.len and s[n] == ' ') return n + 1;
+        if (n == s.len) return n;
+        if (s[n] == ' ') return n + 1;
         return 0;
     }
     // `api-1  | `: a compose service name, spaces, a bar, a space.
@@ -250,7 +286,7 @@ fn writeLastLines(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []con
     var it = guard.lines(text);
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        if (isBlankBody(line)) continue;
         ring[n % tail_lines] = line;
         n += 1;
     }
@@ -661,5 +697,67 @@ test "S8.8 logs: a summary with more lines than the log is not returned" {
     while (i < 6) : (i += 1) try b.print(a.allocator(), "INFO {d} {s}\n", .{ i, "x" ** 700 });
     i = 0;
     while (i < 250) : (i += 1) try b.print(a.allocator(), "ERROR e{d}\n", .{i});
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a Go panic keeps its frames behind every prefix, blank body line included" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const prefixes = [_][]const u8{ "api-1  | ", "[pod/x/c] ", "2026-11-30T10:00:01.123456789Z " };
+    const lines = [_][]const u8{
+        "panic: runtime error: invalid memory address or nil pointer dereference",
+        "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c]",
+        "",
+        "goroutine 1 [running]:",
+        "main.handler(0xc000010000)",
+        "\t/src/main.go:88 +0x1c",
+        "main.main()",
+        "\t/src/main.go:20 +0x25",
+    };
+    for (prefixes) |p| {
+        for ([_]bool{ false, true }) |trimmed| {
+            var b: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < 60) : (i += 1) try b.print(a.allocator(), "{s}INFO tick {d} heartbeat ok and quiet\n", .{ p, i });
+            for (lines) |l| {
+                const one = try std.fmt.allocPrint(a.allocator(), "{s}{s}", .{ p, l });
+                try b.print(a.allocator(), "{s}\n", .{if (trimmed) std.mem.trimEnd(u8, one, " ") else one});
+            }
+            while (i < 160) : (i += 1) try b.print(a.allocator(), "{s}INFO tock {d} heartbeat ok and quiet\n", .{ p, i });
+            const got = (try run(a.allocator(), b.items)).?;
+            try testing.expect(std.mem.indexOf(u8, got, "main.go:88") != null);
+            try testing.expect(std.mem.indexOf(u8, got, "main.main()") != null);
+        }
+    }
+}
+
+test "S8.8 logs: a Go frame with an error word stays in its trace" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "http: panic serving 10.0.0.7:5123: runtime error: invalid memory address or nil pointer dereference\n" ++
+        "goroutine 34 [running]:\n" ++
+        "net/http.(*conn).serve.func1()\n" ++
+        "\t/usr/local/go/src/net/http/server.go:1898 +0xbe\n" ++
+        "panic({0x6b5f40?, 0x9c2b10?})\n" ++
+        "\t/usr/local/go/src/runtime/panic.go:770 +0x132\n" ++
+        "main.handler({0x7385e0, 0xc00012c000}, 0xc000128000)\n" ++
+        "\t/app/main.go:42 +0x1a\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "main.handler") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/app/main.go:42") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+}
+
+test "S8.8 logs: compose-prefixed JSON records are structured logs and pass through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "api-1  | {{\"level\":30,\"msg\":\"ok\",\"n\":{d}}}\n", .{i});
+    try b.appendSlice(a.allocator(), "api-1  | {\"level\":50,\"msg\":\"connection reset by peer\"}\n");
     try testing.expect((try run(a.allocator(), b.items)) == null);
 }
