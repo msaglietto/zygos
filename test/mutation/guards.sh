@@ -351,7 +351,7 @@ mutate "logs: crash words are errors (denied, segmentation fault)" "$LG" \
   "s|\"denied\", |\"\", |"
 
 mutate "logs: stack frames after an error are kept" "$LG" \
-  "s|        if \(kind != \.error_line and in_trace != null and isContinuation\(line, go_trace\)\) \{|        if (false) {|"
+  "s|        if \(\(kind != \.error_line or go_frame\) and in_trace != null and isContinuation\(line, go_trace\)\) \{|        if (false and go_frame) {|"
 
 mutate "logs: a source line number after a colon is not normalised" "$LG" \
   "s| and !\(i > 0 and line\[i - 1\] == ':'\)||"
@@ -389,14 +389,50 @@ mutate "logs: a summary with more lines than the log is not returned" "$LG" \
 mutate "container: a container still starting its health check survives the row cap" "$CT" \
   "s| or\n        std\.ascii\.indexOfIgnoreCase\(status, \"health: starting\"\) != null;|;|"
 
-mutate "dispatch: a kubectl bypass flag before the resource is seen" "$D" \
-  "s|hasBypassFlag\(after_get, |hasBypassFlag(it, |"
+mutate "dispatch: a kubectl bypass flag before the verb or the resource is seen" "$D" \
+  "s|hasBypassFlag\(all_args, (\&\.\{ \x22output\x22)|hasBypassFlag(it, \$1|"
 
 mutate "dispatch: a compose bypass flag before the verb is seen" "$D" \
   "s|hasBypassFlag\(all_args, \&\.\{ \"quiet\", \"print\", \"progress\" \}, \"\"\)|hasBypassFlag(it, \&.{ \"quiet\", \"print\", \"progress\" }, \"\")|"
 
 mutate "dispatch: docker images --digests bypasses the filter" "$D" \
   "s|\"no-trunc\", \"digests\" \}|\"no-trunc\" }|"
+
+mutate "dispatch: gh run view --verbose bypasses the filter" "$D" \
+  "s|\x22log-failed\x22, \x22verbose\x22 \}\), \x22qtwv\x22|\x22log-failed\x22 }), \x22qtw\x22|"
+
+mutate "dispatch: docker compose ps --no-trunc bypasses the filter" "$D" \
+  "s|\x22services\x22, \x22json\x22, \x22no-trunc\x22 \}|\x22services\x22, \x22json\x22 }|"
+
+mutate "dispatch: find -delete and -fprint are not a listing" "$D" \
+  "s|\x22-okdir\x22, \x22-delete\x22, \x22-fprint\x22|\x22-okdir\x22, \x22-fprint\x22|"
+
+mutate "dispatch: find with a state-changing action is mutating" "$D" \
+  "s| and findAction\(cmd, false\)\) return true;|and false) return true;|"
+
+mutate "trim: a capped reply behind a pipeline cut runs no filter" "$T" \
+  "s|if \(capped and sel\.cut != null\) null else ||"
+
+mutate "listing: a find, ls or tree diagnostic keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|inline for \(\.\{ \x22find: \x22, \x22ls: \x22, \x22tree: \x22 \}\)|inline for (.{})|"
+
+mutate "container: a build error behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
+  "s|guard\.hasErrorSignal\(body\) or ||"
+
+mutate "container: npm ERR! behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
+  "s| or std\.mem\.indexOf\(u8, body, \x22ERR!\x22\) != null||"
+
+mutate "gh: a markdown fence closes only on a run at least as long" "src/worker/filter/gh.zig" \
+  "s|f\.len >= len and ||"
+
+mutate "logs: a line blank after its prefix is skipped" "src/worker/filter/logs.zig" \
+  "s|if \(isBlankBody\(line\)\) continue;\n        total|total|"
+
+mutate "logs: a Go frame with an error word stays in its trace" "src/worker/filter/logs.zig" \
+  "s|\(kind != \.error_line or go_frame\)|(kind != .error_line or (false and go_frame))|"
+
+mutate "logs: prefixed JSON records are structured logs" "src/worker/filter/logs.zig" \
+  "s|stripPrefixes\(std\.mem\.trim\(u8, l, \x22 \\\\t\\\\r\x22\)\)|(std.mem.trim(u8, l, \x22 \\\\t\\\\r\x22))|"
 
 if [ "$fail" -ne 0 ]; then
   echo
