@@ -444,7 +444,7 @@ mutate "logs: a Go frame needs a qualified symbol, so an ERROR(...) line is an e
   "s|\(std\.mem\.indexOfScalar\(u8, sym, '\.'\) != null or |(true or |"
 
 mutate "logs: a Go frame without an offset stays in its trace" "src/worker/filter/logs.zig" \
-  "s|            if \(hex\.len > 0\) \{|            if (true) {|"
+  "s|        if \(std\.mem\.indexOfScalar\(u8, t, ' '\) != null\) return false;|        if (std.mem.indexOfScalar(u8, t, ' ') != null or std.mem.indexOf(u8, line, \" +0x\") == null) return false;|"
 
 mutate "logs: a prefixed line that reads as an error is never blank" "src/worker/filter/logs.zig" \
   "s|    return classify\(line\) != \.error_line;|    return true;|"
