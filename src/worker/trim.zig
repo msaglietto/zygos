@@ -614,13 +614,15 @@ pub const TrimWorker = struct {
         // bash output is cut at `output_cap`: a payload that long is a prefix,
         // so a treatment that claims completeness (read-mode line ranges,
         // lockfile counts, per-file match counts) would lie. Plain trim only.
+        // A pipeline cut (`| head -N`) over a capped reply: the last line may be
+        // partial and would be counted as an entry, so no filter runs.
         const capped = call.harness_bash and raw.len >= tools_ops.output_cap;
         // The long-tail table (S8.7) rewrites or replaces whole outputs, so it
         // runs only when the harness shell vouches the command exited 0: a
         // failing command must never read as "ok (already installed)" or as an
         // empty-output success, and a capped prefix is not the whole output.
         const selection: ?dispatch.Selection = if (call.selection) |sel|
-            (if (sel.family.needsCleanWholeOutput() and (capped or !(call.harness_bash and call.exit_zero))) null else if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
+            (if (capped and sel.cut != null) null else if (sel.family.needsCleanWholeOutput() and (capped or !(call.harness_bash and call.exit_zero))) null else if (capped and (sel.family == .search or sel.family == .lockfile or sel.family == .long_tail)) null else if (sel.family == .long_tail and !(call.harness_bash and call.exit_zero)) null else sel)
         else
             null;
         const read_mode = call.read_mode and !capped;
@@ -2757,6 +2759,26 @@ test "S8.7: a successful long-tail command is filtered through the seam" {
     try testing.expect(std.mem.indexOf(u8, got, "zygos long-tail brew-install") != null);
 }
 
+test "S8.7: a capped long-tail output is only plainly trimmed, never table-filtered" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Exit 0 and the table would apply, but a reply at the output cap is a
+    // prefix: the table must not rewrite it as if it were the whole output.
+    var big: std.ArrayList(u8) = .empty;
+    // (`brew_run` is JSON-escaped: its decoded text is a little shorter.)
+    while (big.items.len < tools_ops.output_cap + tools_ops.output_cap / 8) try big.appendSlice(arena, brew_run);
+    const env = try bashEnvelope(arena, 0, big.items);
+    const got = try seamCall(h, arena, env, "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "zygos long-tail") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "zygos trimmed") != null);
+}
+
 test "S8.7: a failing long-tail command is never filtered" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
@@ -2973,7 +2995,7 @@ test "S8.8: a grep piped to head is grouped and says its input was cut" {
     var i: usize = 0;
     while (i < 40) : (i += 1) try b.print(arena, "src/worker/filter/dispatch.zig:{d}:    const found = selectCommand(cmd); // match {d}\n", .{ 100 + i, i });
     const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"grep -rn selectCommand src | head -40\"}");
-    try testing.expect(std.mem.indexOf(u8, got, "input was cut by `head -n 40`") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by `head -n 40`") != null);
     try testing.expect(std.mem.indexOf(u8, got, "src/worker/filter/dispatch.zig") != null);
 }
 
@@ -3387,4 +3409,38 @@ test "recall: byte_offset pages into one long line over the bus" {
     }
     try testing.expect(found);
     try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"byte_offset\":-1}"), "byte_offset") != null);
+}
+
+test "S8.8: a find piped to head keeps its diagnostic line" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 300) : (i += 1) try b.print(arena, "./src/file{d}.zig\n", .{i});
+    try b.appendSlice(arena, "find: /nope: No such file or directory\n");
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"find . /nope 2>&1 | head -400\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "find: /nope: No such file or directory") != null);
+}
+
+test "S8.8: a capped bash reply behind a head cut is not read as a whole listing" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (b.items.len < tools_ops.output_cap) : (i += 1) try b.print(arena, "./src/some/deeply/nested/directory/file{d}.zig\n", .{i});
+    try b.appendSlice(arena, "./src/some/deeply/nes");
+    const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"find . | head -100000\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by") == null);
 }

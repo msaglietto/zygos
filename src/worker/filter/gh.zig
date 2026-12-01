@@ -26,15 +26,15 @@ const CheckStatus = enum { passed, failed, pending, cancelled, other };
 
 const Check = struct {
     name: []const u8,
-    link: []const u8,
     status: CheckStatus,
     row: []const u8,
 };
 
 /// `gh pr checks` rows are `name<TAB>status<TAB>elapsed<TAB>link<TAB>desc`.
-/// `--watch` appends a table per poll when stdout is not a TTY, so the latest
-/// row per (name, link) wins. A line that is not a row makes the whole output
-/// "not understood": it is left alone.
+/// Every row is one check: the route bypasses `--watch`, so there are no
+/// repeated snapshots to fold, and two checks that share a name and link stay
+/// two. A line that is not a row makes the whole output "not understood": it is
+/// left alone.
 pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkip(text)) return null;
     var checks: std.ArrayList(Check) = .empty;
@@ -46,8 +46,6 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
         var f = std.mem.splitScalar(u8, line, '\t');
         const name = std.mem.trim(u8, f.next() orelse return null, " ");
         const status_word = std.mem.trim(u8, f.next() orelse return null, " ");
-        _ = f.next(); // elapsed
-        const link = std.mem.trim(u8, f.next() orelse "", " ");
         if (name.len == 0) return null;
         const status: CheckStatus = if (std.mem.eql(u8, status_word, "pass"))
             .passed
@@ -60,16 +58,7 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
         else
             .other;
         rows += 1;
-        var found = false;
-        for (checks.items) |*c| {
-            if (std.mem.eql(u8, c.name, name) and std.mem.eql(u8, c.link, link)) {
-                c.status = status;
-                c.row = line;
-                found = true;
-                break;
-            }
-        }
-        if (!found) try checks.append(arena, .{ .name = name, .link = link, .status = status, .row = line });
+        try checks.append(arena, .{ .name = name, .status = status, .row = line });
     }
     if (checks.items.len == 0) return null;
 
@@ -219,37 +208,66 @@ pub fn list(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]co
 pub fn markdownBody(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}![]const u8 {
     if (body.len == 0) return "";
     var result: std.ArrayList(u8) = .empty;
-    var rest = body;
-    while (true) {
-        const tick = std.mem.indexOf(u8, rest, "```");
-        const tilde = std.mem.indexOf(u8, rest, "~~~");
-        const start: usize, const fence: []const u8 = blk: {
-            if (tick) |t| {
-                if (tilde) |d| {
-                    if (d < t) break :blk .{ d, "~~~" };
-                }
-                break :blk .{ t, "```" };
+    // Start of the prose not yet filtered, and of the open fence, if any.
+    var seg_start: usize = 0;
+    var open: ?struct { start: usize, ch: u8, len: usize } = null;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.indexOfScalarPos(u8, body, pos, '\n');
+        const end = if (nl) |n| n + 1 else body.len;
+        const line = body[pos..end];
+        if (open) |o| {
+            if (isFenceClose(line, o.ch, o.len)) {
+                try result.appendSlice(arena, body[o.start..end]);
+                open = null;
+                seg_start = end;
             }
-            if (tilde) |d| break :blk .{ d, "~~~" };
-            try result.appendSlice(arena, try markdownSegment(arena, rest));
-            break;
-        };
-        try result.appendSlice(arena, try markdownSegment(arena, rest[0..start]));
-        const after_open = start + fence.len;
-        const code_start = if (std.mem.indexOfScalar(u8, rest[after_open..], '\n')) |p| after_open + p + 1 else rest.len;
-        const close = std.mem.indexOf(u8, rest[code_start..], fence);
-        if (close) |c| {
-            const end = code_start + c + fence.len;
-            const after_close = if (std.mem.indexOfScalar(u8, rest[end..], '\n')) |p| end + p + 1 else rest.len;
-            try result.appendSlice(arena, rest[start..after_close]);
-            rest = rest[after_close..];
-        } else {
-            // An unclosed fence: everything after it is code.
-            try result.appendSlice(arena, rest[start..]);
-            break;
+        } else if (fenceOpen(line)) |f| {
+            try result.appendSlice(arena, try markdownSegment(arena, body[seg_start..pos]));
+            open = .{ .start = pos, .ch = f.ch, .len = f.len };
         }
+        pos = end;
+    }
+    // An unclosed fence: everything after it is code.
+    if (open) |o| {
+        try result.appendSlice(arena, body[o.start..]);
+    } else {
+        try result.appendSlice(arena, try markdownSegment(arena, body[seg_start..]));
     }
     return std.mem.trim(u8, result.items, " \t\r\n");
+}
+
+const Fence = struct { ch: u8, len: usize };
+
+/// A line opening a fenced block: any indent and `>` quote markers, then three or more
+/// backticks or tildes (a backtick fence's info string has no backtick).
+fn fenceOpen(line: []const u8) ?Fence {
+    const f = fenceRun(line) orelse return null;
+    if (f.ch == '`' and std.mem.indexOfScalar(u8, line[f.after..], '`') != null) return null;
+    return .{ .ch = f.ch, .len = f.len };
+}
+
+/// A line closing a fence of `ch` and `len`: the same prefix rule, a run of the
+/// same char at least as long, then only whitespace.
+fn isFenceClose(line: []const u8, ch: u8, len: usize) bool {
+    const f = fenceRun(line) orelse return false;
+    return f.ch == ch and f.len >= len and std.mem.trim(u8, line[f.after..], " \t\r\n").len == 0;
+}
+
+const FenceRun = struct { ch: u8, len: usize, after: usize };
+
+fn fenceRun(line: []const u8) ?FenceRun {
+    // After any indent and `>` blockquote markers: a fence nested in a list
+    // item or a quote is still code. Over-protecting only keeps more.
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t' or line[i] == '>')) i += 1;
+    if (i >= line.len) return null;
+    const ch = line[i];
+    if (ch != '`' and ch != '~') return null;
+    var j = i;
+    while (j < line.len and line[j] == ch) j += 1;
+    if (j - i < 3) return null;
+    return .{ .ch = ch, .len = j - i, .after = j };
 }
 
 fn markdownSegment(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
@@ -353,17 +371,17 @@ test "S8.8 gh pr checks: counts every status and ends in a marker" {
     try testing.expect(std.mem.indexOf(u8, got, "gh pr checks: 4 rows in, 4 checks") != null);
 }
 
-test "S8.8 gh pr checks: the latest row per (name, link) wins across watch snapshots" {
+test "S8.8 gh pr checks: two checks sharing a name and link are both counted" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
-    const text =
-        "build\tpending\t0\thttps://x/job/1\t\nlint\tpending\t0\thttps://x/job/2\t\n" ++
-        "build\tpending\t0\thttps://x/job/1\t\nlint\tpass\t10s\thttps://x/job/2\t\n" ++
-        "build\tfail\t1m2s\thttps://x/job/1\tTests failed\nlint\tpass\t10s\thttps://x/job/2\t\n";
-    const got = (try prChecks(arenaFor(&a), text)).?;
-    try testing.expect(std.mem.indexOf(u8, got, "  [ok] Passed: 1\n  [FAIL] Failed: 1\n") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "    build\tfail\t1m2s\thttps://x/job/1\tTests failed") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "6 rows in, 2 checks") != null);
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), "test\tfail\t0\thttps://ci.example/status\t\ntest\tpass\t1m\thttps://ci.example/status\t\n");
+    var i: usize = 0;
+    while (i < 10) : (i += 1) try b.print(a.allocator(), "job{d}\tpass\t1m\thttps://ci.example/job/{d}\t\n", .{ i, i });
+    const got = (try prChecks(arenaFor(&a), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "  [ok] Passed: 11\n  [FAIL] Failed: 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "    test\tfail\t0\thttps://ci.example/status") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "12 rows in, 12 checks") != null);
 }
 
 test "S8.8 gh pr checks: an unfamiliar line leaves the output alone" {
@@ -469,6 +487,35 @@ test "S8.8 markdown body: an unclosed fence keeps everything after it" {
     defer a.deinit();
     const got = try markdownBody(arenaFor(&a), "intro\n```\ncode\n---\n<!-- keep -->\n");
     try testing.expectEqualStrings("intro\n```\ncode\n---\n<!-- keep -->", got);
+}
+
+test "S8.8 markdown body: a fence marker inside a code line does not close the block" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const got = try markdownBody(arenaFor(&a), "intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n<!-- drop -->\nend\n");
+    try testing.expectEqualStrings("intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n\nend", got);
+}
+
+test "S8.8 markdown body: a fence nested in a list item or a blockquote keeps its content" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const listed = try markdownBody(arenaFor(&a), "- deploy\n  - apply this manifest:\n    ```yaml\n    apiVersion: v1\n    kind: ConfigMap\n\n    ---\n    <!-- keep me -->\n    apiVersion: v1\n    ```\n<!-- drop -->\nend\n");
+    try testing.expect(std.mem.indexOf(u8, listed, "    ---\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "<!-- keep me -->") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "<!-- drop -->") == null);
+    const quoted = try markdownBody(arenaFor(&a), "> quote\n> ```\n> <!-- keep -->\n> ---\n> ```\n<!-- drop -->\nend\n");
+    try testing.expect(std.mem.indexOf(u8, quoted, "> <!-- keep -->") != null);
+    try testing.expect(std.mem.indexOf(u8, quoted, "> ---") != null);
+    try testing.expect(std.mem.indexOf(u8, quoted, "<!-- drop -->") == null);
+}
+
+test "S8.8 markdown body: a four-backtick fence closes only on four or more" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const got = try markdownBody(arenaFor(&a), "````md\n```sh\n<!-- example -->\n```\n````\n<!-- drop -->\nafter\n");
+    try testing.expect(std.mem.indexOf(u8, got, "<!-- example -->") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "<!-- drop -->") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "after") != null);
 }
 
 const pr_list =

@@ -566,14 +566,19 @@ matching line can sit next to content it says nothing about (`brew install
 ripgrep jq`: a ripgrep install, its Caveats block, and `jq ... is already
 installed`, which would collapse to `ok (already installed)`).
 
-**Rule:** a short-circuit fires only when at most `short_circuit_max_lines` (4)
+**Rule:** a short-circuit fires only when at most `short_circuit_max_lines` (4;
+`brew-install` uses 3, since a lone already-installed package leaves exactly
+three lines and a second installed package adds a cellar line)
 non-blank lines survive the entry's own `strip_lines_matching` /
 `keep_lines_matching`. Lines the entry would strip anyway (downloads, `Using`
-lines, blanks) are not content; anything beyond four surviving lines is, so the
+lines, blanks) are not content; anything beyond that cap is, so the
 entry filters line by line instead and the matched line is just one of them.
 The `unless` check is unchanged. A single install of `jq` whose only
 surviving lines are the warning and the reinstall hint still collapses; an
-install of anything else next to it does not.
+install of anything else next to it does not. `brew-install` also needs
+`already installed and up-to-date` in a surviving line: an already-installed package that is unlinked or
+has an upgrade waiting prints the same three lines, and the `brew link` or
+`brew upgrade` command stays visible.
 
 ### Failure and exit status
 
@@ -677,7 +682,7 @@ command printed. The marker line says how many lines went.
 
 ### Test contract
 
-1. `every ported rtk test case passes against the shipped engine` (151, exact
+1. `every ported rtk test case passes against the shipped engine` (149 of 151, exact
    match after trimming trailing newlines, as rtk's verifier does).
 2. Every table pattern compiles; every `match_command` is `^`-anchored; a loop
    over an empty-able sub-pattern is `InvalidPattern`.
@@ -738,7 +743,7 @@ what it typed). So each filter parses the **default, non-TTY output**:
 - `docker` and `kubectl` print column tables. The header row fixes where each
   column starts (columns are two or more spaces apart in the header); every row
   must line up with those offsets and a table that does not is left alone.
-  Columns are found by name, so extra ones (`-A`'s `NAMESPACE`, `-s`'s `SIZE`)
+  Columns are found by name, so extra ones (`-A`'s `NAMESPACE`)
   are fine and a missing required one means "not this table".
 
 What therefore differs from rtk, by design: no `--tail 100` on logs, no
@@ -776,10 +781,10 @@ when strictly smaller (`keepIfSmaller`), and it ends in a marker
 
 | Command | Filter | Bypass (output untouched) |
 |---|---|---|
-| `gh pr checks` | rtk's `format_pr_checks`: latest row per (name, link), then counts (`Passed`, `Failed`, `Pending`, `Cancelled`, `Skipped/other`) and the failed and cancelled rows by name. A line that is not a tab row makes the whole output "not understood". | `--json`, `--jq`/`-q`, `--template`/`-t`, `--web`/`-w`, `--watch`, `--required` |
-| `gh run view` | drops the successful job and step lines (those opening with `✓`) after `JOBS`; keeps the header, failed and cancelled jobs with their steps, annotations and hints | the above plus `--log`, `--log-failed` |
-| `gh pr view`, `gh issue view` | keeps the header lines with a value, drops the empty ones; the body goes through rtk's `filter_markdown_body` (HTML comments, badge lines, image-only lines and horizontal rules removed, blank runs collapsed, fenced code untouched; a `---` directly under a text line is a setext heading and stays) | the above plus `--comments`/`-c` |
-| `gh pr diff` | the existing git diff filter | the above plus `--name-only`, `--color` |
+| `gh pr checks` | rtk's `format_pr_checks`: every row is one check (`--watch` bypasses, so there are no snapshots to fold, and two checks sharing a name and link stay two), then counts (`Passed`, `Failed`, `Pending`, `Cancelled`, `Skipped/other`) and the failed and cancelled rows by name. A line that is not a tab row makes the whole output "not understood". | `--json`, `--jq`/`-q`, `--template`/`-t`, `--web`/`-w`, `--watch`, `--required` |
+| `gh run view` | drops the successful job and step lines (those opening with `✓`) after `JOBS`; keeps the header, failed and cancelled jobs with their steps, annotations and hints | the above plus `--log`, `--log-failed`, `--verbose`/`-v` |
+| `gh pr view`, `gh issue view` | keeps the header lines with a value, drops the empty ones; the body goes through rtk's `filter_markdown_body` (HTML comments, badge lines, image-only lines and horizontal rules removed, blank runs collapsed, fenced code untouched: a fence opens after any indent and `>` quote markers (a fence inside a list item or a blockquote is still code; over-protecting only keeps more), with three or more backticks or tildes, and closes only on a line of the same character at least as long, so a fence marker inside a code line or a three-backtick example inside a four-backtick block does not end it; a `---` directly under a text line is a setext heading and stays) | the above plus `--comments`/`-c` |
+| `gh pr diff` | the existing git diff filter | the above plus `--name-only`, `--color`, `--patch` (format-patch headers the diff filter would drop) |
 | `gh pr list`, `gh issue list`, `gh run list` | fields over 120 bytes are cut with `...`; **no row is dropped** | the JSON flags |
 
 Deviations from rtk: `run view` keeps everything that is not a successful line
@@ -793,14 +798,14 @@ pass through.
 
 | Command | Shape | Bypass |
 |---|---|---|
-| `docker ps`, `docker container ls` | `[docker] N containers:` then `  id name (image-last-segment) status [host ports]`; COMMAND and CREATED dropped; more than three ports become `a, b, … +N` | `--format`, `-q`/`--quiet`, `--no-trunc` |
-| `docker images`, `docker image ls` | `[docker] N images` then `  repo:tag [size]` (`id=IMAGE_ID` added when the repository or tag is `<none>`), first 50, then `… +N more not shown` | same |
-| `docker compose ps`, `docker-compose ps` | `[compose] N services:` then `  name (image) status [ports]` | `--format`, `-q`, `--services`, `--json` |
-| `docker compose build` | rtk's `format_compose_build`: the `[+] Building ... FINISHED` line (or the first `Building` line), `Services:` from `[svc N/M]` tags, `Steps:`; plain-progress (`#N ...`) output is counted by step id. Lines with `warn` are kept verbatim (10, then a count). Any error signal in the output leaves it alone. | `--quiet`, `--print`, `--progress` |
+| `docker ps`, `docker container ls` | `[docker] N containers:` then `  id name (image-last-segment) status [host ports]`; COMMAND and CREATED dropped; more than three ports become `a, b, … +N` | `--format`, `-q`/`--quiet`, `--no-trunc`, `-s`/`--size` |
+| `docker images`, `docker image ls` | the classic table (Docker 28 and earlier, or an `imagesFormat` table config): `[docker] N images` then `  repo:tag [size]` (`id=IMAGE_ID` added when the repository or tag is `<none>`), first 50, then `… +N more not shown`. Docker 29's default tree view (`IMAGE` / `ID` / `DISK USAGE` / `CONTENT SIZE`) is not recognised and gets the generic trim | `--format`, `-q`/`--quiet`, `--no-trunc`, `--digests` |
+| `docker compose ps`, `docker-compose ps` | `[compose] N services:` then `  name (image) status [ports]` | `--format`, `-q`, `--services`, `--json`, `--no-trunc` (a long flag anywhere after `compose`) |
+| `docker compose build` | rtk's `format_compose_build`: the `[+] Building ... FINISHED` line (or the first `Building` line), `Services:` from `[svc N/M]` tags, `Steps:`; plain-progress (`#N ...`) output is counted by step id. Lines with `warn` are kept verbatim (10, then a count). Any error signal in the output leaves it alone. A BuildKit step body (after `#N ` and an optional `0.518 `) is checked by a wide, case-insensitive word list (`error`, `fail`, `fatal`, `panic`, `not found`, `denied`, `cannot`, `unable to`, `ERR!`), so `#8 0.518 npm error code ERESOLVE` (npm 10+) and `#3 0.518 /bin/sh: curl: not found` never get summarised from an exit-0 `RUN ... \|\| true`. | `--quiet`, `--print`, `--progress` (also before the verb: `docker compose --progress plain build`) |
 | `docker logs`, `docker compose logs` | the log summary below | `-f`/`--follow`, `--json` |
 
 Listings show the first 20 rows; beyond that **every container that is not
-simply `Up`** (exited, restarting, paused, created, unhealthy) is still shown
+simply `Up`** (exited, restarting, paused, created, unhealthy, `health: starting`) is still shown
 and only the healthy rows are counted away.
 
 ### kubectl
@@ -814,15 +819,16 @@ one line per service (`ns/name Type cluster-ip [ext=...] [ports]`), age
 dropped, none omitted. `kubectl logs` uses the log summary. Bypass: `-o` /
 `--output` (any format), `-w`, `--watch`, `--watch-only`, `--show-labels`,
 `--show-kind`, `--no-headers`, `--template`, `--label-columns`/`-L`, `-f`/`--follow`
-on logs. Other resources (`get deployments`, `get nodes`, `get pod/NAME`, a
+on logs, wherever they stand in the command, including before the verb or the resource
+(`kubectl -owide get pods`, `kubectl get -owide pods`). Other resources (`get deployments`, `get nodes`, `get pod/NAME`, a
 comma list) and other verbs pass through. Global flags with a value
 (`-n NS`, `--context C`) before or after the verb are skipped.
 
 ### The log summary
 
-Lossy by design, so it applies only to a log of at least 100 non-blank lines
-that is not JSON (a whole value, one value per line, or a first line that is a
-JSON object). It normalises timestamps, UUIDs, `0x` values and numbers of four
+Lossy by design, so it applies only to a log of at least 100 non-blank lines (a blank or prefix-only line does not count)
+that is not JSON (a whole value, one value per line, or any line that is a
+JSON object, also behind a compose, kubectl or timestamp prefix: `api-1  | {"level":50,...}`, even when another service's plain-text lines come first). It normalises timestamps, UUIDs, `0x` values and numbers of four
 or more digits so repeats fold (status codes and other short numbers stay
 distinct, and paths are not normalised: rtk folds those, which would hide which
 file failed) and buckets lines by severity:
@@ -830,6 +836,26 @@ file failed) and buckets lines by severity:
 - **errors** (`error`, `fatal`, `panic`, `critical`, `alert`, `emerg`,
   `severe`, `exception`, `traceback`, `fail`, case-insensitive): **every unique
   line is kept**, in first-seen order, as `[×N] first occurrence`, with no cap. A klog line (`E1130 ...`) is an error, and the keywords include `denied`, `refused`, `unable to`, `cannot`, `killed`, `out of memory`, `segmentation fault`, `core dumped`. The continuation lines after an error (indented lines, `at ...`, `File "..."`, `goroutine N`, `Caused by:`, `... N more`) are kept under its first occurrence, up to 12, then `... N more trace lines not shown`; later occurrences fold with their count. Digits right after a `:` (`handler.go:1042]`) are not normalised, so the same error at two source lines stays two errors.
+  Panics and signals count too (`segmentation violation`, `SIGSEGV`), and so
+  does an access-log line whose request ended in a 5xx
+  (`"POST /api/pay HTTP/1.1" 500 21`). After a `goroutine N [...]:` line the
+  unindented Go frames (a Go-qualified symbol, a `.` before the first `(`, or
+  bare `panic(`: `main.handler(0xc000010000)`, `main.main()`, so `ERROR(database
+  connection refused)` is an error, not a frame), a tab- or space-indented
+  `path:line` location with or without ` +0x..` (Go omits it on inlined
+  frames: `\t/app/errors.go:18`) and
+  `created by ...` lines are trace lines too, even when the frame holds an
+  error word (`panic({...})`, `.../runtime/panic.go:770 +0x132`,
+  `pkg/errors.Wrap(...)`); elsewhere classification comes first. A line that is
+  blank after its prefix (`api-1  | `, `[pod/x/c]`, a bare timestamp) is a blank
+  line, unless the printed line reads as an error (`migration_0042 | FAILED |`): it is not counted and does not end the trace, so the blank line Go
+  prints before `goroutine 1 [running]:` keeps the frames. The `[pod/...]` and
+  timestamp prefixes also match at the end of a line.
+  Lines are classified without the prefixes `docker compose logs` (`api-1  | `),
+  `kubectl logs --prefix` (`[pod/x/c] `) and `-t` / `--timestamps` add, in any
+  combination, so a klog line or a stack frame behind one is still found; the
+  line is shown as printed. A summary with more lines than the log is not
+  returned (the seam's line limit would elide lines the log would have kept).
   The bucket is wide on purpose: a line wrongly filed as an error is shown, a
   line wrongly left out is not.
 - **warnings** (`warn`, `notice`, `deprecat`): the 10 most frequent unique
@@ -868,6 +894,9 @@ cache and is never answered "unchanged":
   for `compose` / `docker-compose` `ps`, `logs`, `config`, `ls`, `top`,
   `images`, `port`, `version`, `events`. `compose up|down|build|restart`,
   `run`, `build`, `rm`, `stop`, `exec`, `pull` are mutating.
+- `find` with `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`,
+  `-fprint0`, `-fprintf` or `-fls` is mutating and selects no filter (its
+  output is not a listing, and a repeat must run).
 - `kubectl`: read-only are `get`, `describe`, `logs`, `top`, `version`,
   `api-resources`, `api-versions`, `explain`, `cluster-info`, `events`, `diff`,
   `wait`, `rollout status|history`, `config view|get-*|current-context`,
@@ -907,9 +936,11 @@ diff / show / log / status, `cat` of a lockfile, `du` and `wc` (whose closing
 total `head` removes), `make` and the other table entries with an `on_empty` or
 a cap, `gh`, `docker`, `kubectl` and the log summary.
 
+**Capped reply.** A bash reply cut at the output cap behind a `head`/`tail` pipeline runs no filter: its last line may be partial and would count as an entry. A `find`, `ls` or `tree` diagnostic line (`find: /x: No such file or directory`, also with argv[0] as written, `/usr/bin/find: ...`, `gls: ...`, or tree's inline `[error opening dir]`) leaves the listing unfiltered, so `2>&1 | head` never drops it past the cap.
+
 **Marker.** A filter result on cut input is followed by
-`[... zygos input was cut by `head -n N` before this filter saw it; its counts
-describe only those lines ...]`, and the result is taken only if still smaller
+`[... zygos input may have been cut by `head -n N` before this filter saw it;
+its counts describe only the lines it saw ...]`, and the result is taken only if still smaller
 than the input.
 
 **Exit status.** A pipeline's exit status is the consumer's (no `pipefail`), so
@@ -942,8 +973,13 @@ the `du`/`wc` exclusion, the table-entry restriction, the digit check (`tail
 the gh `--json`, docker `--format` and kubectl `-o` bypasses, the user-path
 refusal, the three mutating lists, the log JSON passthroughs, the error bucket,
 the minimum log size, the attention rows past the cap, the readiness check, the
-compose-build error check, the watch-snapshot dedup and the run-view success
-filter each have a mutant.
+compose-build error check (also behind a step prefix), the capped-cut
+selection drop, the listing diagnostic check, the markdown fence close, the
+find-action checks, the prefixed-blank and prefixed-JSON log rules, the run-view success
+filter, the BuildKit step-body words, the any-line JSON check, the Go-qualified frame
+symbol, the offset-less Go frame (a Go frame holding an error word has a mutant too),
+the error-reading prefixed line, the non-blank log minimum, the blockquote fence and the
+`gh pr diff --patch` bypass each have a mutant.
 
 Not verified against live tools: `docker` and `kubectl` tables and `gh`'s
 non-TTY text were written from their documented and observed formats; the

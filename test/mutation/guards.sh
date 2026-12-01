@@ -200,6 +200,9 @@ mutate "longtail: a budget or pattern failure aborts the whole entry" "src/worke
 mutate "longtail: a match_output unless that also matches skips the short-circuit" "src/worker/filter/longtail.zig" \
   "s|if \(try unless_re\.isMatchIn\(arena, blob, budget\)\) continue;||"
 
+mutate "trim: a capped bash reply is never table-filtered" "$T" \
+  "s/ or sel\.family == \.long_tail\)\) null/)) null/"
+
 mutate "trim: the long-tail table runs only on a proven exit 0 from the harness shell" "$T" \
   "s|sel\.family == \.long_tail and !\(call\.harness_bash and call\.exit_zero\)|sel.family == .long_tail and false|"
 
@@ -212,10 +215,13 @@ mutate "dispatch: the table is consulted after the other families (du stays list
 LT=src/worker/filter/longtail.zig
 
 mutate "longtail: the short-circuit fires only when little content survives the strip" "$LT" \
-  "s| and countNonBlank\(shown\.items\) <= short_circuit_max_lines||"
+  "s| and countNonBlank\(shown\.items\) <= shortCircuitMax\(entry\)||"
 
 mutate "longtail: output that parses as JSON passes through" "$LT" \
-  "s|    if \(try parsesAsJson\(arena, text\)\) return null;\n||"
+  "s|    if \(try parsesAsJson\(arena, seen\)\) return null;\n||"
+
+mutate "longtail: the guards judge ANSI-stripped text" "$LT" \
+  "s|const seen = try stripAnsi\(arena, text\);|const seen = text;|"
 
 mutate "longtail: argv[0] must be exactly a tool word" "$LT" \
   "s|hasTool\(&e, word\) and ||"
@@ -229,8 +235,38 @@ mutate "dispatch: yadm diff/show/log use the git filters" "$D" \
 mutate "dispatch: terraform verbs are mutating unless allow-listed" "$D" \
   "s|\"plan\", \"show\", \"validate\"|\"plan\", \"apply\", \"show\", \"validate\"|"
 
-mutate "dispatch: a --fix or --write flag is mutating" "$D" \
-  "s|\"--fix\", \"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+mutate "dispatch: a --write or --apply flag is mutating" "$D" \
+  "s|\"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+
+mutate "dispatch: a --fix-prefixed flag is mutating" "$D" \
+  "s|or std\.mem\.startsWith\(u8, t, \"--fix\"\)|or false|"
+
+mutate "dispatch: markdownlint -f is mutating" "$D" \
+  "s|std\.mem\.eql\(u8, t, \"-f\"\)\) return true;|false) return true;|"
+
+mutate "dispatch: a quoted mutating flag is decoded before the compare" "$D" \
+  "s|const t = decoded orelse continue;|const t = raw;|"
+
+mutate "dispatch: an undecodable argument is not mutating by itself" "$D" \
+  "s|const t = decoded orelse continue;|const t = decoded orelse return true;|"
+
+mutate "dispatch: an expanding argument is checked for flag text" "$D" \
+  "s| or std\.mem\.indexOfScalar\(u8, raw, '\\\$'\) != null||"
+
+mutate "dispatch: an escaped flag spelling is still mutating" "$D" \
+  "s|if \(c == [^\n]* or c == [^\n]* or c == [^\n]*\) continue;||"
+
+mutate "dispatch: a glob in argv[0] never routes to the table" "$D" \
+  "s|    if \(std\.mem\.indexOfAny\(u8, head, \"\*\?\[\{~\"\) != null\) return null;\n||"
+
+mutate "longtail: brew install collapses only the up-to-date case" "$LT" \
+  "s|return if \(std\.mem\.eql\(u8, entry\.name, \"brew-install\"\)\) \"already installed and up-to-date\" else null;|return null;|"
+
+mutate "longtail: the up-to-date phrase is read from the surviving lines" "$LT" \
+  "s|std\.mem\.indexOf\(u8, surviving, n\)|std.mem.indexOf(u8, blob, n)|"
+
+mutate "longtail: stripAnsi accepts colon-form SGR parameters" "$LT" \
+  "s| or line\[j\] == ':'\)|)|"
 
 mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/filter/regex.zig" \
   "s|if \(loops and nullable\(atom\)\) return error\.InvalidPattern;|if (loops and false) return error.InvalidPattern;|"
@@ -267,7 +303,7 @@ mutate "dispatch: gh --json and friends bypass the filter" "$D" \
   "s|const gh_json_flags = \.\{ \"json\", |const gh_json_flags = .{ |"
 
 mutate "dispatch: docker ps --format and -q bypass the filter" "$D" \
-  "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\" \}, \"q\"\)\) return null;\n        return \.\{ \.family = \.docker, \.filter = &container\.dockerPs \};|return .{ .family = .docker, .filter = &container.dockerPs };|"
+  "s|if \(hasBypassFlag\(it, &\.\{ \"format\", \"quiet\", \"no-trunc\", \"size\" \}, \"qs\"\)\) return null;\n        return .{ .family = .docker, .filter = &container.dockerPs };|return .{ .family = .docker, .filter = &container.dockerPs };|"
 
 mutate "dispatch: kubectl get -o and -w bypass the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"L\"|"
@@ -287,14 +323,11 @@ mutate "dispatch: state-changing kubectl commands are mutating" "$D" \
 mutate "logs: output of one JSON value per line passes through" "$LG" \
   "s|    if \(try longtail\.parsesAsJson\(arena, text\)\) return null;\n||"
 
-mutate "logs: logs whose first line is a JSON object pass through" "$LG" \
-  "s|    if \(firstLineIsJsonObject\(text\)\) return null;\n||"
+mutate "logs: logs with a JSON object on any line pass through" "$LG" \
+  "s|    if \(anyLineIsJsonObject\(text\)\) return null;\n||"
 
 mutate "logs: error words are filed as errors, not dropped" "$LG" \
   "s|\"error\",\\s+\"fatal\"|\"fatal\"|"
-
-mutate "logs: a short log is left alone" "$LG" \
-  "s|    if \(guard\.countLines\(text\) < min_lines\) return null;\n||"
 
 mutate "container: a container that is not up survives the row cap" "$CT" \
   "s|if \(i < max_containers or e\.attention\)|if (i < max_containers)|"
@@ -305,20 +338,17 @@ mutate "container: a pod that is Running but not ready is listed as an issue" "$
 mutate "container: a compose build with an error line is left alone" "$CT" \
   "s|    if \(guard\.shouldSkipOrErrored\(text\)\) return null;\n\n    var summary|    if (guard.shouldSkip(text)) return null;\n\n    var summary|"
 
-mutate "gh: the latest row per check wins across watch snapshots" "$GH" \
-  "s|                c\.status = status;\n||"
-
 mutate "gh: a run view drops only the successful job and step lines" "$GH" \
   "s|std\.mem\.startsWith\(u8, t, \"[^\"]*2713[^\"]*\"\)|t.len > 0|"
 
 mutate "logs: a klog error line is an error" "$LG" \
-  "s|    if \(isKlogError\(line\)\) return \.error_line;\n||"
+  "s|    if \(isKlogError\(line\) or isServerErrorAccess\(line\)\) return \.error_line;\n||"
 
 mutate "logs: crash words are errors (denied, segmentation fault)" "$LG" \
   "s|\"denied\", |\"\", |"
 
 mutate "logs: stack frames after an error are kept" "$LG" \
-  "s|        if \(kind != \.error_line and in_trace != null and isContinuation\(line\)\) \{|        if (false) {|"
+  "s|        if \(\(kind != \.error_line or go_frame\) and in_trace != null and isContinuation\(line, go_trace\)\) \{|        if (false and go_frame) {|"
 
 mutate "logs: a source line number after a colon is not normalised" "$LG" \
   "s| and !\(i > 0 and line\[i - 1\] == ':'\)||"
@@ -376,6 +406,96 @@ mutate "policy_config: an id is advertised only when the policy allows output_re
 
 mutate "policy_config: an MCP tool named like a built-in is refused" "$PC" \
   "s|if \(std\.mem\.eql\(u8, m\.name, b\.name\)\) return m\.name;|if (false) return m.name;|"
+
+mutate "logs: an access-log 5xx is an error" "$LG" \
+  "s| or isServerErrorAccess\(line\)||"
+
+mutate "logs: line prefixes are read through when classifying" "$LG" \
+  "s|const stripped = classifyBody\(stripPrefixes\(line\)\);|const stripped = Kind.other;|"
+
+mutate "logs: line prefixes are read through when following a trace" "$LG" \
+  "s| or continuationBody\(stripPrefixes\(line\), go_trace\)||"
+
+mutate "logs: Go frames continue a trace after a goroutine line" "$LG" \
+  "s|    if \(!go_trace\) return false;\n||"
+
+mutate "logs: a summary with more lines than the log is not returned" "$LG" \
+  "s|    if \(guard\.countLines\(out\.items\) > guard\.countLines\(text\)\) return null;\n||"
+
+mutate "container: a container still starting its health check survives the row cap" "$CT" \
+  "s| or\n        std\.ascii\.indexOfIgnoreCase\(status, \"health: starting\"\) != null;|;|"
+
+mutate "dispatch: a kubectl bypass flag before the verb or the resource is seen" "$D" \
+  "s|hasBypassFlag\(all_args, (\&\.\{ \x22output\x22)|hasBypassFlag(it, \$1|"
+
+mutate "dispatch: a compose bypass flag before the verb is seen" "$D" \
+  "s|hasBypassFlag\(all_args, \&\.\{ \"quiet\", \"print\", \"progress\" \}, \"\"\)|hasBypassFlag(it, \&.{ \"quiet\", \"print\", \"progress\" }, \"\")|"
+
+mutate "dispatch: docker images --digests bypasses the filter" "$D" \
+  "s|\"no-trunc\", \"digests\" \}|\"no-trunc\" }|"
+
+mutate "dispatch: gh run view --verbose bypasses the filter" "$D" \
+  "s|\x22log-failed\x22, \x22verbose\x22 \}\), \x22qtwv\x22|\x22log-failed\x22 }), \x22qtw\x22|"
+
+mutate "dispatch: docker compose ps --no-trunc bypasses the filter" "$D" \
+  "s|\x22services\x22, \x22json\x22, \x22no-trunc\x22 \}|\x22services\x22, \x22json\x22 }|"
+
+mutate "dispatch: find -delete and -fprint are not a listing" "$D" \
+  "s|\x22-okdir\x22, \x22-delete\x22, \x22-fprint\x22|\x22-okdir\x22, \x22-fprint\x22|"
+
+mutate "dispatch: find with a state-changing action is mutating" "$D" \
+  "s| and findAction\(cmd, false\)\) return true;|and false) return true;|"
+
+mutate "trim: a capped reply behind a pipeline cut runs no filter" "$T" \
+  "s|if \(capped and sel\.cut != null\) null else ||"
+
+mutate "listing: a find, ls or tree diagnostic keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|if \(isToolDiagnostic\(line\)\) return null;||"
+
+mutate "listing: a path-qualified GNU diagnostic keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|std\.fs\.path\.basename\(head\)|head|"
+
+mutate "listing: tree's inline error keeps the listing whole" "src/worker/filter/listing.zig" \
+  "s|    if \(std\.mem\.indexOf\(u8, t, \x22\[error opening dir\]\x22\) != null\) return true;\n||"
+
+mutate "container: a build error behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
+  "s|if \(body\.ptr != line\.ptr and stepBodyFailed\(body\)\) return null;||"
+
+mutate "container: a shell not-found diagnostic in a step leaves compose build alone" "src/worker/filter/container.zig" \
+  "s|\x22not found\x22, ||"
+
+mutate "container: npm ERR! behind a step prefix leaves compose build alone" "src/worker/filter/container.zig" \
+  "s|, \x22ERR!\x22 \}| }|"
+
+mutate "gh: a markdown fence closes only on a run at least as long" "src/worker/filter/gh.zig" \
+  "s|f\.len >= len and ||"
+
+mutate "logs: a line blank after its prefix is skipped" "src/worker/filter/logs.zig" \
+  "s|if \(isBlankBody\(line\)\) continue;\n        total|total|"
+
+mutate "logs: a Go frame with an error word stays in its trace" "src/worker/filter/logs.zig" \
+  "s|\(kind != \.error_line or go_frame\)|(kind != .error_line or (false and go_frame))|"
+
+mutate "logs: prefixed JSON records are structured logs" "src/worker/filter/logs.zig" \
+  "s|stripPrefixes\(std\.mem\.trim\(u8, l, \x22 \\\\t\\\\r\x22\)\)|(std.mem.trim(u8, l, \x22 \\\\t\\\\r\x22))|"
+
+mutate "logs: a Go frame needs a qualified symbol, so an ERROR(...) line is an error" "src/worker/filter/logs.zig" \
+  "s|\(std\.mem\.indexOfScalar\(u8, sym, '\.'\) != null or |(true or |"
+
+mutate "logs: a Go frame without an offset stays in its trace" "src/worker/filter/logs.zig" \
+  "s|        if \(std\.mem\.indexOfScalar\(u8, t, ' '\) != null\) return false;|        if (std.mem.indexOfScalar(u8, t, ' ') != null or std.mem.indexOf(u8, line, \" +0x\") == null) return false;|"
+
+mutate "logs: a prefixed line that reads as an error is never blank" "src/worker/filter/logs.zig" \
+  "s|    return classify\(line\) != \.error_line;|    return true;|"
+
+mutate "logs: blank and prefix-only lines do not count toward the minimum" "src/worker/filter/logs.zig" \
+  "s|    if \(total < min_lines\) return null;\n||"
+
+mutate "gh: a fence behind a blockquote marker is still a fence" "src/worker/filter/gh.zig" \
+  "s| or line\[i\] == '>'\)|)|"
+
+mutate "dispatch: gh pr diff --patch is not filtered" "$D" \
+  "s|\x22name-only\x22, \x22color\x22, \x22patch\x22|\x22name-only\x22, \x22color\x22|"
 
 if [ "$fail" -ne 0 ]; then
   echo
