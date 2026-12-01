@@ -239,7 +239,7 @@ pub fn markdownBody(arena: std.mem.Allocator, body: []const u8) error{OutOfMemor
 
 const Fence = struct { ch: u8, len: usize };
 
-/// A line opening a fenced block: up to three spaces, then three or more
+/// A line opening a fenced block: any indent and `>` quote markers, then three or more
 /// backticks or tildes (a backtick fence's info string has no backtick).
 fn fenceOpen(line: []const u8) ?Fence {
     const f = fenceRun(line) orelse return null;
@@ -247,7 +247,7 @@ fn fenceOpen(line: []const u8) ?Fence {
     return .{ .ch = f.ch, .len = f.len };
 }
 
-/// A line closing a fence of `ch` and `len`: up to three spaces, a run of the
+/// A line closing a fence of `ch` and `len`: the same prefix rule, a run of the
 /// same char at least as long, then only whitespace.
 fn isFenceClose(line: []const u8, ch: u8, len: usize) bool {
     const f = fenceRun(line) orelse return false;
@@ -257,9 +257,11 @@ fn isFenceClose(line: []const u8, ch: u8, len: usize) bool {
 const FenceRun = struct { ch: u8, len: usize, after: usize };
 
 fn fenceRun(line: []const u8) ?FenceRun {
+    // After any indent and `>` blockquote markers: a fence nested in a list
+    // item or a quote is still code. Over-protecting only keeps more.
     var i: usize = 0;
-    while (i < line.len and i < 4 and line[i] == ' ') i += 1;
-    if (i > 3 or i >= line.len) return null;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t' or line[i] == '>')) i += 1;
+    if (i >= line.len) return null;
     const ch = line[i];
     if (ch != '`' and ch != '~') return null;
     var j = i;
@@ -492,6 +494,19 @@ test "S8.8 markdown body: a fence marker inside a code line does not close the b
     defer a.deinit();
     const got = try markdownBody(arenaFor(&a), "intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n<!-- drop -->\nend\n");
     try testing.expectEqualStrings("intro\n```\nuse ``` inside code\n<!-- keep -->\n```\n\nend", got);
+}
+
+test "S8.8 markdown body: a fence nested in a list item or a blockquote keeps its content" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const listed = try markdownBody(arenaFor(&a), "- deploy\n  - apply this manifest:\n    ```yaml\n    apiVersion: v1\n    kind: ConfigMap\n\n    ---\n    <!-- keep me -->\n    apiVersion: v1\n    ```\n<!-- drop -->\nend\n");
+    try testing.expect(std.mem.indexOf(u8, listed, "    ---\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "<!-- keep me -->") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "<!-- drop -->") == null);
+    const quoted = try markdownBody(arenaFor(&a), "> quote\n> ```\n> <!-- keep -->\n> ---\n> ```\n<!-- drop -->\nend\n");
+    try testing.expect(std.mem.indexOf(u8, quoted, "> <!-- keep -->") != null);
+    try testing.expect(std.mem.indexOf(u8, quoted, "> ---") != null);
+    try testing.expect(std.mem.indexOf(u8, quoted, "<!-- drop -->") == null);
 }
 
 test "S8.8 markdown body: a four-backtick fence closes only on four or more" {

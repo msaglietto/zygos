@@ -919,7 +919,7 @@ fn ghRoute(cmd: []const u8) ?Selection {
             return .{ .family = .gh, .filter = &gh.view };
         }
         if (eq(u8, verb, "diff")) {
-            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "name-only", "color" }), "qtw")) return null;
+            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "name-only", "color", "patch" }), "qtw")) return null;
             return .{ .family = .gh, .filter = &git.diff };
         }
         if (eq(u8, verb, "list")) {
@@ -1962,6 +1962,7 @@ test "S8.8: gh bypass flags and untouched subcommands select nothing" {
         "gh run view 123 -v",
         "gh run list -q '.[0]'",
         "gh pr diff 42 --name-only",
+        "gh pr diff 42 --patch",
         "gh pr merge 42 --squash",
         "gh pr create --fill",
         "gh pr comment 42 --body hi",
