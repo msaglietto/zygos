@@ -79,7 +79,11 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     // A flag that rewrites files in place, whatever the tool.
     {
         var scan = argv.*;
-        while (scan.next()) |t| {
+        var buf: [256]u8 = undefined;
+        while (scan.next()) |raw| {
+            // The shell hands the program the unquoted word; one that cannot
+            // be decoded counts as mutating.
+            const t = decodeWord(&buf, raw) orelse return true;
             if (inList(t, &.{ "--fix", "--write", "--apply", "--apply-unsafe", "--unsafe" })) return true;
         }
     }
@@ -121,7 +125,7 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     if (std.mem.eql(u8, exe, "brew")) {
         const sub = nextWord(argv) orelse return false;
         // Read-only allow-list: any other verb changes the machine.
-        return !inList(sub, &.{ "list", "ls", "info", "desc", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "home", "--version", "--prefix", "--cellar", "--repository", "help", "commands", "log", "cat", "formulae", "casks" });
+        return !inList(sub, &.{ "list", "ls", "info", "desc", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "home", "help", "commands", "log", "cat", "formulae", "casks" });
     }
     if (inList(exe, &.{ "pnpm", "npm", "yarn" })) {
         // A bare `yarn` installs.
@@ -271,6 +275,8 @@ fn longTailRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
     // `select` has already required a literal argv[0].
     const head = it.next() orelse return null;
+    // A glob or tilde can resolve to any executable.
+    if (std.mem.indexOfAny(u8, head, "*?[{~") != null) return null;
     // `./run.sh`, `bin/make`, `~/bin/df`: the user's own program, whatever its
     // name. Only an absolute path into a system or package-manager prefix is
     // the tool itself.
@@ -1279,6 +1285,21 @@ test "S8.7: wrappers and a path-qualified argv[0] still select the table" {
     try testing.expectEqual(Family.long_tail, select("bash", "/bin/df -h").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "cd /app && terraform plan").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "df -h 2>&1").?.family);
+}
+
+test "S8.7: a quoted mutating flag is still mutating" {
+    try testing.expect(isMutating("bash", "biome check --write ."));
+    try testing.expect(isMutating("bash", "biome check '--write' ."));
+    try testing.expect(isMutating("bash", "biome check \"--write\" ."));
+    try testing.expect(isMutating("bash", "biome check --wr\\ite ."));
+}
+
+test "S8.7: a glob in argv[0] never routes to the table" {
+    try testing.expect(select("bash", "/usr/local/*/make all") == null);
+    try testing.expect(select("bash", "/usr/bin/m?ke all") == null);
+    try testing.expect(select("bash", "/usr/bin/[m]ake all") == null);
+    try testing.expect(select("bash", "/usr/bin/{make,x} all") == null);
+    try testing.expect(select("bash", "~/make all") == null);
 }
 
 test "S8.7: existing families keep precedence over the table" {
