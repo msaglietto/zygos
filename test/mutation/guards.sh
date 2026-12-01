@@ -201,7 +201,7 @@ mutate "longtail: a match_output unless that also matches skips the short-circui
   "s|if \(try unless_re\.isMatchIn\(arena, blob, budget\)\) continue;||"
 
 mutate "trim: a capped bash reply is never table-filtered" "$T" \
-  "s/ or sel\.family == \.long_tail\)) null/)) null/"
+  "s/ or sel\.family == \.long_tail\)\) null/)) null/"
 
 mutate "trim: the long-tail table runs only on a proven exit 0 from the harness shell" "$T" \
   "s|sel\.family == \.long_tail and !\(call\.harness_bash and call\.exit_zero\)|sel.family == .long_tail and false|"
@@ -218,7 +218,10 @@ mutate "longtail: the short-circuit fires only when little content survives the 
   "s| and countNonBlank\(shown\.items\) <= shortCircuitMax\(entry\)||"
 
 mutate "longtail: output that parses as JSON passes through" "$LT" \
-  "s|    if \(try parsesAsJson\(arena, text\)\) return null;\n||"
+  "s|    if \(try parsesAsJson\(arena, seen\)\) return null;\n||"
+
+mutate "longtail: the guards judge ANSI-stripped text" "$LT" \
+  "s|const seen = if \(entry\.strip_ansi\) try stripAnsi\(arena, text\) else text;|const seen = text;|"
 
 mutate "longtail: argv[0] must be exactly a tool word" "$LT" \
   "s|hasTool\(&e, word\) and ||"
