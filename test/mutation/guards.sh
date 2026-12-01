@@ -329,9 +329,6 @@ mutate "logs: logs with a JSON object on any line pass through" "$LG" \
 mutate "logs: error words are filed as errors, not dropped" "$LG" \
   "s|\"error\",\\s+\"fatal\"|\"fatal\"|"
 
-mutate "logs: a short log is left alone" "$LG" \
-  "s|    if \(guard\.countLines\(text\) < min_lines\) return null;\n||"
-
 mutate "container: a container that is not up survives the row cap" "$CT" \
   "s|if \(i < max_containers or e\.attention\)|if (i < max_containers)|"
 

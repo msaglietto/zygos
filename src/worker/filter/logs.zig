@@ -45,7 +45,6 @@ const Groups = std.StringArrayHashMapUnmanaged(Group);
 
 pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkip(text)) return null;
-    if (guard.countLines(text) < min_lines) return null;
     // Structured logs (one JSON object per line) are data: folding them would
     // hand back text no parser reads.
     if (try longtail.parsesAsJson(arena, text)) return null;
