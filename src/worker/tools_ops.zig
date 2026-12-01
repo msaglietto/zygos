@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const fork_guard = @import("fork_guard.zig");
 const clock = @import("../kernel/clock.zig");
+const fdstat = @import("../kernel/fdstat.zig");
 
 // popen is not used: bash needs an env-scrubbed child (secrets stay out of
 // model-reachable output), and popen offers no env control. libc-backed
@@ -287,10 +288,6 @@ fn resolveContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8,
     return .{ .path = joined, .root_len = root_real.len };
 }
 
-fn isRegular(st: c.Stat) bool {
-    return (@as(u32, @intCast(st.mode)) & 0o170000) == 0o100000;
-}
-
 const Loaded = struct {
     /// Resolved absolute path. Owned.
     real: []u8,
@@ -313,9 +310,8 @@ fn loadContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8) Op
     const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
     if (fd < 0) return failedOpen();
     defer _ = c.close(fd);
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.OpenFailed;
-    if (!isRegular(st)) return error.NotRegular;
+    const mode = fdstat.modeOfFd(fd) orelse return error.OpenFailed;
+    if (!fdstat.isRegular(mode)) return error.NotRegular;
 
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -330,7 +326,7 @@ fn loadContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8) Op
     return .{
         .real = target.path,
         .content = buf.toOwnedSlice(gpa) catch return error.OutOfMemory,
-        .mode = @as(u32, @intCast(st.mode)) & 0o7777,
+        .mode = mode & 0o7777,
     };
 }
 
@@ -401,9 +397,8 @@ pub fn writeFileContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []con
     var fd = c.open(path_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
     if (fd >= 0) {
         errdefer _ = c.close(fd);
-        var st: c.Stat = undefined;
-        if (c.fstat(fd, &st) != 0) return error.OpenFailed;
-        if (!isRegular(st)) return error.NotRegular;
+        const mode = fdstat.modeOfFd(fd) orelse return error.OpenFailed;
+        if (!fdstat.isRegular(mode)) return error.NotRegular;
         if (c.ftruncate(fd, 0) != 0) return error.AccessDenied;
     } else if (errnoIs(.NOENT)) {
         fd = c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o644));
@@ -1073,8 +1068,6 @@ test "editFile: an empty old, an identical new, a missing file and a binary file
     try expectRejectedAny(try editFile(testing.allocator, ws, "latin.txt", "caf", "x", false));
 }
 
-extern "c" fn stat(path: [*:0]const u8, buf: *c.Stat) c_int;
-
 test "editFile: the file mode is kept" {
     var t = try TestWs.init();
     defer t.deinit();
@@ -1086,9 +1079,8 @@ test "editFile: the file mode is kept" {
     defer testing.allocator.free(abs_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(abs_z, 0o750));
     _ = try editFile(testing.allocator, ws, "run.sh", "echo old", "echo new", false);
-    var st: c.Stat = undefined;
-    try testing.expectEqual(@as(c_int, 0), stat(abs_z, &st));
-    try testing.expectEqual(@as(u32, 0o750), @as(u32, @intCast(st.mode)) & 0o777);
+    const mode = fdstat.modeOfPath(abs_z) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0o750), mode & 0o777);
 }
 
 test "editFile: a CRLF file stays CRLF, and a multi-line old written with LF still matches" {
