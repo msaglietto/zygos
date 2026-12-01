@@ -53,6 +53,7 @@ pub const policy_rules_key = "rules";
 pub const policy_tool_key = "tool";
 pub const policy_verdict_key = "verdict";
 pub const policy_step_key = "step";
+pub const policy_risk_key = "risk";
 /// The only source today: the operator's `zygos.zon` `.policy`.
 pub const policy_source_config = "config";
 
@@ -160,11 +161,14 @@ fn policyFragment(gpa: std.mem.Allocator, rules: ?[]const policy_mod.Rule) error
     w.print(",\"{s}\":{{\"{s}\":\"{s}\",\"{s}\":[", .{ policy_key, policy_source_key, policy_source_config, policy_rules_key }) catch return error.OutOfMemory;
     for (list, 0..) |r, i| {
         if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
-        w.print("{{\"{s}\":{f},\"{s}\":\"{t}\",\"{s}\":{f}}}", .{
+        w.print("{{\"{s}\":{f},\"{s}\":\"{t}\",\"{s}\":{f}", .{
             policy_tool_key,    json.fmt(r.tool, .{}),
             policy_verdict_key, r.verdict,
             policy_step_key,    json.fmt(r.step, .{}),
         }) catch return error.OutOfMemory;
+        // Only a rule with a risk carries the key, so a risk-less list keeps its bytes.
+        if (r.risk) |risk| w.print(",\"{s}\":\"{t}\"", .{ policy_risk_key, risk }) catch return error.OutOfMemory;
+        w.writeByte('}') catch return error.OutOfMemory;
     }
     w.writeAll("]}") catch return error.OutOfMemory;
     return out.toOwnedSlice() catch error.OutOfMemory;
@@ -336,7 +340,12 @@ fn parsePolicy(arena: std.mem.Allocator, obj: json.ObjectMap) error{OutOfMemory}
             .null => null,
             else => return policyRefusedAt(arena, i, "bad step"),
         } else null;
-        rule.* = .{ .tool = tool, .verdict = verdict, .step = step };
+        const risk: ?[]const u8 = if (item.object.get(policy_risk_key)) |rv2| switch (rv2) {
+            .string => |t| if (std.mem.eql(u8, t, @tagName(policy_mod.Risk.destructive))) t else return policyRefusedAt(arena, i, "bad risk"),
+            .null => null,
+            else => return policyRefusedAt(arena, i, "bad risk"),
+        } else null;
+        rule.* = .{ .tool = tool, .verdict = verdict, .step = step, .risk = risk };
     }
     return .{ .policy = .{ .source = source, .rules = rules } };
 }
@@ -891,4 +900,32 @@ test "policy: a missing source reads as config; a null step is no step" {
     try testing.expectEqualStrings("config", p.policy.?.source);
     try testing.expect(p.policy.?.rules[0].step == null);
     try testing.expect(p.policy.?.rules[1].step == null);
+}
+
+test "start round-trips a rule's risk and leaves risk-less rules byte for byte" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rules = [_]policy_mod.Rule{
+        .{ .tool = "bash", .verdict = .ask, .risk = .destructive },
+        .{ .tool = "bash", .verdict = .allow },
+    };
+    var params = steps_params;
+    params.policy = &rules;
+    const body = try build(arena, params);
+    try testing.expect(std.mem.indexOf(u8, body,
+        \\[{"tool":"bash","verdict":"ask","step":null,"risk":"destructive"},{"tool":"bash","verdict":"allow","step":null}]
+    ) != null);
+    const p = try parse(arena, body);
+    const pol = p.policy orelse return error.TestExpectedPolicy;
+    try testing.expectEqualStrings("destructive", pol.rules[0].risk.?);
+    try testing.expect(pol.rules[1].risk == null);
+
+    try expectPolicyRefusal("policy[0]: bad risk",
+        \\,"policy":{"source":"config","rules":[{"tool":"bash","verdict":"ask","risk":"safe"}]}
+    );
+    try expectPolicyRefusal("policy[0]: bad risk",
+        \\,"policy":{"source":"config","rules":[{"tool":"bash","verdict":"ask","risk":3}]}
+    );
 }

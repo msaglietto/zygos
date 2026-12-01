@@ -969,6 +969,355 @@ mutate "check: a steer survives a check step" "$M" \
 mutate "check: the check bus timeout outlasts the longest limit" "src/worker/mission_boot.zig" \
   "s#max_check_timeout_ms\\) \\+ 60_000#max_check_timeout_ms) - 60_000#"
 # --- end command steps ---
+# Step 10a: command risk (docs/specs/command-risk.md) and the `.policy` risk rule.
+CR=src/worker/command_risk.zig
+POL=src/worker/policy.zig
+ST=src/worker/mission/start.zig
+
+mutate "command_risk: a substitution inside double quotes is unreadable" "$CR" \
+  "s#q == \x27\x24\x27 and#false and#"
+
+mutate "command_risk: a backtick is unreadable" "$CR" \
+  "s#\x27\x60\x27, \x27\\(\x27, \x27\\)\x27 =>#\x27\\(\x27, \x27\\)\x27 =>#"
+
+mutate "command_risk: a subshell parenthesis is unreadable" "$CR" \
+  "s#\x27\x60\x27, \x27\\(\x27, \x27\\)\x27 =>#\x27\x60\x27 =>#"
+
+mutate "command_risk: a line the parser fails on is destructive" "$CR" \
+  "s#split\\(arena, command\\) catch return \\.destructive#split(arena, command) catch return .safe#"
+
+mutate "command_risk: a semicolon ends a piece" "$CR" \
+  "s#\x27\\\\n\x27, \x27;\x27 =>#\x27\\\\n\x27 =>#"
+
+mutate "command_risk: a pipe ends a piece" "$CR" \
+  "s#(\x27\\|\x27 => \\{\n\\s+try endWord\\([^\n]*\n)\\s+try endPiece\\([^\n]*\n#\$1#"
+
+mutate "command_risk: double quotes hide a semicolon" "$CR" \
+  "s#\x27\x22\x27 => \\{#\x27\\\\x01\x27 => {#"
+
+mutate "command_risk: an absolute path is outside" "$CR" \
+  "s#if \\(path\\[0\\] == \x27/\x27 or path\\[0\\] == \x27~\x27 or#if (path[0] == \x27~\x27 or#"
+
+mutate "command_risk: a path with a variable is outside" "$CR" \
+  "s# or std\\.mem\\.indexOfScalar\\(u8, path, \x27\x24\x27\\) != null##"
+
+mutate "command_risk: a path that climbs out is outside" "$CR" \
+  "s#if \\(w\\.depth < 0 or st\\.uncertain\\)#if (st.uncertain)#"
+
+mutate "command_risk: a .git component is flagged" "$CR" \
+  "s#        if \\(couldBeGit\\(comp\\)\\) w\\.git = true;\n##"
+
+mutate "command_risk: rm of the workspace root is destructive" "$CR" \
+  "s#    if \\(w\\.depth == 0\\) return true;\n##"
+
+mutate "command_risk: rm of a bare glob in the root is destructive" "$CR" \
+  "s#return w\\.depth == 1 and w\\.last_glob;#return false;#"
+
+mutate "command_risk: /dev/null is a fine redirect target" "$CR" \
+  "s#    if \\(isStdDevice\\(path\\)\\) return false;\n##"
+
+mutate "command_risk: mv is a writer" "$CR" \
+  "s#\\{ \x22mv\x22, #{ #"
+
+mutate "command_risk: chmod is a writer" "$CR" \
+  "s#\x22chmod\x22, ##"
+
+mutate "command_risk: tee is a writer" "$CR" \
+  "s#\x22tee\x22, ##"
+
+mutate "command_risk: cp judges its destination" "$CR" \
+  "s#return writeBad\\(st, ops\\[ops\\.len - 1\\]\\);#return false;#"
+
+mutate "command_risk: cp -t names the destination" "$CR" \
+  "s#            if \\(k \\+ 1 < args\\.len\\) return writeBad\\(st, args\\[k \\+ 1\\]\\);\n##"
+
+mutate "command_risk: dd is irreversible" "$CR" \
+  "s#always_destructive = \\[_\\]\\[\\]const u8\\{ \x22dd\x22, #always_destructive = [_][]const u8{ #"
+
+mutate "command_risk: shred is irreversible" "$CR" \
+  "s#\x22shred\x22, ##"
+
+mutate "command_risk: sudo is irreversible" "$CR" \
+  "s#\x22sudo\x22, ##"
+
+mutate "command_risk: doas is irreversible" "$CR" \
+  "s#\x22doas\x22, ##"
+
+mutate "command_risk: eval is unreadable" "$CR" \
+  "s#\x22eval\x22, ##"
+
+mutate "command_risk: source is unreadable" "$CR" \
+  "s#\x22source\x22, ##"
+
+mutate "command_risk: mkfs is irreversible" "$CR" \
+  "s# or std\\.mem\\.startsWith\\(u8, cmd, \x22mkfs\x22\\)##"
+
+mutate "command_risk: env is a wrapper" "$CR" \
+  "s#\\{ \x22env\x22, #{ #"
+
+mutate "command_risk: nohup is a wrapper" "$CR" \
+  "s#\x22nohup\x22, ##"
+
+mutate "command_risk: timeout is a wrapper" "$CR" \
+  "s#\x22timeout\x22, ##"
+
+mutate "command_risk: a leading assignment is skipped" "$CR" \
+  "s#if \\(isAssignment\\(w\\) or in\\(&prefix_words, w\\)\\)#if (in(\&prefix_words, w))#"
+
+mutate "command_risk: do is skipped to find the command" "$CR" \
+  "s#\x22do\x22, ##"
+
+mutate "command_risk: then is skipped to find the command" "$CR" \
+  "s#\x22then\x22, ##"
+
+mutate "command_risk: a command word with a variable is unreadable" "$CR" \
+  "s#    if \\(std\\.mem\\.indexOfScalar\\(u8, word, \x27\x24\x27\\) != null\\) return true;\n##"
+
+mutate "command_risk: a shell is judged" "$CR" \
+  "s#return shellDestructive\\(args\\);#return false;#"
+
+mutate "command_risk: sh -c is unreadable" "$CR" \
+  "s#std\\.mem\\.indexOfScalar\\(u8, a, \x27c\x27\\) != null\\) return true;#false) return true;#"
+
+mutate "command_risk: a shell that reads stdin is unreadable" "$CR" \
+  "s#\\}\n    return true;\n\\}\n\n/// Destination#}\n    return false;\n}\n\n/// Destination#"
+
+mutate "command_risk: cd moves the tracked directory" "$CR" \
+  "s#    st\\.depth = w\\.depth;\n##"
+
+mutate "command_risk: cd out of the workspace is tracked" "$CR" \
+  "s#        cd\\(st, ops\\);#        {}#"
+
+mutate "command_risk: a bare cd leaves the workspace" "$CR" \
+  "s#st\\.cwd_out = true; // home#// home#"
+
+mutate "command_risk: git push --force is destructive" "$CR" \
+  "s#std\\.mem\\.startsWith\\(u8, a, \x22--force\x22\\) or ##"
+
+mutate "command_risk: git push -f is destructive" "$CR" \
+  "s#            if \\(isFlag\\(a\\) and a\\[1\\] != \x27-\x27 and std\\.mem\\.indexOfAny\\(u8, a, \x22fd\x22\\) != null\\) return true;\n##"
+
+mutate "command_risk: a +ref push is a force" "$CR" \
+  "s#            if \\(a\\.len > 1 and \\(a\\[0\\] == \x27\\+\x27 or a\\[0\\] == \x27:\x27\\)\\) return true;\n##"
+
+mutate "command_risk: git reset --hard is destructive" "$CR" \
+  "s#\x22--hard\x22#\x22--hrad\x22#"
+
+mutate "command_risk: git clean is destructive unless a dry run" "$CR" \
+  "s#return !\\(hasFlag\\(rest, \x22--dry-run\x22, \x27n\x27\\)\\);#return false;#"
+
+mutate "command_risk: git checkout -f is destructive" "$CR" \
+  "s#        if \\(hasFlag\\(rest, \x22--force\x22, \x27f\x27\\)\\) return true;\n##"
+
+mutate "command_risk: git checkout . is destructive" "$CR" \
+  "s#(hasFlag\\(rest, \x22--force\x22, \x27f\x27\\)\\) return true;\n        )return dotPathspec\\(rest\\);#\$1return false;#"
+
+mutate "command_risk: git restore . is destructive" "$CR" \
+  "s#return !staged_only and dotPathspec\\(rest\\);#return false;#"
+
+mutate "command_risk: git restore --staged is only the index" "$CR" \
+  "s#\\) staged_only = true;#) staged_only = false;#"
+
+mutate "command_risk: git -C outside is destructive" "$CR" \
+  "s#if \\(k >= args\\.len or walk\\(st, args\\[k\\]\\)\\.outside\\) return true;#if (k >= args.len) return true;#"
+
+mutate "command_risk: xargs runs an unknown command" "$CR" \
+  "s#return !in\\(&readers, basename\\(a\\)\\);#return false;#"
+
+mutate "command_risk: xargs of a reader is left alone" "$CR" \
+  "s#return !in\\(&readers, basename\\(a\\)\\);#return true;#"
+
+mutate "command_risk: find -delete is destructive" "$CR" \
+  "s#        if \\(std\\.mem\\.eql\\(u8, a, \x22-delete\x22\\)\\) return true;\n##"
+
+mutate "command_risk: find -exec of a writer is destructive" "$CR" \
+  "s#            if \\(!in\\(&readers, basename\\(args\\[k \\+ 1\\]\\)\\)\\) return true;\n##"
+
+mutate "command_risk: ANSI-C quoting is unreadable" "$CR" \
+  "s#cmd\\[i \\+ 1\\] == \x27\\\\\x27\x27\\) return error\\.Unreadable;#cmd[i + 1] == \x27\\\\\x27\x27) {}#"
+
+mutate "command_risk: a NUL byte is destructive" "$CR" \
+  "s#indexOfScalar\\(u8, command, 0\\) != null\\) return \\.destructive;#indexOfScalar(u8, command, 0) != null) return .safe;#"
+
+mutate "command_risk: a function definition is unreadable" "$CR" \
+  "s#    if \\(std\\.mem\\.eql\\(u8, ws\\[0\\], \x22function\x22\\)\\) return true;\n##"
+
+mutate "command_risk: a shell reading a script from stdin via - is unreadable" "$CR" \
+  "s#        if \\(std\\.mem\\.eql\\(u8, a, \x22-\x22\\)\\) return true;[^\n]*\n##"
+
+mutate "command_risk: env -S and -C hide the command" "$CR" \
+  "s#            if \\(is_env and std\\.mem\\.indexOfAny\\(u8, w\\[1\\.\\.\\], \x22SC\x22\\) != null\\) return null;\n##"
+
+mutate "command_risk: env --split-string and --chdir hide the command" "$CR" \
+  "s#            if \\(is_env and \\(std\\.mem\\.startsWith\\(u8, w, \x22--split-string\x22\\) or std\\.mem\\.startsWith\\(u8, w, \x22--chdir\x22\\)\\)\\) return null;\n##"
+
+mutate "command_risk: env - is skipped" "$CR" \
+  "s#if \\(is_env and std\\.mem\\.eql\\(u8, w, \x22-\x22\\)\\) \\{#if (false and is_env and std.mem.eql(u8, w, \x22-\x22)) {#"
+
+mutate "command_risk: timeout's duration is skipped" "$CR" \
+  "s#if \\(is_timeout and !duration_seen#if (!is_timeout and !duration_seen#"
+
+mutate "command_risk: timeout -s takes an argument" "$CR" \
+  "s#return c == \x27s\x27 or c == \x27k\x27;#return c == \x27k\x27;#"
+
+mutate "command_risk: timeout -k takes an argument" "$CR" \
+  "s#return c == \x27s\x27 or c == \x27k\x27;#return c == \x27s\x27;#"
+
+mutate "command_risk: env -u takes an argument" "$CR" \
+  "s#return c == \x27u\x27;#return false;#"
+
+mutate "command_risk: nice -n takes an argument" "$CR" \
+  "s#return c == \x27n\x27;#return false;#"
+
+mutate "command_risk: time -f takes an argument" "$CR" \
+  "s#return c == \x27f\x27 or c == \x27o\x27;#return c == \x27o\x27;#"
+
+mutate "command_risk: time -o takes an argument" "$CR" \
+  "s#return c == \x27f\x27 or c == \x27o\x27;#return c == \x27f\x27;#"
+
+mutate "command_risk: stdbuf -o takes an argument" "$CR" \
+  "s#return c == \x27i\x27 or c == \x27o\x27 or c == \x27e\x27;#return c == \x27i\x27 or c == \x27e\x27;#"
+
+mutate "command_risk: ionice -c takes an argument" "$CR" \
+  "s#return c == \x27c\x27 or c == \x27n\x27 or c == \x27p\x27;#return c == \x27n\x27 or c == \x27p\x27;#"
+
+mutate "command_risk: exec -a takes an argument" "$CR" \
+  "s#return c == \x27a\x27;#return false;#"
+
+mutate "command_risk: timeout --signal takes an argument" "$CR" \
+  "s#std\\.mem\\.eql\\(u8, flag, \x22--signal\x22\\) or ##"
+
+mutate "command_risk: env --unset takes an argument" "$CR" \
+  "s#return std\\.mem\\.eql\\(u8, flag, \x22--unset\x22\\);#return false;#"
+
+mutate "command_risk: nice --adjustment takes an argument" "$CR" \
+  "s#return std\\.mem\\.eql\\(u8, flag, \x22--adjustment\x22\\);#return false;#"
+
+mutate "command_risk: time --format takes an argument" "$CR" \
+  "s#return std\\.mem\\.eql\\(u8, flag, \x22--format\x22\\) or std\\.mem\\.eql\\(u8, flag, \x22--output\x22\\);#return std.mem.eql(u8, flag, \x22--output\x22);#"
+
+mutate "command_risk: time is a wrapper" "$CR" \
+  "s#\x22stdbuf\x22, \x22time\x22, #\x22stdbuf\x22, #"
+
+mutate "command_risk: ionice is a wrapper" "$CR" \
+  "s#, \x22ionice\x22 \\};#};#"
+
+mutate "command_risk: git -c alias is a shell command" "$CR" \
+  "s#            if \\(k < args\\.len and std\\.mem\\.indexOfScalar\\(u8, args\\[k\\], \x27!\x27\\) != null\\) return true;\n##"
+
+mutate "command_risk: git -calias attached is a shell command" "$CR" \
+  "s#\\} else if \\(std\\.mem\\.startsWith\\(u8, a, \x22-c\x22\\) and#} else if (false and std.mem.startsWith(u8, a, \x22-c\x22) and#"
+
+mutate "command_risk: git --namespace takes an argument" "$CR" \
+  "s#std\\.mem\\.eql\\(u8, a, \x22--namespace\x22\\) or ##"
+
+mutate "command_risk: git --super-prefix takes an argument" "$CR" \
+  "s#std\\.mem\\.eql\\(u8, a, \x22--super-prefix\x22\\) or\n\\s+##"
+
+mutate "command_risk: git push -d is destructive" "$CR" \
+  "s#indexOfAny\\(u8, a, \x22fd\x22\\)#indexOfAny(u8, a, \x22f\x22)#"
+
+mutate "command_risk: git switch -f is destructive" "$CR" \
+  "s#return hasFlag\\(rest, \x22--force\x22, \x27f\x27\\) or hasFlag\\(rest, \x22--discard-changes\x22, \x27f\x27\\);#return false;#"
+
+mutate "command_risk: git switch --discard-changes is destructive" "$CR" \
+  "s# or hasFlag\\(rest, \x22--discard-changes\x22, \x27f\x27\\);#;#"
+
+mutate "command_risk: git checkout -- * is destructive" "$CR" \
+  "s#\x22\\./\x22, \x22\\*\x22, #\x22./\x22, #"
+
+mutate "command_risk: pkexec is irreversible" "$CR" \
+  "s#\x22pkexec\x22, ##"
+
+mutate "command_risk: sudoedit is irreversible" "$CR" \
+  "s#\x22sudoedit\x22, ##"
+
+mutate "command_risk: diskutil is irreversible" "$CR" \
+  "s#\x22diskutil\x22, ##"
+
+mutate "command_risk: mke2fs is irreversible" "$CR" \
+  "s#\x22mke2fs\x22, ##"
+
+mutate "command_risk: mkswap is irreversible" "$CR" \
+  "s#, \x22mkswap\x22 \\};#};#"
+
+mutate "command_risk: newfs is irreversible" "$CR" \
+  "s# or std\\.mem\\.startsWith\\(u8, cmd, \x22newfs\x22\\)##"
+
+mutate "command_risk: .git is matched in any case" "$CR" \
+  "s#std\\.ascii\\.eqlIgnoreCase\\(comp, \x22\\.git\x22\\)#std.mem.eql(u8, comp, \x22.git\x22)#"
+
+mutate "command_risk: a dot-led glob could be .git" "$CR" \
+  "s#return comp\\[0\\] == \x27\\.\x27 or comp\\[0\\] == \x27\\{\x27;#return comp[0] == \x27{\x27;#"
+
+mutate "command_risk: a brace set could be .git" "$CR" \
+  "s#return comp\\[0\\] == \x27\\.\x27 or comp\\[0\\] == \x27\\{\x27;#return comp[0] == \x27.\x27;#"
+
+mutate "command_risk: a plain name is not .git" "$CR" \
+  "s#    if \\(std\\.mem\\.indexOfAny\\(u8, comp, \x22\\*\\?\\[\\{\x22\\) == null\\) return false;\n##"
+
+mutate "command_risk: a cd before || leaves the depth unknown" "$CR" \
+  "s#if \\(next_or or piece\\.after_or\\) st#if (false and next_or or piece.after_or) st#"
+
+mutate "command_risk: a cd after || leaves the depth unknown" "$CR" \
+  "s#if \\(next_or or piece\\.after_or\\) st#if (next_or or false and piece.after_or) st#"
+
+mutate "command_risk: an unknown depth makes .. outside" "$CR" \
+  "s# or st\\.uncertain\\) w\\.outside#) w.outside#"
+
+mutate "command_risk: || marks the next piece" "$CR" \
+  "s#                    if \\(cmd\\[i\\] == \x27\\|\x27\\) pending_or = true;\n##"
+
+mutate "command_risk: a piece records that it follows ||" "$CR" \
+  "s#, \\.after_or = pending_or\\.\\* \\}#}#"
+
+mutate "command_risk: || applies to one piece only" "$CR" \
+  "s#    pending_or\\.\\* = false;\n##"
+
+mutate "policy: a risk rule needs a classified call" "$POL" \
+  "s#risk == null or risk\\.\\? != want#risk == null or want == .safe#"
+
+mutate "policy: only a bash call is classified" "$POL" \
+  "s#(bash_function_id\\)\\)) return null;#\$1 return .destructive;#"
+
+mutate "policy: a bash call without input is destructive" "$POL" \
+  "s#get\\(\x22input\x22\\) orelse return \\.destructive;#get(\x22input\x22) orelse return .safe;#"
+
+mutate "policy: a bash call with a non-object input is destructive" "$POL" \
+  "s#if \\(input != \\.object\\) return \\.destructive;#if (input != .object) return .safe;#"
+
+mutate "policy: a bash call without a string command is destructive" "$POL" \
+  "s#\x22command\x22\\) orelse return \\.destructive;#\x22command\x22) orelse return .safe;#"
+
+mutate "policy: the worker keeps a rule's risk" "$POL" \
+  "s#, \\.risk = r\\.risk \\};#};#"
+
+mutate "policy_config: a risk other than destructive refuses" "$PC" \
+  "s#if \\(!std\\.mem\\.eql\\(u8, lit\\.get\\(zoir\\), \x22destructive\x22\\)\\) return#if (lit.get(zoir).len == 0) return#"
+
+mutate "policy_config: a risk rule that cannot match bash refuses" "$PC" \
+  "s#if \\(!policy\\.matches\\(tool, bash\\.name\\) and !policy\\.matches\\(tool, bash\\.function_id\\)\\)#if (false and !policy.matches(tool, bash.name) and !policy.matches(tool, bash.function_id))#"
+
+mutate "policy_config: a parsed rule keeps its risk" "$PC" \
+  "s#\\.step = step, \\.risk = risk \\} \\};#.step = step } };#"
+
+mutate "start: the policy record carries a rule's risk" "$ST" \
+  "s#pub const policy_risk_key = \x22risk\x22;#pub const policy_risk_key = \x22rsk\x22;#"
+
+mutate "start: a policy record with another risk refuses" "$ST" \
+  "s#std\\.mem\\.eql\\(u8, t, \\@tagName\\(policy_mod\\.Risk\\.destructive\\)\\)#true#"
+
+mutate "trace: the policy event writes a rule's risk" "src/worker/trace_event.zig" \
+  "s#,\\\\\x22risk\\\\\x22:\\{f\\}#,\\\\\x22rsk\\\\\x22:{f}#"
+
+mutate "trace: the policy event reads a rule's risk" "src/worker/trace_event.zig" \
+  "s#\\.risk = str\\(item\\.object, \x22risk\x22\\),#.risk = null,#"
+
+mutate "trace: the text render marks a rule's risk" "src/worker/trace.zig" \
+  "s#\x22\\?\\{s\\}\x22, \\.\\{try safe\\(arena, risk\\)#\x22{s}\x22, .{try safe(arena, risk)#"
+
+mutate "agui: the policy projection carries a rule's risk" "src/worker/agui.zig" \
+  "s#if \\(r\\.risk\\) \\|risk\\| try rules\\.print\\(a, \x22,\\\\\x22risk\\\\\x22:\\{f\\}\x22#if (r.risk) |risk| try rules.print(a, \x22,\\\\\x22rsk\\\\\x22:{f}\x22#"
 
 if [ "$fail" -ne 0 ]; then
   echo

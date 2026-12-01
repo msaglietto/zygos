@@ -121,9 +121,11 @@ const Projector = struct {
                 var rules: std.ArrayList(u8) = .empty;
                 for (pol.rules, 0..) |r, i| {
                     if (i > 0) try rules.append(a, ',');
-                    try rules.print(a, "{{\"tool\":{f},\"verdict\":{f},\"step\":{f}}}", .{
+                    try rules.print(a, "{{\"tool\":{f},\"verdict\":{f},\"step\":{f}", .{
                         jstr(r.tool), jstr(r.verdict), json.fmt(r.step, .{}),
                     });
+                    if (r.risk) |risk| try rules.print(a, ",\"risk\":{f}", .{jstr(risk)});
+                    try rules.append(a, '}');
                 }
                 try p.emit("CUSTOM", ts, ",\"name\":\"zygos.policy\",\"value\":{{\"source\":{f},\"rules\":[{s}]}}", .{ jstr(pol.source), rules.items }, .{});
             },
@@ -804,11 +806,13 @@ test "agui projects policy as zygos.policy custom event" {
     try expectProjection("m6",
         \\{"ts":40,"event":"policy","source":"config","rules":[{"tool":"bash","verdict":"deny","step":"architect"},{"tool":"a\"b","verdict":"allow","step":null}]}
         \\{"ts":41,"event":"policy","source":"config","rules":[]}
+        \\{"ts":42,"event":"policy","source":"config","rules":[{"tool":"bash","verdict":"ask","step":null,"risk":"destructive"}]}
         \\
     ,
         \\{"type":"RUN_STARTED","timestamp":40,"threadId":"m6","runId":"m6:1","protocolVersion":"1.0"}
         \\{"type":"CUSTOM","timestamp":40,"name":"zygos.policy","value":{"source":"config","rules":[{"tool":"bash","verdict":"deny","step":"architect"},{"tool":"a\"b","verdict":"allow","step":null}]}}
         \\{"type":"CUSTOM","timestamp":41,"name":"zygos.policy","value":{"source":"config","rules":[]}}
+        \\{"type":"CUSTOM","timestamp":42,"name":"zygos.policy","value":{"source":"config","rules":[{"tool":"bash","verdict":"ask","step":null,"risk":"destructive"}]}}
         \\
     );
 }

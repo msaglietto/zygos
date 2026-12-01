@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [Unreleased] — pending GOAL.md ratification
+
+### Added
+
+- A `.policy` rule can match on what a bash command does. `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` matches only a bash call whose command writes or deletes outside the workspace, is on the short irreversible list (`dd`, `shred`, `mkfs*`, `sudo`, `doas`, `git push --force`, `git reset --hard`, `git clean`, `rm` of the workspace root or `.git`), or cannot be read (`eval`, `$(...)`, backticks, `sh -c`, piping into `sh`, an unbalanced quote). Quoted text is not a command: `echo "rm -rf /"` is safe, `ls; rm -rf /` is not. A rule without `.risk` matches as before, `.risk` on a rule that cannot match bash refuses the config, and the trace's `policy` line shows `?destructive`. The check is lexical, so a path is outside when it is absolute or climbs out with `..`; it is a prompt aid, not a sandbox. The built-in default is unchanged: with no `.policy`, every bash call is still allowed. See `docs/specs/command-risk.md` and `docs/specs/policy-config.md`. Needs a GOAL.md amendment before it ships; no version bump yet.
+
 ## [6.6.0] - 2026-11-30
 
 ### Added

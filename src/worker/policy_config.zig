@@ -126,8 +126,8 @@ pub fn resolve(
     return .{ .rules = rules };
 }
 
-/// One entry. Check order is fixed: unknown key, tool, verdict, step shape,
-/// step existence; the first failure of the first offending entry wins.
+/// One entry. Check order is fixed: unknown key, tool, verdict, risk, step
+/// shape, step existence; the first failure of the first offending entry wins.
 fn parseEntry(
     arena: std.mem.Allocator,
     zoir: Zoir,
@@ -144,6 +144,7 @@ fn parseEntry(
     var tool_node: ?Zoir.Node.Index = null;
     var verdict_node: ?Zoir.Node.Index = null;
     var step_node: ?Zoir.Node.Index = null;
+    var risk_node: ?Zoir.Node.Index = null;
     for (names, 0..) |name_nts, k| {
         const name = name_nts.get(zoir);
         const val = vals.at(@intCast(k));
@@ -153,6 +154,8 @@ fn parseEntry(
             verdict_node = val;
         } else if (std.mem.eql(u8, name, "step")) {
             step_node = val;
+        } else if (std.mem.eql(u8, name, "risk")) {
+            risk_node = val;
         } else return refuse(arena, "policy[{d}]: unknown key \"{s}\"", .{ i, name });
     }
 
@@ -171,6 +174,22 @@ fn parseEntry(
         else => return refuse(arena, "policy[{d}]: bad verdict", .{i}),
     };
 
+    // `.destructive` is the only risk a rule can ask for; the rule then
+    // applies to bash alone, so a pattern that cannot match bash is dead.
+    var risk: ?policy.Risk = null;
+    if (risk_node) |rn| {
+        switch (rn.get(zoir)) {
+            .enum_literal => |lit| {
+                if (!std.mem.eql(u8, lit.get(zoir), "destructive")) return refuse(arena, "policy[{d}]: bad risk", .{i});
+                risk = .destructive;
+            },
+            else => return refuse(arena, "policy[{d}]: bad risk", .{i}),
+        }
+        const bash = base_offered[0];
+        if (!policy.matches(tool, bash.name) and !policy.matches(tool, bash.function_id))
+            return refuse(arena, "policy[{d}]: risk applies to bash only", .{i});
+    }
+
     var step: ?[]const u8 = null;
     if (step_node) |sn| {
         const pattern = switch (sn.get(zoir)) {
@@ -183,7 +202,7 @@ fn parseEntry(
         step = try arena.dupe(u8, pattern);
     }
 
-    return .{ .rule = .{ .tool = try arena.dupe(u8, tool), .verdict = verdict, .step = step } };
+    return .{ .rule = .{ .tool = try arena.dupe(u8, tool), .verdict = verdict, .step = step, .risk = risk } };
 }
 
 fn refuse(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Parsed {
@@ -735,4 +754,34 @@ test "no leaks across resolve and refusal paths" {
             .rules, .refused => {},
         }
     }
+}
+
+test "risk = .destructive round-trips into Rule.risk and absent risk is null" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const resolved = try resolve(testing.allocator, arena,
+        \\.{ .policy = .{
+        \\    .{ .tool = "bash", .risk = .destructive, .verdict = .ask },
+        \\    .{ .tool = "*", .risk = .destructive, .verdict = .deny, .step = "executor" },
+        \\    .{ .tool = "zygos::tools::*", .risk = .destructive, .verdict = .deny },
+        \\    .{ .tool = "*", .verdict = .allow },
+        \\} }
+    , &default_ids);
+    const rules = resolved.rules;
+    try testing.expectEqual(@as(usize, 4), rules.len);
+    try testing.expectEqual(policy.Risk.destructive, rules[0].risk.?);
+    try testing.expectEqual(policy.Risk.destructive, rules[1].risk.?);
+    try testing.expectEqualStrings("executor", rules[1].step.?);
+    try testing.expectEqual(policy.Risk.destructive, rules[2].risk.?);
+    try testing.expect(rules[3].risk == null);
+}
+
+test "risk: a bad value, or a rule that cannot match bash, refuses" {
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .risk = .safe, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: bad risk");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .risk = .nope, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: bad risk");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .risk = \"destructive\", .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: bad risk");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .risk = 1, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: bad risk");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"read_file\", .risk = .destructive, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: risk applies to bash only");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"web_*\", .risk = .destructive, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: risk applies to bash only");
 }

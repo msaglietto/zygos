@@ -30,8 +30,14 @@ tuple of rules:
 ```
 
 - **Entry keys:** `.tool` (required string), `.verdict` (required enum
-  literal: `.allow`, `.deny` or `.ask`), `.step` (optional string). No other
-  key is accepted.
+  literal: `.allow`, `.deny` or `.ask`), `.step` (optional string), `.risk`
+  (optional enum literal, `.destructive` only; pending GOAL.md ratification,
+  draft 2026-11-30). No other key is accepted.
+- **`.risk = .destructive`** limits the rule to bash calls whose command
+  classifies destructive (`docs/specs/command-risk.md`,
+  `docs/specs/policy.md` "`risk`"). A rule without `.risk` matches as
+  before. The unscoped `.{ .tool = "*", .verdict = .allow }` after it keeps
+  every other call allowed.
 - **`.tool`** is a `policy.Rule.tool` pattern: an exact name, or a prefix
   ending in one trailing `*`. As today, the worker tries it against both the
   request's `tool` (the model-facing name) and its `function_id`. A bare
@@ -106,12 +112,14 @@ to the seed and never boots with a partial list.
 | `.policy` is not a tuple, or the file fails to parse as ZON | `policy: malformed` | before kernel boot |
 | `.policy = .{}` | `policy: empty` | before kernel boot |
 | an entry is not a struct literal | `policy[i]: malformed` | before kernel boot |
-| an entry has a key other than `tool`, `verdict`, `step` | `policy[i]: unknown key "<k>"` | before kernel boot |
+| an entry has a key other than `tool`, `verdict`, `step`, `risk` | `policy[i]: unknown key "<k>"` | before kernel boot |
 | no `.tool` | `policy[i]: missing tool` | before kernel boot |
 | `.tool = ""` | `policy[i]: empty tool` | before kernel boot |
 | `.tool` not a string, or with a `*` anywhere but the last character | `policy[i]: bad tool pattern` | before kernel boot |
 | no `.verdict` | `policy[i]: missing verdict` | before kernel boot |
 | `.verdict` not one of `.allow`, `.deny`, `.ask` (a string `"allow"` included) | `policy[i]: bad verdict` | before kernel boot |
+| `.risk` not the enum literal `.destructive` (`.safe`, a string or a number included) | `policy[i]: bad risk` | before kernel boot |
+| `.risk` on a `.tool` pattern that matches neither `bash` nor `zygos::tools::bash` (the rule could never match) | `policy[i]: risk applies to bash only` | before kernel boot |
 | `.step` not a string; empty; a `*` anywhere but last; or the part before an optional trailing `*` not matching `[a-z0-9-]{1,32}` (`[a-z0-9-]{0,32}` when a `*` follows) | `policy[i]: bad step pattern` | before kernel boot |
 | `.step` matches no step id of the pinned pipeline (`.steps`, or the default four when absent) | `policy[i]: step "<p>" matches no configured step` | before kernel boot |
 | `.tool` matches no offered tool's name or function id | `policy[i]: tool "<p>" matches no offered tool` | after the MCP handshake, before the mission starts |
@@ -234,6 +242,9 @@ resume; a terminal or refused resume writes neither):
           {"tool":"bash","verdict":"allow","step":null}]}
 ```
 
+- **`risk`.** A rule that has one carries `"risk":"destructive"` after
+  `"step"`; a rule without one keeps the bytes above. The text render appends
+  `?destructive` (`bash=ask?destructive`).
 - **How it gets there.** The CLI passes the effective list on the
   `zygos::missions::start` request as an optional
   `"policy":{"source":"config","rules":[...]}`, built from the same slice it
@@ -373,8 +384,9 @@ End to end (not `zig build test`):
 
 ## Out of scope
 
-- Argument-aware rules (matching the bash command, the URL or a path). The
-  matcher stays tool name and function id, plus step.
+- Argument-aware rules beyond `.risk` (matching a URL, a path, or a bash
+  command by pattern). The matcher stays tool name and function id, plus
+  step, plus the one command-risk class for bash.
 - Forwarding the step or matched rule to the approval prompt (see the `ask`
   known limits).
 - Policy for `zygos task` (the ADR-001 allowlist stays fixed).

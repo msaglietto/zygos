@@ -47,6 +47,7 @@ pub const mcp_gateway = @import("worker/mcp/gateway.zig");
 pub const mcp_client = @import("worker/mcp/client.zig");
 pub const policy = @import("worker/policy.zig");
 pub const policy_config = @import("worker/policy_config.zig");
+pub const command_risk = @import("worker/command_risk.zig");
 pub const approval = @import("worker/approval.zig");
 pub const router = @import("worker/router.zig");
 pub const budget = @import("worker/budget.zig");
