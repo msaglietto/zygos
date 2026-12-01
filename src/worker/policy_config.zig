@@ -28,7 +28,33 @@ pub const base_offered = [_]Offered{
     .{ .name = "bash", .function_id = "zygos::tools::bash" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
+    recall_offered,
 };
+
+/// The `output_recall` entry of `base_offered`, named so `recallAllowed` does
+/// not depend on its position.
+const recall_offered: Offered = .{ .name = "output_recall", .function_id = "zygos::output::recall" };
+
+/// Would these rules allow the model's `output_recall` call in at least one of
+/// `step_ids`? Evaluated once at boot with the policy worker's own matcher, so
+/// the trim worker advertises an id only when the tool can be used. `ask`
+/// does not count: an approval prompt per recall would defeat the tool.
+pub fn recallAllowed(rules: []const policy.Rule, step_ids: []const []const u8) bool {
+    const recall = recall_offered;
+    for (step_ids) |step| {
+        const r = policy.firstMatch(rules, recall.name, recall.function_id, step) orelse continue;
+        if (r.verdict == .allow) return true;
+    }
+    return false;
+}
+
+/// The first MCP tool whose model-facing name equals a built-in tool's. The
+/// turn's route table is keyed by name, so such a tool would silently shadow
+/// the built-in: the boot refuses instead.
+pub fn shadowedBuiltin(mcp: []const Offered) ?[]const u8 {
+    for (mcp) |m| for (base_offered) |b| if (std.mem.eql(u8, m.name, b.name)) return m.name;
+    return null;
+}
 
 /// Outcome of the pre-boot step. Everything referenced lives in the arena
 /// passed to `resolve`; `refused` is a static string or arena-allocated.
@@ -302,7 +328,7 @@ test "absent policy yields today's seed" {
     const names = [_][]const u8{ "tavily_search", "tavily_extract" };
     const want = try mission_boot.policySeed(testing.allocator, &names);
     defer testing.allocator.free(want);
-    try testing.expectEqual(@as(usize, 5), want.len);
+    try testing.expectEqual(@as(usize, 6), want.len);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {
         try testing.expectEqualStrings(w.tool, g.tool);
@@ -313,10 +339,55 @@ test "absent policy yields today's seed" {
 
     // No MCP tools: the bare base seed.
     const bare = try effective(arena, resolved, &base_offered);
-    try testing.expectEqual(@as(usize, 3), bare.rules.len);
+    try testing.expectEqual(@as(usize, 4), bare.rules.len);
     try testing.expectEqualStrings("bash", bare.rules[0].tool);
     try testing.expectEqualStrings("web_fetch", bare.rules[1].tool);
     try testing.expectEqualStrings("web_search", bare.rules[2].tool);
+    try testing.expectEqualStrings("output_recall", bare.rules[3].tool);
+}
+
+test "recallAllowed: the seed, a listed allow and a wildcard enable ids; a deny, an omission and another step do not" {
+    const steps = [_][]const u8{ "executor", "verifier" };
+    const seeded = [_]policy.Rule{.{ .tool = "output_recall", .verdict = .allow }};
+    try testing.expect(recallAllowed(&seeded, &steps));
+    try testing.expect(recallAllowed(&.{.{ .tool = "*", .verdict = .allow }}, &steps));
+    try testing.expect(recallAllowed(&.{.{ .tool = "zygos::output::recall", .verdict = .allow }}, &steps));
+    try testing.expect(!recallAllowed(&.{.{ .tool = "bash", .verdict = .allow }}, &steps));
+    try testing.expect(!recallAllowed(&.{.{ .tool = "output_recall", .verdict = .deny }}, &steps));
+    try testing.expect(!recallAllowed(&.{.{ .tool = "output_recall", .verdict = .ask }}, &steps));
+    // First match wins: an earlier deny beats a later allow.
+    try testing.expect(!recallAllowed(&.{ .{ .tool = "output_*", .verdict = .deny }, .{ .tool = "output_recall", .verdict = .allow } }, &steps));
+    try testing.expect(recallAllowed(&.{.{ .tool = "output_recall", .verdict = .allow, .step = "executor" }}, &steps));
+    try testing.expect(!recallAllowed(&.{.{ .tool = "output_recall", .verdict = .allow, .step = "planner" }}, &steps));
+}
+
+test "shadowedBuiltin: an MCP tool named like a built-in is found, others pass" {
+    const clash = [_]Offered{
+        .{ .name = "tavily_search", .function_id = "zygos::mcp::tavily::search" },
+        .{ .name = "output_recall", .function_id = "zygos::mcp::x::output_recall" },
+    };
+    try testing.expectEqualStrings("output_recall", shadowedBuiltin(&clash).?);
+    const bash = [_]Offered{.{ .name = "bash", .function_id = "zygos::mcp::x::bash" }};
+    try testing.expectEqualStrings("bash", shadowedBuiltin(&bash).?);
+    try testing.expect(shadowedBuiltin(&mcp_offered) == null);
+    try testing.expect(shadowedBuiltin(&.{}) == null);
+}
+
+test "a policy naming output_recall is accepted; one that omits it leaves the tool denied by no-match" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(null == try refusalOf(arena,
+        \\.{ .policy = .{ .{ .tool = "output_recall", .verdict = .allow } } }
+    , &default_ids, &.{}));
+
+    // Only `bash` listed: the effective rules hold no output_recall rule, so
+    // the policy worker's no-rule-matched denial applies to it.
+    const resolved = try resolve(testing.allocator, arena,
+        \\.{ .policy = .{ .{ .tool = "bash", .verdict = .allow } } }
+    , &default_ids);
+    const eff = try effective(arena, resolved, &base_offered);
+    for (eff.rules) |r| try testing.expect(!std.mem.eql(u8, r.tool, "output_recall"));
 }
 
 test "present policy replaces the seed in file order" {

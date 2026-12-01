@@ -17,3 +17,7 @@ The headless task command installs its own rules: bash, read_file, and write_fil
 ## Consequences
 
 A bench run cannot reach web_fetch, web_search, or an unlisted MCP tool. A mission run does not gain read_file or write_file from this allowlist. Changing either list is a separate decision.
+
+## Note, 2026-11-30
+
+`output_recall` (5.9.0) is offered to mission steps and seeded in `policy_config.base_offered`. It is deliberately not added to the bench allowlist or `benchRules()`: `zygos task run` keeps bash, read_file and write_file, and a `output_recall` call there is denied like any other unlisted tool. The bench trim worker does not turn recall on, so its markers carry no id for a tool the model lacks. Changing the bench list stays a separate decision.

@@ -600,23 +600,31 @@ fn compressionSection(self: *MissionOrchestrator, arena: std.mem.Allocator) []co
     if (res != .ok) return "";
     const p = json.parseFromSliceLeaky(json.Value, arena, res.ok, .{}) catch return "";
     if (p != .object) return "";
+    return formatCompression(arena, p.object);
+}
+
+/// The ledger section text for a `zygos::output::stats` object. Bytes the
+/// model pulled back through `output_recall` count as sent, so the reduction
+/// is honest (and negative when recalls outweigh the savings).
+fn formatCompression(arena: std.mem.Allocator, st: json.ObjectMap) []const u8 {
     const int = struct {
         fn get(o: json.ObjectMap, k: []const u8) i64 {
             const v = o.get(k) orelse return 0;
             return if (v == .integer) v.integer else 0;
         }
     }.get;
-    const raw = int(p.object, "raw_bytes");
+    const raw = int(st, "raw_bytes");
     if (raw <= 0) return "";
-    const sent = int(p.object, "sent_bytes");
+    const sent = int(st, "sent_bytes");
+    const recalled = int(st, "recalled_bytes");
     return std.fmt.allocPrint(
         arena,
         "\n## Tool-output compression\n\ncalls: {d}\nmatched: {d}\nfiltered: {d}\ndeduped: {d}\n" ++
-            "raw_bytes: {d}\nsent_bytes: {d}\nreduction: {d}%\n",
+            "raw_bytes: {d}\nsent_bytes: {d}\nrecalled_bytes: {d}\nreduction: {d}%\n",
         .{
-            int(p.object, "calls"),             int(p.object, "matched"), int(p.object, "filtered"),
-            int(p.object, "deduped"),           raw,                      sent,
-            @divTrunc((raw - sent) * 100, raw),
+            int(st, "calls"),   int(st, "matched"),                              int(st, "filtered"),
+            int(st, "deduped"), raw,                                             sent,
+            recalled,           @divTrunc((raw - (sent + recalled)) * 100, raw),
         },
     ) catch "";
 }
@@ -3985,4 +3993,19 @@ test "configured ask with an unanswered approval denies and the turn continues" 
     // and the mission moved on to the verifier.
     try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[1], "approval_denied") != null);
     try expectSeq(&.{ "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
+}
+
+test "compressionSection text: recalled bytes are printed and counted against the reduction" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const p = try json.parseFromSliceLeaky(
+        json.Value,
+        arena,
+        "{\"calls\":2,\"matched\":2,\"filtered\":2,\"deduped\":0,\"raw_bytes\":1000,\"sent_bytes\":200,\"recalled_bytes\":300}",
+        .{},
+    );
+    const text = formatCompression(arena, p.object);
+    try testing.expect(std.mem.indexOf(u8, text, "recalled_bytes: 300\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "reduction: 50%\n") != null);
 }

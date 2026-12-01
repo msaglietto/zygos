@@ -248,6 +248,10 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     const offered = gpa.alloc(zygos.policy_config.Offered, zygos.policy_config.base_offered.len + mcp_refs.len) catch return oom();
     @memcpy(offered[0..zygos.policy_config.base_offered.len], &zygos.policy_config.base_offered);
     for (mcp_refs, 0..) |r, i| offered[zygos.policy_config.base_offered.len + i] = .{ .name = r.name, .function_id = r.function_id };
+    if (zygos.policy_config.shadowedBuiltin(offered[zygos.policy_config.base_offered.len..])) |name| {
+        eprint("mission: MCP tool named {s} would shadow the built-in tool of that name; rename it or drop the server (refusing to boot)\n", .{name});
+        return 2;
+    }
     const policy_rules: []const zygos.policy.Rule = switch (zygos.policy_config.effective(gpa, policy_resolved, offered) catch return oom()) {
         .rules => |r| r,
         .refused => |reason| {
@@ -278,7 +282,11 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
         .head_lines = 120,
         .tail_lines = 80,
     }, mission_id) catch return boot_fail();
-    _ = trim;
+    // The mission executor is offered `output_recall` (start.zig), so a
+    // shortened result may carry an id for it, unless the effective policy
+    // would deny the call: then the marker would advertise an unusable tool.
+    const recall_steps = zygos.mission_boot.toolStepIds(gpa, steps orelse &zygos.mission.pipeline.default_pipeline) catch return oom();
+    if (zygos.policy_config.recallAllowed(policy_rules, recall_steps)) trim.enableRecall();
     const orch = zygos.mission.MissionOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
     _ = orch;
     const caller = zygos.inproc.Worker.spawn(gpa, &actor, &registry, "mission-cli") catch return boot_fail();
@@ -425,6 +433,10 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
             };
             defer _ = std.c.close(claim_fd);
             const resume_q = fileExists(gpa, root, "mission.json");
+            // One trim worker serves the whole queue: forget the previous
+            // mission's outputs so this one cannot recall them (they may come
+            // from another worktree).
+            trim.resetRecall();
 
             const bconf = std.fmt.allocPrint(gpa, "{{\"scope\":{f},\"max_tokens\":{d}}}", .{
                 json.fmt(mid, .{}), zygos.mission_boot.budgetMaxTokens(env, qtext),

@@ -335,6 +335,11 @@ pub const TurnOrchestrator = struct {
     ///
     /// Escape hatch: `"raw": true` in the tool's input skips the seam
     /// entirely — an agent that needs exact bytes says so (decision Z-09).
+    /// `output_recall` never goes through it either: its reply is the raw text
+    /// the seam shortened earlier, and shortening it again would defeat it.
+    /// The bus function behind the `output_recall` tool (trim worker).
+    const recall_function = "zygos::output::recall";
+
     fn compressSeam(
         self: *TurnOrchestrator,
         arena: std.mem.Allocator,
@@ -343,6 +348,7 @@ pub const TurnOrchestrator = struct {
         function_id: []const u8,
         input: json.Value,
     ) error{OutOfMemory}![]const u8 {
+        if (std.mem.eql(u8, function_id, recall_function)) return arena.dupe(u8, out);
         if (input == .object) if (input.object.get("raw")) |v|
             if (v == .bool and v.bool) return arena.dupe(u8, out);
 
@@ -816,6 +822,7 @@ const rawJson = jsonx.rawJson;
 // ===========================================================================
 
 const testing = std.testing;
+const trim_mod = @import("trim.zig");
 
 // -- Driver: fake provider + fake tool over the real bus ----------------------
 
@@ -2142,4 +2149,60 @@ test "routes exhausted fails the turn with route_exhausted" {
     try testing.expect(res == .ok);
     try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"failed\"") != null);
     try testing.expect(std.mem.indexOf(u8, res.ok, "route_exhausted") != null);
+}
+
+/// A bash stand-in answering the bash envelope with a long, numbered output.
+fn bigBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try text.print(arena, "out-line-{d:0>2} with some padding to be worth trimming\n", .{i});
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+test "output_recall: a trimmed bash result carries an id; recalling it returns the raw lines untrimmed" {
+    const bash_use =
+        \\{"stop_reason":"tool_use","content":[
+        \\ {"type":"tool_use","id":"toolu_b","name":"bash","input":{"command":"some-unknown-tool"}}]}
+    ;
+    const recall_use =
+        \\{"stop_reason":"tool_use","content":[
+        \\ {"type":"tool_use","id":"toolu_r","name":"output_recall","input":{"id":"r1","offset":10,"limit":30}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ bash_use, recall_use, end_turn_msg });
+    defer h.deinit();
+
+    const bash = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "big-bash");
+    defer bash.stop();
+    try bash.registerFunction("zygos::tools::bash", null, &bigBash);
+    const trim_worker = try trim_mod.TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{
+        .max_bytes = 200,
+        .max_lines = 10,
+        .head_lines = 3,
+        .tail_lines = 2,
+    }, null);
+    defer trim_worker.stop();
+    trim_worker.enableRecall();
+
+    const res = try h.runTurnCall(
+        \\{"model":"fake-1","system":"s","max_steps":5,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"bash","function_id":"zygos::tools::bash"},
+        \\          {"name":"output_recall","function_id":"zygos::output::recall"}]}
+    );
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, 3), p.value.object.get("steps").?.integer);
+
+    // The third request carries both results: step 1 shortened with an id,
+    // step 2 the raw lines 10..39 in full, though far over the trim limits.
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const req = h.provider.last_request.?;
+    try testing.expect(std.mem.indexOf(u8, req, "output_recall id=r1") != null);
+    for ([_][]const u8{ "out-line-10 with", "out-line-25 with", "out-line-39 with" }) |needle| {
+        try testing.expect(std.mem.indexOf(u8, req, needle) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, req, "out-line-05 with") == null);
 }

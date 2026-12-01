@@ -30,6 +30,7 @@ There are no user accounts, sessions, or row-level policies. Identity is the OS 
 | File tools → filesystem | relative path | Lexical join under the workspace root (`tools_ops.Workspace.resolve`). Symlink targets are not re-checked. |
 | Bash → process | shell string | `cwd` is the workspace. The command itself is not jailed. |
 | web_fetch / web_search → network | URL or query | `http`/`https` only (`validateUrl`); fetch screens the literal host, every resolved address, and every redirect hop, then dials the screened address. Explicit override. Search endpoint and key are operator config. |
+| Model → output_recall | id, offset, limit, grep | Reads the in-memory store of text the output trim shortened; no filesystem, process or network. Policy gates it by tool name; the reply skips the trim seam. |
 | MCP child → bus | JSON-RPC tools | Operator argv from `zygos.zon`. Spawn failure refuses boot. |
 | Mission → vault | notes under `ZYGOS_VAULT_ROOT` | Checkpoint before write; checkpoint failure refuses the run. |
 | Cron → CLI | a local command | Same binary, stdin from `/dev/null`. Approvals time out and deny. |

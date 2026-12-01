@@ -118,6 +118,9 @@ that. Extend it, additively:
   and as sent; for entry cuts: also within `max_bytes`); it waits for a later
   marker. An allocation failure while building the hint falls back to the
   unhinted compressed reply and leaves the hint unspent.
+- In a mission the same marker also carries `; full output: output_recall
+  id=rN`, which reads the shortened text back without re-running the command
+  (`docs/specs/output-recall.md`).
 - The MCP bridge drops a top-level `"raw"` from the arguments it forwards,
   unless the tool's schema declares its own `raw` property.
 - Reply shape is unchanged: `{"content": <str>}`.
