@@ -183,13 +183,96 @@ mutate "dispatch: the executable must be literal (select)" "$D" \
   "s|        if \(!literalExecutable\(first\.next\(\) orelse return null\)\) return null;|        _ = first.next() orelse return null;|"
 
 mutate "dispatch: cat executable is checked for literalness (plainCatPath)" "$D" \
-  "s|    if \(!literalExecutable\(head\)\) return null;\n||"
+  "s|(    const head = argv\.next\(\) orelse return null;\n)    if \(!literalExecutable\(head\)\) return null;\n(    if \(!std\.mem\.eql\(u8, basename\(head\), \"cat\"\)\))|\$1\$2|"
 
 mutate "dispatch: git log with an explicit format bypasses the filter" "$D" \
   "s|            if \(explicitLogFormat\(&argv\)\) return null;\n||"
 
 mutate "git: a log header is commit plus hex" "src/worker/filter/git.zig" \
   "s|    if \(n < 7 or n > 40\) return false;\n    return n == rest\.len or rest\[n\] == ' ';|    return true;|"
+
+mutate "regex: an exhausted budget is an error, not a quiet no-match" "src/worker/filter/regex.zig" \
+  "s|if \(steps\.\* > budget\) return error\.BudgetExhausted;|if (steps.* > budget) return false;|"
+
+mutate "longtail: a budget or pattern failure aborts the whole entry" "src/worker/filter/longtail.zig" \
+  "s|error\.BudgetExhausted, error\.InvalidPattern => return null,|error.BudgetExhausted, error.InvalidPattern => return text,|"
+
+mutate "longtail: a match_output unless that also matches skips the short-circuit" "src/worker/filter/longtail.zig" \
+  "s|if \(try unless_re\.isMatchIn\(arena, blob, budget\)\) continue;||"
+
+mutate "trim: a capped bash reply is never table-filtered" "$T" \
+  "s/ or sel\.family == \.long_tail\)\) null/)) null/"
+
+mutate "trim: the long-tail table runs only on a proven exit 0 from the harness shell" "$T" \
+  "s|sel\.family == \.long_tail and !\(call\.harness_bash and call\.exit_zero\)|sel.family == .long_tail and false|"
+
+mutate "dispatch: state-changing long-tail commands are mutating" "$D" \
+  "s|    return longTailMutates\(exe, &argv\);|    return false;|"
+
+mutate "dispatch: the table is consulted after the other families (du stays listing)" "$D" \
+  "s#    // Only these two[^\n]*\n    inline for \(\.\{ \"du\", \"wc\" \}\) \|t\| \{\n        if \(std\.mem\.eql\(u8, exe, t\)\) return \.\{ \.family = \.listing, \.filter = &listing\.runWithTotal \};\n    \}\n##"
+
+LT=src/worker/filter/longtail.zig
+
+mutate "longtail: the short-circuit fires only when little content survives the strip" "$LT" \
+  "s| and countNonBlank\(shown\.items\) <= shortCircuitMax\(entry\)||"
+
+mutate "longtail: output that parses as JSON passes through" "$LT" \
+  "s|    if \(try parsesAsJson\(arena, seen\)\) return null;\n||"
+
+mutate "longtail: the guards judge ANSI-stripped text" "$LT" \
+  "s|const seen = try stripAnsi\(arena, text\);|const seen = text;|"
+
+mutate "longtail: argv[0] must be exactly a tool word" "$LT" \
+  "s|hasTool\(&e, word\) and ||"
+
+mutate "dispatch: relative and non-system executables never route to the table" "$D" \
+  "s|    if \(std\.mem\.indexOfScalar\(u8, head, '/'\) != null and !systemExecutable\(head\)\) return null;\n||"
+
+mutate "dispatch: yadm diff/show/log use the git filters" "$D" \
+  "s|if \(std\.mem\.eql\(u8, exe, \"yadm\"\)\) \{|if (false) {|"
+
+mutate "dispatch: terraform verbs are mutating unless allow-listed" "$D" \
+  "s|\"plan\", \"show\", \"validate\"|\"plan\", \"apply\", \"show\", \"validate\"|"
+
+mutate "dispatch: a --write or --apply flag is mutating" "$D" \
+  "s|\"--write\", \"--apply\", \"--apply-unsafe\", \"--unsafe\"|\"--nothing\"|"
+
+mutate "dispatch: a --fix-prefixed flag is mutating" "$D" \
+  "s|or std\.mem\.startsWith\(u8, t, \"--fix\"\)|or false|"
+
+mutate "dispatch: markdownlint -f is mutating" "$D" \
+  "s|std\.mem\.eql\(u8, t, \"-f\"\)\) return true;|false) return true;|"
+
+mutate "dispatch: a quoted mutating flag is decoded before the compare" "$D" \
+  "s|const t = decoded orelse continue;|const t = raw;|"
+
+mutate "dispatch: an undecodable argument is not mutating by itself" "$D" \
+  "s|const t = decoded orelse continue;|const t = decoded orelse return true;|"
+
+mutate "dispatch: an expanding argument is checked for flag text" "$D" \
+  "s| or std\.mem\.indexOfScalar\(u8, raw, '\\\$'\) != null||"
+
+mutate "dispatch: an escaped flag spelling is still mutating" "$D" \
+  "s|if \(c == [^\n]* or c == [^\n]* or c == [^\n]*\) continue;||"
+
+mutate "dispatch: a glob in argv[0] never routes to the table" "$D" \
+  "s|    if \(std\.mem\.indexOfAny\(u8, head, \"\*\?\[\{~\"\) != null\) return null;\n||"
+
+mutate "longtail: brew install collapses only the up-to-date case" "$LT" \
+  "s|return if \(std\.mem\.eql\(u8, entry\.name, \"brew-install\"\)\) \"already installed and up-to-date\" else null;|return null;|"
+
+mutate "longtail: the up-to-date phrase is read from the surviving lines" "$LT" \
+  "s|std\.mem\.indexOf\(u8, surviving, n\)|std.mem.indexOf(u8, blob, n)|"
+
+mutate "longtail: stripAnsi accepts colon-form SGR parameters" "$LT" \
+  "s| or line\[j\] == ':'\)|)|"
+
+mutate "regex: a loop over an empty-able sub-pattern is rejected" "src/worker/filter/regex.zig" \
+  "s|if \(loops and nullable\(atom\)\) return error\.InvalidPattern;|if (loops and false) return error.InvalidPattern;|"
+
+mutate "regex: the budget is shared across calls" "src/worker/filter/regex.zig" \
+  "s|defer shared\.used = start_used \+ steps;|defer shared.used = start_used;|"
 
 if [ "$fail" -ne 0 ]; then
   echo
