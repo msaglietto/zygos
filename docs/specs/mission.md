@@ -271,10 +271,8 @@ caveat.
 
 ## Command steps
 
-Status: pending GOAL.md ratification (draft 2026-11-30). Amends V3, V4 and V5
-and the M3 tools note; see "GOAL Amendment Drafts 2026-11-30", Step 9. Until
-the operator ratifies it, this section is the proposed contract and the code
-on branch `parked/plan-9-check-step` is its implementation.
+Status: ratified by Mauricio 2026-11-30 (GOAL.md Amendments, 2026-11-30). Amends
+V3, V4 and V5 and the M3 tools note.
 
 ```zig
 .steps = .{
@@ -589,7 +587,7 @@ Driver (scripted fake provider, or a request-recording provider where prompts mu
 29. `the policy request carries step_id`, a turn-level test in `turn.zig`
 30. `resume with a changed pipeline refuses; a legacy state file resumes under the default pipeline`
 31. `status reports state, step and step_index`
-33. Command steps (pending GOAL.md ratification): `a check that fails once puts its output in a fix task, the executor re-runs, the check passes and the mission reaches the gate`; `a check that always fails ends the mission failed (escalated), never done, and the verifier never runs`; `check failures and verify failures share one consecutive-failure counter`; `a command that is not found is a failed check`; `a command past its time limit is a failed check, and the suite does not wait for it`; `with no shell worker a check fails closed instead of passing`; `a check's output is redacted before the artifact and the fix task, and the fix task carries only the last 200 lines`; `a check step runs without a policy or approval ask`; `a step entry with a misspelled key refuses the start before anything runs`; `resume refuses when a check's command changed, and resumes when it did not`; `a check with no executor before it cannot send work back, so it never lets a failing check reach the gate`; `a persisted pipeline whose check has no executor before it fails closed instead of reworking forward`. Pure and store tests: `.command` refusals, `samePipeline`, `parseZon`, `tailLines`, `parseCheckReply`, `checkFeedback`, the store round-trip and corrupt pin, the start-request round trip, and the `zygos::checks::run` handler.
+33. Command steps: `a check that fails once puts its output in a fix task, the executor re-runs, the check passes and the mission reaches the gate`; `a check that always fails ends the mission failed (escalated), never done, and the verifier never runs`; `check failures and verify failures share one consecutive-failure counter`; `a command that is not found is a failed check`; `a command past its time limit is a failed check, and the suite does not wait for it`; `with no shell worker a check fails closed instead of passing`; `a check's output is redacted before the artifact and the fix task, and the fix task carries only the last 200 lines`; `a check step runs without a policy or approval ask`; `a step entry with a misspelled key refuses the start before anything runs`; `resume refuses when a check's command changed, and resumes when it did not`; `a check with no executor before it cannot send work back, so it never lets a failing check reach the gate`; `a persisted pipeline whose check has no executor before it fails closed instead of reworking forward`. Pure and store tests: `.command` refusals, `samePipeline`, `parseZon`, `tailLines`, `parseCheckReply`, `checkFeedback`, the store round-trip and corrupt pin, the start-request round trip, and the `zygos::checks::run` handler.
 32. The M3 driver tests carried over: no gate function ⇒ failed, never done; unreachable gate ⇒ gate_failed; gate_threshold denials ⇒ gate_failed; malformed planner output ⇒ role_failed; provider error mid-step ⇒ role_failed; abort ⇒ aborted; max_role_turns ⇒ role_turns_exhausted; unknown mission_id errors; terminal resume runs no turn; no leaks across a full mission (testing.allocator)
 
 ## Post-M3 additions (present in code, carried forward)

@@ -6,9 +6,7 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
-## [Unreleased] — pending GOAL.md ratification
-
-Parked on branch `parked/plan-9-check-step`. `GOAL.md` is not amended (draft: "GOAL Amendment Drafts 2026-11-30", Step 9); the version is decided when this merges.
+## [6.6.0] - 2026-11-30
 
 ### Added
 
