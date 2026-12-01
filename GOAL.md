@@ -110,6 +110,9 @@ compaction, and session-store workers stay out of M3.
 Amended 2026-10-11 (issue #7, **ratified by Mauricio 2026-10-11**): V1, V5 and the tools
 note above — see Amendments.
 
+Amended 2026-11-30 (operator decision 2026-11-30, **ratified by Mauricio 2026-11-30**): V3,
+V4, V5 and the tools note above — see Amendments.
+
 ## Success criteria — milestone M4 (Tessera absorbed)
 
 M3 ratified and closed 2026-07-07 (all V1–V6 green; see README). M4 criteria
@@ -257,3 +260,20 @@ Append-only. Human-written.
     turn); it never falls back to the seed or to allow. No rule matched ⇒ deny. Missing worker,
     malformed verdict, or handler error ⇒ deny, as before. Verified by `zig build test`
     (policy-config tests + a per-step deny/allow mission driver test).
+- 2026-11-30 (drafted by an agent, **ratified by Mauricio 2026-11-30**, operator decision):
+  command check steps. Contract: `docs/specs/mission.md`. Supersedes in part:
+  - **V3** — A `.steps` entry carrying `.command` is a command step: it runs that command
+    once in the workspace, calls no model, and is not a role turn. Exit 0 ⇒ the cursor
+    advances. Any other exit, a command that cannot start, or one past its time limit
+    (default 10 minutes) is a check failure. The output is written to `step-<id>-<n>.md`
+    under the V2 atomic-write rule, so later steps read it. The 2026-10-11 V3 note ("any
+    other configured step runs as one turn") now holds only for entries without `.command`.
+    `.command` next to `.definition` or `.tools`, or any unknown key, refuses boot.
+  - Extended, not contradicted: **V5** — a check failure reworks like a verify failure: the
+    cursor returns to the last executor before the check with one fix task carrying the last
+    200 output lines, and it counts toward the same consecutive-failure threshold. The gate is
+    unchanged: a mission whose check never passes ends `failed`, never `done`. **V4** — the
+    pinned pipeline includes each command, so resume refuses on a changed one. **M3 tools
+    note** — the command is operator config, never model-supplied; it makes no policy or
+    approval call and is not jailed. Verified by `zig build test` (pipeline + driver tests:
+    fail once → fix task → pass → gate; always-fail → `failed`; misspelled key refuses).
