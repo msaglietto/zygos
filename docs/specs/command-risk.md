@@ -1,10 +1,9 @@
 # Spec: `src/worker/command_risk.zig` — is this bash command destructive?
 
-> **Status: pending GOAL.md ratification (draft 2026-11-30).** Step 10 of
-> the Build Plan, in two commits. 10a: the classifier and the `.policy`
+> **Status: ratified by Mauricio 2026-11-30 (GOAL.md Amendments).** Step 10
+> of the Build Plan, in two parts. 10a: the classifier and the `.policy`
 > `risk` key. 10b: the built-in seed asks on a destructive bash command
-> (see "Built-in default"). Taking 10a without 10b leaves every bash call
-> allowed unless a `.policy` says otherwise.
+> (see "Built-in default").
 
 A `.policy` rule sees the tool name. It can allow or deny all of `bash`, but
 it cannot tell `ls` from `git reset --hard`. `command_risk.classify` reads

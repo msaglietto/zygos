@@ -31,8 +31,7 @@ tuple of rules:
 
 - **Entry keys:** `.tool` (required string), `.verdict` (required enum
   literal: `.allow`, `.deny` or `.ask`), `.step` (optional string), `.risk`
-  (optional enum literal, `.destructive` only; pending GOAL.md ratification,
-  draft 2026-11-30). No other key is accepted.
+  (optional enum literal, `.destructive` only). No other key is accepted.
 - **`.risk = .destructive`** limits the rule to bash calls whose command
   classifies destructive (`docs/specs/command-risk.md`,
   `docs/specs/policy.md` "`risk`"). A rule without `.risk` matches as
@@ -59,7 +58,7 @@ tuple of rules:
 ## Absent config
 
 No `.policy` key ⇒ the CLI seeds `policySeed(mcp_names)`. Since 10b
-(pending GOAL.md ratification, draft 2026-11-30) its first rule is
+(ratified 2026-11-30) its first rule is
 `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }`
 (`docs/specs/command-risk.md`, "Built-in default"; the allow-all
 `.policy` restores the old behavior). The rest is what it always was: `bash`, `read_file`,

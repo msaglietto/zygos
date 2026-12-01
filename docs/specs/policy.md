@@ -7,8 +7,7 @@ lives in *both* halves: the worker's default verdict is `deny`, and the driver
 treats every failure mode (missing function, bus error, malformed reply) as
 `deny`.
 
-> **Status: `risk` is pending GOAL.md ratification (draft 2026-11-30).**
-> Everything else here is implemented and ratified.
+> **Status: implemented and ratified (`risk`: GOAL.md Amendments, 2026-11-30).**
 
 ## Request / reply
 

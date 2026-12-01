@@ -67,7 +67,7 @@ zygos mission trace <planning-dir> --transcript <turn_id>
 turn orchestrator, `CatalogBoot` provider instances, agent-tools, web-tools,
 policy (fail-closed; rules from `.policy` when the file has one, else the
 seed: **bash boots as `allow`, except a destructive command, which asks**
-(10b, pending GOAL.md ratification, draft 2026-11-30;
+(10b, ratified 2026-11-30;
 `docs/specs/command-risk.md`); web_fetch/web_search and configured
 MCP tools boot `allow`), approval worker in `.manual`
 mode, router, budget, trim, mission orchestrator, MCP clients for any
