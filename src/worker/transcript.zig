@@ -17,6 +17,7 @@ const agui = @import("agui.zig");
 const compact = @import("turn/compact.zig");
 const scrub = @import("../tui/scrub.zig");
 const jsonx = @import("jsonx.zig");
+const fdstat = @import("../kernel/fdstat.zig");
 
 pub const dir_name = "transcripts";
 pub const max_id_bytes: usize = 128;
@@ -336,9 +337,8 @@ pub fn read(gpa: std.mem.Allocator, planning: []const u8, id: []const u8) ReadEr
     const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
     if (fd < 0) return error.NotFound;
     defer _ = c.close(fd);
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.NotFound;
-    if (!c.S.ISREG(st.mode)) return error.NotAFile;
+    const mode = fdstat.modeOfFd(fd) orelse return error.NotFound;
+    if (!fdstat.isRegular(mode)) return error.NotAFile;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var chunk: [16384]u8 = undefined;
@@ -531,9 +531,8 @@ test "writer: the first line past the cap still finds its folder, and the file i
     const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
     try testing.expect(fd >= 0);
     defer _ = c.close(fd);
-    var st: c.Stat = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.fstat(fd, &st));
-    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.mode)) & 0o777);
+    const mode = fdstat.modeOfFd(fd) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0o600), mode & 0o777);
 }
 
 test "writer: secrets in quotes, in nested JSON and under secret-named keys are hidden" {
