@@ -2831,7 +2831,7 @@ test "S8.8: a grep piped to head is grouped and says its input was cut" {
     var i: usize = 0;
     while (i < 40) : (i += 1) try b.print(arena, "src/worker/filter/dispatch.zig:{d}:    const found = selectCommand(cmd); // match {d}\n", .{ 100 + i, i });
     const got = try seamCall(h, arena, try bashEnvelopeOf(arena, 0, b.items), "bash", "zygos::tools::bash", "{\"command\":\"grep -rn selectCommand src | head -40\"}");
-    try testing.expect(std.mem.indexOf(u8, got, "input was cut by `head -n 40`") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by `head -n 40`") != null);
     try testing.expect(std.mem.indexOf(u8, got, "src/worker/filter/dispatch.zig") != null);
 }
 

@@ -71,7 +71,7 @@ pub fn run(arena: std.mem.Allocator, sel: Selection, text: []const u8) error{Out
     const cut = sel.cut orelse return filtered;
     const note = try guard.marker(
         arena,
-        "input was cut by `{s} -n {d}` before this filter saw it; its counts describe only those lines",
+        "input may have been cut by `{s} -n {d}` before this filter saw it; its counts describe only the lines it saw",
         .{ if (cut.tail) "tail" else "head", cut.lines },
     );
     const out = try std.fmt.allocPrint(arena, "{s}{s}\n", .{ if (std.mem.endsWith(u8, filtered, "\n")) filtered else try std.fmt.allocPrint(arena, "{s}\n", .{filtered}), note });
@@ -942,23 +942,29 @@ fn dockerRoute(cmd: []const u8, standalone_compose: bool) ?Selection {
     var it = tokenize(cmd);
     _ = it.next();
     var compose = standalone_compose;
+    // Everything after `compose`: a long flag placed before the verb
+    // (`docker compose --progress plain build`) is skipped by `nextPositional`
+    // and would never reach `hasBypassFlag` otherwise. Short flags are read
+    // only after the verb: before it `-f` is the compose file, not `--follow`.
+    var all_args = it;
     var verb = (if (compose) nextPositional(&it, &compose_value_flags) else nextPositional(&it, &docker_value_flags)) orelse return null;
     if (!compose and std.mem.eql(u8, verb, "compose")) {
         compose = true;
+        all_args = it;
         verb = nextPositional(&it, &compose_value_flags) orelse return null;
     }
     const eq = std.mem.eql;
     if (compose) {
         if (eq(u8, verb, "ps")) {
-            if (hasBypassFlag(it, &.{ "format", "quiet", "services", "json" }, "q")) return null;
+            if (hasBypassFlag(all_args, &.{ "format", "quiet", "services", "json" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
             return .{ .family = .docker, .filter = &container.composePs };
         }
         if (eq(u8, verb, "logs")) {
-            if (hasBypassFlag(it, &.{ "follow", "json" }, "f")) return null;
+            if (hasBypassFlag(all_args, &.{ "follow", "json" }, "") or hasBypassFlag(it, &.{}, "f")) return null;
             return .{ .family = .docker, .filter = &logs.run };
         }
         if (eq(u8, verb, "build")) {
-            if (hasBypassFlag(it, &.{ "quiet", "print", "progress" }, "q")) return null;
+            if (hasBypassFlag(all_args, &.{ "quiet", "print", "progress" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
             return .{ .family = .docker, .filter = &container.composeBuild };
         }
         return null;
@@ -972,11 +978,11 @@ fn dockerRoute(cmd: []const u8, standalone_compose: bool) ?Selection {
     const is_container = group.len == 0 or eq(u8, group, "container");
     const is_image = group.len == 0 or eq(u8, group, "image");
     if (is_container and (eq(u8, verb, "ps") or (group.len > 0 and (eq(u8, verb, "ls") or eq(u8, verb, "list"))))) {
-        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc" }, "q")) return null;
+        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc", "size" }, "qs")) return null;
         return .{ .family = .docker, .filter = &container.dockerPs };
     }
     if ((is_image and group.len == 0 and eq(u8, verb, "images")) or (eq(u8, group, "image") and (eq(u8, verb, "ls") or eq(u8, verb, "list")))) {
-        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc" }, "q")) return null;
+        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc", "digests" }, "q")) return null;
         return .{ .family = .docker, .filter = &container.dockerImages };
     }
     if (is_container and eq(u8, verb, "logs")) {
@@ -1005,9 +1011,12 @@ fn kubectlRoute(cmd: []const u8) ?Selection {
         return .{ .family = .kubectl, .filter = &logs.run };
     }
     if (!eq(u8, verb, "get")) return null;
+    // Every argument after `get`, including those before the resource:
+    // `kubectl get -owide pods` puts the flag where `nextPositional` skips it.
+    const after_get = it;
     const resource = nextPositional(&it, &kubectl_value_flags) orelse return null;
     // `-o` (any format), `-w`/`--watch`, label and kind columns change the table.
-    if (hasBypassFlag(it, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
+    if (hasBypassFlag(after_get, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
     if (inList(resource, &.{ "pods", "pod", "po" })) return .{ .family = .kubectl, .filter = &container.kubectlPods };
     if (inList(resource, &.{ "services", "service", "svc" })) return .{ .family = .kubectl, .filter = &container.kubectlServices };
     return null;
@@ -1958,6 +1967,8 @@ test "S8.8: docker and compose commands route to their filters" {
     try testing.expect(routesTo8("docker compose -f deploy/compose.yml ps", .docker, &container.composePs));
     try testing.expect(routesTo8("docker compose -p shop logs api", .docker, &logs.run));
     try testing.expect(routesTo8("docker compose build", .docker, &container.composeBuild));
+    try testing.expect(routesTo8("docker compose --ansi never build", .docker, &container.composeBuild));
+    try testing.expect(routesTo8("docker compose -f x.yml logs api", .docker, &logs.run));
     try testing.expect(routesTo8("docker-compose ps", .docker, &container.composePs));
     try testing.expect(routesTo8("docker-compose -f x.yml logs web", .docker, &logs.run));
     try testing.expect(routesTo8("docker -H tcp://host:2375 ps", .docker, &container.dockerPs));
@@ -1979,6 +1990,12 @@ test "S8.8: docker bypass flags and untouched subcommands select nothing" {
         "docker compose logs -f",
         "docker compose build --quiet",
         "docker compose build --progress plain",
+        "docker compose --progress plain build",
+        "docker compose --progress=plain build",
+        "docker ps -s",
+        "docker ps --size",
+        "docker ps -as",
+        "docker images --digests",
         "docker build .",
         "docker pull alpine",
         "docker run --rm alpine true",
@@ -1994,6 +2011,7 @@ test "S8.8: docker bypass flags and untouched subcommands select nothing" {
 test "S8.8: kubectl commands route to their filters" {
     try testing.expect(routesTo8("kubectl get pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl get po -A", .kubectl, &container.kubectlPods));
+    try testing.expect(routesTo8("kubectl get -n x pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl -n kube-system get pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl get -n kube-system pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl --context prod get pods -l app=web", .kubectl, &container.kubectlPods));
@@ -2015,6 +2033,11 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl get pods --show-kind",
         "kubectl get pods --no-headers",
         "kubectl get pods -L app",
+        "kubectl get -owide pods",
+        "kubectl get --output=wide pods",
+        "kubectl get -L app pods",
+        "kubectl get -w pods",
+        "kubectl get --show-labels pods",
         "kubectl get deployments",
         "kubectl get nodes",
         "kubectl get pods,svc",
@@ -2218,7 +2241,7 @@ test "S8.8: run appends the cut note and never returns something larger" {
     var i: usize = 0;
     while (i < 120) : (i += 1) try b.print(arena, "-rw-r--r--  1 me  staff  {d:>6} Nov 30 10:00 file{d}.zig\n", .{ 1000 + i, i });
     const got = (try run(arena, sel, b.items)).?;
-    try testing.expect(std.mem.indexOf(u8, got, "input was cut by `head -n 300` before this filter saw it") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by `head -n 300` before this filter saw it") != null);
     try testing.expect(got.len < b.items.len);
     // A cut note that eats the saving means the input is returned as it was.
     const small = "-rw-r--r--  1 me  staff  1000 Nov 30 10:00 file0.zig\n-rw-r--r--  1 me  staff  1001 Nov 30 10:00 file1.zig\n";
