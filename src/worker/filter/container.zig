@@ -256,7 +256,7 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
         const line = std.mem.trim(u8, raw, " \t\r");
         // BuildKit plain progress hides a failure behind `#8 0.518 `.
         const body = stepBody(line);
-        if (body.ptr != line.ptr and (guard.hasErrorSignal(body) or std.mem.indexOf(u8, body, "ERR!") != null)) return null;
+        if (body.ptr != line.ptr and stepBodyFailed(body)) return null;
         if (std.mem.indexOf(u8, line, "Building") != null) {
             if (first_building == null) first_building = line;
             if (summary == null and std.mem.indexOf(u8, line, "FINISHED") != null) summary = line;
@@ -297,6 +297,17 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     try out.appendSlice(arena, try guard.marker(arena, "docker compose build: {d} lines in, {d} out", .{ guard.countLines(text), guard.countLines(out.items) }));
     try out.append(arena, '\n');
     return guard.keepIfSmaller(text, out.items);
+}
+
+/// A step body that reads like a failure, in any tool's wording (`npm error
+/// code ERESOLVE`, `npm ERR!`, `/bin/sh: curl: not found`). A step run with
+/// `|| true` exits 0 while its output says otherwise: wide on purpose, a
+/// build wrongly left alone is shown whole.
+fn stepBodyFailed(body: []const u8) bool {
+    inline for (.{ "error", "fail", "fatal", "panic", "not found", "denied", "cannot", "unable to", "ERR!" }) |w| {
+        if (std.ascii.indexOfIgnoreCase(body, w) != null) return true;
+    }
+    return false;
 }
 
 /// A BuildKit plain-progress line without its `#8 ` step id and `0.518 `
@@ -607,6 +618,18 @@ test "S8.8 docker compose build: an error behind a BuildKit step prefix leaves i
     try testing.expect((try composeBuild(a.allocator(), plain)) == null);
     const err_line = plain ++ "#5 ERROR: process \"/bin/sh -c x\" did not complete successfully\n";
     try testing.expect((try composeBuild(a.allocator(), err_line)) == null);
+}
+
+test "S8.8 docker compose build: a modern npm error or a shell diagnostic in a step body leaves it alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "#3 8.518 npm error code ERESOLVE", "#3 0.518 /bin/sh: curl: not found", "#3 0.5 npm ERR! x", "#3 permission denied" }) |body| {
+        const plain =
+            "#1 [web internal] load build definition from Dockerfile\n#1 DONE 0.0s\n\n" ++
+            "#3 [web 2/3] RUN npm ci || true\n" ++ body ++ "\n#3 DONE 9.8s\n\n" ++
+            "#4 exporting to image\n#4 DONE 1.2s\n";
+        try testing.expect((try composeBuild(a.allocator(), plain)) == null);
+    }
 }
 
 test "S8.8 docker compose build: an error line in the output leaves it alone" {
