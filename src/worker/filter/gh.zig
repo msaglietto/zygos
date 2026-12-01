@@ -26,15 +26,15 @@ const CheckStatus = enum { passed, failed, pending, cancelled, other };
 
 const Check = struct {
     name: []const u8,
-    link: []const u8,
     status: CheckStatus,
     row: []const u8,
 };
 
 /// `gh pr checks` rows are `name<TAB>status<TAB>elapsed<TAB>link<TAB>desc`.
-/// `--watch` appends a table per poll when stdout is not a TTY, so the latest
-/// row per (name, link) wins. A line that is not a row makes the whole output
-/// "not understood": it is left alone.
+/// Every row is one check: the route bypasses `--watch`, so there are no
+/// repeated snapshots to fold, and two checks that share a name and link stay
+/// two. A line that is not a row makes the whole output "not understood": it is
+/// left alone.
 pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkip(text)) return null;
     var checks: std.ArrayList(Check) = .empty;
@@ -46,8 +46,6 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
         var f = std.mem.splitScalar(u8, line, '\t');
         const name = std.mem.trim(u8, f.next() orelse return null, " ");
         const status_word = std.mem.trim(u8, f.next() orelse return null, " ");
-        _ = f.next(); // elapsed
-        const link = std.mem.trim(u8, f.next() orelse "", " ");
         if (name.len == 0) return null;
         const status: CheckStatus = if (std.mem.eql(u8, status_word, "pass"))
             .passed
@@ -60,16 +58,7 @@ pub fn prChecks(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?
         else
             .other;
         rows += 1;
-        var found = false;
-        for (checks.items) |*c| {
-            if (std.mem.eql(u8, c.name, name) and std.mem.eql(u8, c.link, link)) {
-                c.status = status;
-                c.row = line;
-                found = true;
-                break;
-            }
-        }
-        if (!found) try checks.append(arena, .{ .name = name, .link = link, .status = status, .row = line });
+        try checks.append(arena, .{ .name = name, .status = status, .row = line });
     }
     if (checks.items.len == 0) return null;
 
@@ -353,17 +342,17 @@ test "S8.8 gh pr checks: counts every status and ends in a marker" {
     try testing.expect(std.mem.indexOf(u8, got, "gh pr checks: 4 rows in, 4 checks") != null);
 }
 
-test "S8.8 gh pr checks: the latest row per (name, link) wins across watch snapshots" {
+test "S8.8 gh pr checks: two checks sharing a name and link are both counted" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
-    const text =
-        "build\tpending\t0\thttps://x/job/1\t\nlint\tpending\t0\thttps://x/job/2\t\n" ++
-        "build\tpending\t0\thttps://x/job/1\t\nlint\tpass\t10s\thttps://x/job/2\t\n" ++
-        "build\tfail\t1m2s\thttps://x/job/1\tTests failed\nlint\tpass\t10s\thttps://x/job/2\t\n";
-    const got = (try prChecks(arenaFor(&a), text)).?;
-    try testing.expect(std.mem.indexOf(u8, got, "  [ok] Passed: 1\n  [FAIL] Failed: 1\n") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "    build\tfail\t1m2s\thttps://x/job/1\tTests failed") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "6 rows in, 2 checks") != null);
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), "test\tfail\t0\thttps://ci.example/status\t\ntest\tpass\t1m\thttps://ci.example/status\t\n");
+    var i: usize = 0;
+    while (i < 10) : (i += 1) try b.print(a.allocator(), "job{d}\tpass\t1m\thttps://ci.example/job/{d}\t\n", .{ i, i });
+    const got = (try prChecks(arenaFor(&a), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "  [ok] Passed: 11\n  [FAIL] Failed: 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "    test\tfail\t0\thttps://ci.example/status") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "12 rows in, 12 checks") != null);
 }
 
 test "S8.8 gh pr checks: an unfamiliar line leaves the output alone" {
