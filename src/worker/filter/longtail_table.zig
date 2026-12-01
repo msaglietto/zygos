@@ -1,6 +1,6 @@
 //! Generated from rtk 1c6fe07c82acff1ef703fc9b750a91776583c5e3 src/filters/*.toml (Apache-2.0). Do not edit by hand.
 //! Source: https://github.com/rtk-ai/rtk. Regenerate with scripts/gen_longtail_table.py.
-//! Copyright rtk-ai and contributors; licensed under the Apache License 2.0.
+//! Copyright 2026 RTK AI Labs; licensed under the Apache License 2.0.
 //! Each entry is one rtk filter plus its inline test cases (docs/specs/filter.md S8.7).
 
 pub const commit = "1c6fe07c82acff1ef703fc9b750a91776583c5e3";

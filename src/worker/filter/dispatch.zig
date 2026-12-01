@@ -109,6 +109,27 @@ pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
     return longTailMutates(exe, &argv);
 }
 
+/// Whether a raw word, with its quotes and backslashes dropped, contains the
+/// text of a mutating flag (`--wr\ite` still spells `--write`).
+fn hasMutatingFlagText(raw: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (raw) |c| {
+        if (c == '\\' or c == '\'' or c == '"') continue;
+        if (n == buf.len) return hasFlagSubstring(raw);
+        buf[n] = c;
+        n += 1;
+    }
+    return hasFlagSubstring(buf[0..n]);
+}
+
+fn hasFlagSubstring(raw: []const u8) bool {
+    inline for (.{ "--fix", "--write", "--apply", "--unsafe" }) |f| {
+        if (std.mem.indexOf(u8, raw, f) != null) return true;
+    }
+    return false;
+}
+
 /// State-changing commands the long-tail table covers (S8.7). A mutating
 /// command is never served from the dedup cache and clears it. Safe
 /// direction: a table tool is mutating unless it is known read-only, or its
@@ -117,8 +138,18 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     // A flag that rewrites files in place, whatever the tool.
     {
         var scan = argv.*;
-        while (scan.next()) |t| {
-            if (inList(t, &.{ "--fix", "--write", "--apply", "--apply-unsafe", "--unsafe" })) return true;
+        var buf: [256]u8 = undefined;
+        while (scan.next()) |raw| {
+            // The shell hands the program the unquoted word. One that cannot
+            // be decoded (an escape) or may expand (`$`) is mutating only if
+            // its raw text could spell a mutating flag.
+            const decoded = decodeWord(&buf, raw);
+            if (decoded == null or std.mem.indexOfScalar(u8, raw, '$') != null) {
+                if (hasMutatingFlagText(raw)) return true;
+            }
+            const t = decoded orelse continue;
+            if (inList(t, &.{ "--write", "--apply", "--apply-unsafe", "--unsafe" }) or std.mem.startsWith(u8, t, "--fix")) return true;
+            if (std.mem.eql(u8, exe, "markdownlint") and std.mem.eql(u8, t, "-f")) return true;
         }
     }
     // Read-only whatever the arguments.
@@ -158,7 +189,8 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     }
     if (std.mem.eql(u8, exe, "brew")) {
         const sub = nextWord(argv) orelse return false;
-        return inList(sub, &.{ "install", "upgrade", "reinstall", "uninstall", "remove", "rm", "update", "link", "unlink", "tap", "untap", "services", "cleanup", "autoremove", "pin", "unpin", "bundle", "fetch", "migrate" });
+        // Read-only allow-list: any other verb changes the machine.
+        return !inList(sub, &.{ "list", "ls", "info", "desc", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "home", "help", "commands", "log", "cat", "formulae", "casks" });
     }
     if (inList(exe, &.{ "pnpm", "npm", "yarn" })) {
         // A bare `yarn` installs.
@@ -322,6 +354,8 @@ fn longTailRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
     // `select` has already required a literal argv[0].
     const head = it.next() orelse return null;
+    // A glob or tilde can resolve to any executable.
+    if (std.mem.indexOfAny(u8, head, "*?[{~") != null) return null;
     // `./run.sh`, `bin/make`, `~/bin/df`: the user's own program, whatever its
     // name. Only an absolute path into a system or package-manager prefix is
     // the tool itself.
@@ -343,6 +377,8 @@ fn userExecutable(head: []const u8) bool {
 }
 
 fn systemExecutable(path: []const u8) bool {
+    // `/usr/../home/u/make` is not under /usr.
+    if (std.mem.indexOf(u8, path, "/../") != null or std.mem.endsWith(u8, path, "/..")) return false;
     inline for (.{ "/bin/", "/sbin/", "/usr/", "/opt/homebrew/", "/opt/local/", "/snap/bin/", "/run/current-system/sw/bin/" }) |p| {
         if (std.mem.startsWith(u8, path, p)) return true;
     }
@@ -1651,6 +1687,41 @@ test "S8.7: wrappers and a path-qualified argv[0] still select the table" {
     try testing.expectEqual(Family.long_tail, select("bash", "df -h 2>&1").?.family);
 }
 
+test "S8.7: a quoted mutating flag is still mutating" {
+    try testing.expect(isMutating("bash", "biome check --write ."));
+    try testing.expect(isMutating("bash", "biome check '--write' ."));
+    try testing.expect(isMutating("bash", "biome check \"--write\" ."));
+    try testing.expect(isMutating("bash", "biome check --wr\\ite ."));
+}
+
+test "S8.7: an undecodable argument is not a mutating flag by itself" {
+    try testing.expect(!isMutating("bash", "rg \"fn foo\\(\" src"));
+    try testing.expect(!isMutating("bash", "grep -rn \"a\\.b\" src"));
+    try testing.expect(!isMutating("bash", "cat my\\ file.txt"));
+    try testing.expect(!isMutating("bash", "find . -name \\*.zig"));
+    try testing.expect(isMutating("bash", "biome check ${BIOME_FLAGS:---write} ."));
+}
+
+test "S8.7: a long undecodable argument is not mutating by length alone" {
+    try testing.expect(!isMutating("bash", "rg \"" ++ ("a\\\\." ** 150) ++ "\" src"));
+    try testing.expect(isMutating("bash", "biome check \"" ++ ("a\\\\." ** 150) ++ "--write\" ."));
+}
+
+test "S8.7: --fix-* flags and markdownlint -f are mutating" {
+    try testing.expect(isMutating("bash", "oxlint --fix-suggestions src"));
+    try testing.expect(isMutating("bash", "oxlint --fix-dangerously src"));
+    try testing.expect(isMutating("bash", "markdownlint -f ."));
+    try testing.expect(!isMutating("bash", "markdownlint ."));
+}
+
+test "S8.7: a glob in argv[0] never routes to the table" {
+    try testing.expect(select("bash", "/usr/local/*/make all") == null);
+    try testing.expect(select("bash", "/usr/bin/m?ke all") == null);
+    try testing.expect(select("bash", "/usr/bin/[m]ake all") == null);
+    try testing.expect(select("bash", "/usr/bin/{make,x} all") == null);
+    try testing.expect(select("bash", "~/make all") == null);
+}
+
 test "S8.7: existing families keep precedence over the table" {
     try testing.expectEqual(Family.git_status, select("bash", "git status").?.family);
     try testing.expectEqual(Family.listing, select("bash", "ls -la").?.family);
@@ -1732,6 +1803,9 @@ test "S8.7: state-changing long-tail commands are mutating, read-only ones are n
     try testing.expect(!isMutating("bash", "helm status x"));
     try testing.expect(!isMutating("bash", "systemctl status nginx"));
     try testing.expect(!isMutating("bash", "shellcheck run.sh"));
+    try testing.expect(isMutating("bash", "brew postinstall jq"));
+    try testing.expect(isMutating("bash", "brew edit jq"));
+    try testing.expect(!isMutating("bash", "brew"));
     try testing.expect(!isMutating("bash", "brew list"));
     try testing.expect(!isMutating("bash", "brew info jq"));
     try testing.expect(!isMutating("bash", "pnpm test"));
@@ -1754,6 +1828,9 @@ test "S8.7: scripts named like a table tool, and user-relative executables, neve
     // An absolute path outside the system and package-manager prefixes is not a system tool.
     try testing.expect(select("bash", "/home/me/proj/df -h") == null);
     try testing.expect(select("bash", "/tmp/make all") == null);
+    // A `..` component can leave the system prefix.
+    try testing.expect(select("bash", "/usr/../home/u/make all") == null);
+    try testing.expect(select("bash", "/usr/local/../../../tmp/df -h") == null);
     // Absolute system paths still route.
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/bin/df -h").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/local/bin/terraform plan").?.family);

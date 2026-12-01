@@ -2595,6 +2595,26 @@ test "S8.7: a successful long-tail command is filtered through the seam" {
     try testing.expect(std.mem.indexOf(u8, got, "zygos long-tail brew-install") != null);
 }
 
+test "S8.7: a capped long-tail output is only plainly trimmed, never table-filtered" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{}, null);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Exit 0 and the table would apply, but a reply at the output cap is a
+    // prefix: the table must not rewrite it as if it were the whole output.
+    var big: std.ArrayList(u8) = .empty;
+    // (`brew_run` is JSON-escaped: its decoded text is a little shorter.)
+    while (big.items.len < tools_ops.output_cap + tools_ops.output_cap / 8) try big.appendSlice(arena, brew_run);
+    const env = try bashEnvelope(arena, 0, big.items);
+    const got = try seamCall(h, arena, env, "bash", "zygos::tools::bash", "{\"command\":\"brew install jq\"}");
+    try testing.expect(std.mem.indexOf(u8, got, "zygos long-tail") == null);
+    try testing.expect(std.mem.indexOf(u8, got, "zygos trimmed") != null);
+}
+
 test "S8.7: a failing long-tail command is never filtered" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
