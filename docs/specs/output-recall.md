@@ -42,7 +42,8 @@ memory, for the life of the worker. Never written to disk.
 - Off by default: `TrimWorker.enableRecall()`. The mission CLI turns it on
   only when the effective policy would allow the call
   (`policy_config.recallAllowed`: the first matching rule for `output_recall`
-  is `allow` in at least one pipeline step; `ask` does not count), so a marker
+  is `allow` in at least one step that gets tools, per
+  `mission_boot.toolStepIds`; `ask` does not count), so a marker
   never advertises a tool the policy denies. `zygos task run` does not turn it
   on (see "Who is offered it").
 - The fit decision comes first: an entry over the per-entry cap, or one whose
