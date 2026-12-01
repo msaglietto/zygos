@@ -78,7 +78,7 @@ fn hasMutatingFlagText(raw: []const u8) bool {
     var n: usize = 0;
     for (raw) |c| {
         if (c == '\\' or c == '\'' or c == '"') continue;
-        if (n == buf.len) return true;
+        if (n == buf.len) return hasFlagSubstring(raw);
         buf[n] = c;
         n += 1;
     }
@@ -1327,6 +1327,11 @@ test "S8.7: an undecodable argument is not a mutating flag by itself" {
     try testing.expect(!isMutating("bash", "cat my\\ file.txt"));
     try testing.expect(!isMutating("bash", "find . -name \\*.zig"));
     try testing.expect(isMutating("bash", "biome check ${BIOME_FLAGS:---write} ."));
+}
+
+test "S8.7: a long undecodable argument is not mutating by length alone" {
+    try testing.expect(!isMutating("bash", "rg \"" ++ ("a\\\\." ** 150) ++ "\" src"));
+    try testing.expect(isMutating("bash", "biome check \"" ++ ("a\\\\." ** 150) ++ "--write\" ."));
 }
 
 test "S8.7: --fix-* flags and markdownlint -f are mutating" {
