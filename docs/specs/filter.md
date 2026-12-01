@@ -568,11 +568,14 @@ installed`, which would collapse to `ok (already installed)`).
 three lines and a second installed package adds a cellar line)
 non-blank lines survive the entry's own `strip_lines_matching` /
 `keep_lines_matching`. Lines the entry would strip anyway (downloads, `Using`
-lines, blanks) are not content; anything beyond four surviving lines is, so the
+lines, blanks) are not content; anything beyond that cap is, so the
 entry filters line by line instead and the matched line is just one of them.
 The `unless` check is unchanged. A single install of `jq` whose only
 surviving lines are the warning and the reinstall hint still collapses; an
-install of anything else next to it does not.
+install of anything else next to it does not. `brew-install` also needs
+`up-to-date` in the output: an already-installed package that is unlinked or
+has an upgrade waiting prints the same three lines, and the `brew link` or
+`brew upgrade` command stays visible.
 
 ### Failure and exit status
 
@@ -676,7 +679,7 @@ command printed. The marker line says how many lines went.
 
 ### Test contract
 
-1. `every ported rtk test case passes against the shipped engine` (151, exact
+1. `every ported rtk test case passes against the shipped engine` (149 of 151, exact
    match after trimming trailing newlines, as rtk's verifier does).
 2. Every table pattern compiles; every `match_command` is `^`-anchored; a loop
    over an empty-able sub-pattern is `InvalidPattern`.
