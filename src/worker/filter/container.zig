@@ -114,7 +114,8 @@ fn needsAttention(status: []const u8) bool {
     if (!std.mem.startsWith(u8, status, "Up") and !std.mem.startsWith(u8, status, "running")) return true;
     return std.ascii.indexOfIgnoreCase(status, "unhealthy") != null or
         std.ascii.indexOfIgnoreCase(status, "paused") != null or
-        std.ascii.indexOfIgnoreCase(status, "restarting") != null;
+        std.ascii.indexOfIgnoreCase(status, "restarting") != null or
+        std.ascii.indexOfIgnoreCase(status, "health: starting") != null;
 }
 
 const Entry = struct { line: []const u8, attention: bool };
@@ -472,6 +473,33 @@ test "S8.8 docker ps: beyond the cap only healthy rows are counted away" {
     try testing.expect(std.mem.indexOf(u8, got, "svc29") == null);
     try testing.expect(std.mem.indexOf(u8, got, "\u{2026} +9 more not shown") != null);
     try testing.expect(std.mem.indexOf(u8, got, "[docker] 30 containers:") != null);
+}
+
+test "S8.8 docker ps: a container still starting its health check is shown past the cap" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const w = [_]usize{ 12, 14, 5, 11, 32, 5, 5 };
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES" }));
+    var i: usize = 0;
+    while (i < 25) : (i += 1) {
+        const id = try std.fmt.allocPrint(a.allocator(), "{x:0>12}", .{i + 1000});
+        const name = try std.fmt.allocPrint(a.allocator(), "svc{d}", .{i});
+        const status = if (i == 24) "Up 10 seconds (health: starting)" else "Up 3 hours";
+        try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ id, "repo/img:1", "\"run\"", "3 hours ago", status, "", name }));
+    }
+    const got = (try dockerPs(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "svc24 (img:1) Up 10 seconds (health: starting)") != null);
+}
+
+test "S8.8 docker images: Docker 29's tree view is not the classic table and is left alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const tree =
+        "IMAGE                ID             DISK USAGE   CONTENT SIZE   EXTRA\n" ++
+        "alpine:latest        4bcff63911fc       12.8MB         3.99MB    U\n" ++
+        "nginx:1.27           124b44bfc9cc        279MB         72.2MB\n";
+    try testing.expect((try dockerImages(a.allocator(), tree)) == null);
 }
 
 test "S8.8 docker ps: a misaligned row or an unknown table is left alone" {
