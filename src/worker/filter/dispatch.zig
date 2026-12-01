@@ -103,6 +103,9 @@ pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
     if (std.mem.eql(u8, exe, "gh")) return ghMutates(&argv);
     if (std.mem.eql(u8, exe, "docker") or std.mem.eql(u8, exe, "docker-compose")) return dockerMutates(&argv, std.mem.eql(u8, exe, "docker-compose"));
     if (std.mem.eql(u8, exe, "kubectl")) return kubectlMutates(&argv);
+    // `-exec`, `-delete` and `-fprint*` act on the tree; the pipeline's tail
+    // is scanned too, which only over-invalidates.
+    if (std.mem.eql(u8, exe, "find") and findAction(cmd, false)) return true;
     inline for (.{ "rm", "mv", "cp", "touch", "mkdir", "sed", "install" }) |m| {
         if (std.mem.eql(u8, exe, m)) return true;
     }
@@ -385,16 +388,26 @@ fn systemExecutable(path: []const u8) bool {
     return false;
 }
 
-/// True when a `find` carries an action that runs a command, whose output
-/// replaces the listing. A token that cannot be decoded counts as one.
+/// True when a `find` carries an action that runs a command or writes (`-delete`,
+/// `-fprint*`, `-fls`), whose effect or output is not the listing. A token that cannot be decoded counts as one.
 fn findRunsCommands(cmd: []const u8) bool {
+    return findAction(cmd, true);
+}
+
+/// Whether a `find` carries an action (see `findRunsCommands`). A token that
+/// cannot be decoded counts as one only when `undecodable` says so: the filter
+/// choice fails open on it, the mutation check does not treat it as a write.
+fn findAction(cmd: []const u8, undecodable: bool) bool {
     var it = tokenize(cmd);
     _ = it.next();
     var buf: [256]u8 = undefined;
     while (it.next()) |raw| {
         if (std.mem.eql(u8, raw, "\\;")) continue; // the terminator of an -exec, not a flag
-        const t = decodeWord(&buf, raw) orelse return true;
-        if (inList(t, &.{ "-exec", "-execdir", "-ok", "-okdir" })) return true;
+        const t = decodeWord(&buf, raw) orelse {
+            if (undecodable) return true;
+            continue;
+        };
+        if (inList(t, &.{ "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls" })) return true;
     }
     return false;
 }
@@ -1620,6 +1633,18 @@ test "S8.6: plainCatPath accepts exactly one flagless operand" {
     try testing.expect(plainCatPath("catalog a") == null);
     try testing.expect(plainCatPath("grep x a") == null);
     try testing.expect(plainCatPath(null) == null);
+}
+
+test "find -delete and -fprint change state: no filter, and the command is mutating" {
+    try testing.expect(select("bash", "find . -name '*.tmp' -print -delete") == null);
+    try testing.expect(select("bash", "find . -name x -delete | head -5") == null);
+    try testing.expect(select("bash", "find . -fprint out.txt") == null);
+    try testing.expect(isMutating("bash", "find . -name '*.tmp' -print -delete"));
+    try testing.expect(isMutating("bash", "find . -name x -delete | head -5"));
+    try testing.expect(isMutating("bash", "find . -fprintf out.txt %p"));
+    try testing.expect(isMutating("bash", "find . -exec rm {} +"));
+    try testing.expect(!isMutating("bash", "find . -name x -print"));
+    try testing.expect(select("bash", "find . -name x") != null);
 }
 
 test "find -exec output is not routed to listing" {
