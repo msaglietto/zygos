@@ -1,9 +1,10 @@
 # Spec: `src/worker/command_risk.zig` — is this bash command destructive?
 
-> **Status: pending GOAL.md ratification (draft 2026-11-30).** Step 10a of
-> the Build Plan. The classifier and the `.policy` `risk` key exist; the
-> built-in default is unchanged (every bash call is allowed unless a
-> `.policy` says otherwise).
+> **Status: pending GOAL.md ratification (draft 2026-11-30).** Step 10 of
+> the Build Plan, in two commits. 10a: the classifier and the `.policy`
+> `risk` key. 10b: the built-in seed asks on a destructive bash command
+> (see "Built-in default"). Taking 10a without 10b leaves every bash call
+> allowed unless a `.policy` says otherwise.
 
 A `.policy` rule sees the tool name. It can allow or deny all of `bash`, but
 it cannot tell `ls` from `git reset --hard`. `command_risk.classify` reads
@@ -112,6 +113,31 @@ It also fails closed on size: the operands of one command are scanned in a
 hundred files) classifies destructive and asks. That false positive is left
 alone. A `cd` that fails under `;` (not `||`) is not modelled: `cd missing;
 rm -rf ../x` is judged as if the `cd` had worked.
+
+## Built-in default (10b)
+
+With no `.policy`, the mission CLI's seed (`policy_config.seed`) starts with
+
+```zig
+.{ .tool = "bash", .risk = .destructive, .verdict = .ask }
+```
+
+and then allows the base tools and every MCP tool as before. A destructive
+bash command therefore goes down the approval path: the console or TUI
+prompts `approve bash [step executor] {"command":"git reset --hard"} (policy
+ask: rule: bash (destructive))? [y/N]`, and no answer within
+`ZYGOS_APPROVAL_TIMEOUT_MS` (default 300 s) is a denial. An unattended run
+(cron, a pipe with no console, a campaign: the Harbor adapter sets 1 s) gets
+the denial, after the wait, for each destructive command, and the model sees
+`approval_denied`. A run like that should ship a `.policy`. The allow-all
+equivalent of the old default is
+
+```zig
+.policy = .{ .{ .tool = "*", .verdict = .allow } },
+```
+
+`zygos task run` keeps its fixed `benchRules()` allowlist and is not
+affected: the bench policy is unchanged on purpose.
 
 ## `.policy` use
 

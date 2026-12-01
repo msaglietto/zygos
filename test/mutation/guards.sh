@@ -1319,6 +1319,13 @@ mutate "trace: the text render marks a rule's risk" "src/worker/trace.zig" \
 mutate "agui: the policy projection carries a rule's risk" "src/worker/agui.zig" \
   "s#if \\(r\\.risk\\) \\|risk\\| try rules\\.print\\(a, \x22,\\\\\x22risk\\\\\x22:\\{f\\}\x22#if (r.risk) |risk| try rules.print(a, \x22,\\\\\x22rsk\\\\\x22:{f}\x22#"
 
+# Step 10b: the built-in seed asks on a destructive bash command.
+mutate "policy_config: the seed asks on destructive bash" "$PC" \
+  "s#\\.verdict = \\.ask, \\.risk = \\.destructive \\};#.verdict = .allow, .risk = .destructive };#"
+
+mutate "policy_config: the seed's ask is limited to destructive commands" "$PC" \
+  "s#\\.verdict = \\.ask, \\.risk = \\.destructive \\};#.verdict = .ask };#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

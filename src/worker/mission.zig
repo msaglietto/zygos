@@ -4205,6 +4205,12 @@ fn expectResetAsksAndLsDoesNot(rules: []const policy_mod.Rule) !void {
     try testing.expectEqualStrings("approval_denied", outputs[1]);
 }
 
+test "the built-in seed asks for git reset --hard and not for ls" {
+    const rules = try policy_config_mod.seed(testing.allocator, &.{});
+    defer testing.allocator.free(rules);
+    try expectResetAsksAndLsDoesNot(rules);
+}
+
 test "a .policy risk rule asks for git reset --hard and not for ls" {
     try expectResetAsksAndLsDoesNot(&.{
         .{ .tool = "bash", .risk = .destructive, .verdict = .ask },

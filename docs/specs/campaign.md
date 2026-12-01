@@ -259,7 +259,12 @@ Experiments: `eval/experiments/mission-smoke.json` (one task, one repeat,
 to prove the path) and `eval/experiments/mission-routing.json` (the
 eight-task canary, three repeats; every step on DeepSeek Flash versus the
 executor step on GLM Flash) with route tables under
-`eval/experiments/configs/`.
+`eval/experiments/configs/`. Both route-table configs also carry the
+allow-all `.policy = .{ .{ .tool = "*", .verdict = .allow } }`: since the
+built-in seed asks before a destructive bash command (10b, pending GOAL.md
+ratification), an arm without `.policy` would have each such command denied
+after the adapter's 1 s approval timeout and stop being comparable with
+earlier runs. Every arm therefore emits a `policy` event.
 
 ## What this does not do
 

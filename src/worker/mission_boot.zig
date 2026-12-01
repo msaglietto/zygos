@@ -310,8 +310,10 @@ pub fn worktreeAddArgv(repo: []const u8, path: []const u8) [7][]const u8 {
 // policy seeding
 // ---------------------------------------------------------------------------
 
-/// Base tool rules + operator-configured MCP tools, all `.allow` (the console
-/// gate is the human boundary). Rule.tool slices alias the caller's strings.
+/// A destructive bash command asks first (`ask`, `risk = .destructive`), then
+/// the base tool rules + operator-configured MCP tools, all `.allow` (the
+/// console gate is the human boundary). Rule.tool slices alias the caller's
+/// strings.
 pub fn policySeed(
     gpa: std.mem.Allocator,
     mcp_tools: []const []const u8,
@@ -612,21 +614,27 @@ test "planningRoot: run-stamp suffixes the base; plain base unchanged" {
     try t.expectEqualStrings("/w/.planning-20260721-120000", stamped);
 }
 
-test "policySeed: base tools + mcp tools all allow" {
+test "policySeed: destructive bash asks first, then base tools + mcp tools all allow" {
     const mcp = [_][]const u8{ "tessera_orient", "tessera_capture" };
     const rules = try policySeed(t.allocator, &mcp);
     defer t.allocator.free(rules);
-    try t.expectEqual(@as(usize, 9), rules.len);
+    try t.expectEqual(@as(usize, 10), rules.len);
     try t.expectEqualStrings("bash", rules[0].tool);
-    try t.expectEqualStrings("read_file", rules[1].tool);
-    try t.expectEqualStrings("write_file", rules[2].tool);
-    try t.expectEqualStrings("edit_file", rules[3].tool);
-    try t.expectEqualStrings("web_fetch", rules[4].tool);
-    try t.expectEqualStrings("web_search", rules[5].tool);
-    try t.expectEqualStrings("output_recall", rules[6].tool);
-    try t.expectEqualStrings("tessera_orient", rules[7].tool);
-    try t.expectEqualStrings("tessera_capture", rules[8].tool);
-    for (rules) |r| try t.expectEqual(policy.Verdict.allow, r.verdict);
+    try t.expectEqual(policy.Verdict.ask, rules[0].verdict);
+    try t.expectEqual(policy.Risk.destructive, rules[0].risk.?);
+    try t.expectEqualStrings("bash", rules[1].tool);
+    try t.expectEqualStrings("read_file", rules[2].tool);
+    try t.expectEqualStrings("write_file", rules[3].tool);
+    try t.expectEqualStrings("edit_file", rules[4].tool);
+    try t.expectEqualStrings("web_fetch", rules[5].tool);
+    try t.expectEqualStrings("web_search", rules[6].tool);
+    try t.expectEqualStrings("output_recall", rules[7].tool);
+    try t.expectEqualStrings("tessera_orient", rules[8].tool);
+    try t.expectEqualStrings("tessera_capture", rules[9].tool);
+    for (rules[1..]) |r| {
+        try t.expectEqual(policy.Verdict.allow, r.verdict);
+        try t.expect(r.risk == null);
+    }
 }
 
 test "checkpointVerdict: bus err refuses the run (fail closed)" {

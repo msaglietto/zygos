@@ -58,13 +58,17 @@ tuple of rules:
 
 ## Absent config
 
-No `.policy` key ⇒ the CLI seeds exactly what it
-seeds today: `policySeed(mcp_names)`, which is `bash`, `read_file`,
+No `.policy` key ⇒ the CLI seeds `policySeed(mcp_names)`. Since 10b
+(pending GOAL.md ratification, draft 2026-11-30) its first rule is
+`.{ .tool = "bash", .risk = .destructive, .verdict = .ask }`
+(`docs/specs/command-risk.md`, "Built-in default"; the allow-all
+`.policy` restores the old behavior). The rest is what it always was: `bash`, `read_file`,
 `write_file`, `edit_file` (added in 6.3.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
-step-scoped. No new trace event is written, the start request is unchanged,
-and every existing test stays green. An absent block changes nothing, byte
-for byte.
+step-scoped. No new trace event is written and the start request is
+unchanged. An absent block no longer means every bash call is allowed: a
+destructive one asks, and an unanswered ask is a denial after
+`ZYGOS_APPROVAL_TIMEOUT_MS`.
 
 ## Present config: it replaces the seed
 
@@ -390,7 +394,8 @@ End to end (not `zig build test`):
 - Forwarding the step or matched rule to the approval prompt (see the `ask`
   known limits).
 - Policy for `zygos task` (the ADR-001 allowlist stays fixed).
-- Changing the seed itself. The absent-config default stays today's
+- Changing the seed beyond the one destructive-bash ask (10b, pending
+  GOAL.md ratification). The rest of the absent-config default stays the
   allow list; changing it is the maintainer decision recorded in
   `documentation/permissions.md`.
 - Per-occurrence rules for repeated step ids: a `step` pattern matches the

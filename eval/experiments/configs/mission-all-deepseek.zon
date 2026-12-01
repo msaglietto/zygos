@@ -1,6 +1,14 @@
 // Mission route table for the benchmark: which model does each of the
 // four steps. Slugs are the adapter's keyless mission catalog rows.
+//
+// `.policy` keeps the benchmark's tool behaviour fixed: without it the
+// built-in seed asks before a destructive bash command, and the adapter's
+// 1 s approval timeout would turn each ask into a denial, so the arms would
+// no longer be comparable with earlier runs. Allow-all is what the seed was.
 .{
+    .policy = .{
+        .{ .tool = "*", .verdict = .allow },
+    },
     .default = .{ .{ .provider_function = "zygos::providers::deepseek-flash", .model = "deepseek/deepseek-v4.1-flash" } },
     .routes = .{
         .{ .step_id = "product-owner", .attempts = .{ .{ .provider_function = "zygos::providers::deepseek-flash", .model = "deepseek/deepseek-v4.1-flash" } } },

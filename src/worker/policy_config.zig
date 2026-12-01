@@ -75,13 +75,21 @@ pub const Effective = union(enum) {
     refused: []const u8,
 };
 
-/// The absent-config rule list: `base_offered` names, then each MCP tool's
-/// model-facing name, all allow and unscoped. `mcp_tools` strings are
-/// aliased, not copied; the slice itself is `gpa`-owned.
+comptime {
+    // `seed` puts its destructive-bash ask in front of the first base tool.
+    if (!std.mem.eql(u8, base_offered[0].name, "bash")) @compileError("seed() assumes base_offered[0] is bash");
+}
+
+/// The absent-config rule list: a destructive bash command asks first, then
+/// `base_offered` names, then each MCP tool's model-facing name, all allow
+/// and unscoped. `mcp_tools` strings are aliased, not copied; the slice
+/// itself is `gpa`-owned.
 pub fn seed(gpa: std.mem.Allocator, mcp_tools: []const []const u8) error{OutOfMemory}![]policy.Rule {
-    var rules = try gpa.alloc(policy.Rule, base_offered.len + mcp_tools.len);
-    for (base_offered, 0..) |o, i| rules[i] = .{ .tool = o.name, .verdict = .allow };
-    for (mcp_tools, 0..) |name, i| rules[base_offered.len + i] = .{ .tool = name, .verdict = .allow };
+    const head = 1;
+    var rules = try gpa.alloc(policy.Rule, head + base_offered.len + mcp_tools.len);
+    rules[0] = .{ .tool = base_offered[0].name, .verdict = .ask, .risk = .destructive };
+    for (base_offered, 0..) |o, i| rules[head + i] = .{ .tool = o.name, .verdict = .allow };
+    for (mcp_tools, 0..) |name, i| rules[head + base_offered.len + i] = .{ .tool = name, .verdict = .allow };
     return rules;
 }
 
@@ -348,26 +356,31 @@ test "absent policy yields today's seed" {
     const names = [_][]const u8{ "tavily_search", "tavily_extract" };
     const want = try mission_boot.policySeed(testing.allocator, &names);
     defer testing.allocator.free(want);
-    try testing.expectEqual(@as(usize, 9), want.len);
+    try testing.expectEqual(@as(usize, 10), want.len);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {
         try testing.expectEqualStrings(w.tool, g.tool);
         try testing.expectEqual(w.verdict, g.verdict);
-        try testing.expectEqual(policy.Verdict.allow, g.verdict);
+        try testing.expectEqual(w.risk, g.risk);
         try testing.expect(g.step == null);
     }
+    try testing.expectEqual(policy.Verdict.ask, got[0].verdict);
+    for (got[1..]) |g| try testing.expectEqual(policy.Verdict.allow, g.verdict);
 
     // No MCP tools: the bare base seed.
     const bare = try effective(arena, resolved, &base_offered);
-    try testing.expectEqual(@as(usize, 7), bare.rules.len);
+    try testing.expectEqual(@as(usize, 8), bare.rules.len);
     try testing.expectEqualStrings("bash", bare.rules[0].tool);
-    try testing.expectEqualStrings("read_file", bare.rules[1].tool);
-    try testing.expectEqualStrings("write_file", bare.rules[2].tool);
-    try testing.expectEqualStrings("edit_file", bare.rules[3].tool);
-    try testing.expectEqualStrings("web_fetch", bare.rules[4].tool);
-    try testing.expectEqualStrings("web_search", bare.rules[5].tool);
-    try testing.expectEqualStrings("output_recall", bare.rules[6].tool);
-    for (bare.rules) |r| try testing.expectEqual(policy.Verdict.allow, r.verdict);
+    try testing.expectEqual(policy.Verdict.ask, bare.rules[0].verdict);
+    try testing.expectEqual(policy.Risk.destructive, bare.rules[0].risk.?);
+    try testing.expectEqualStrings("bash", bare.rules[1].tool);
+    try testing.expectEqualStrings("read_file", bare.rules[2].tool);
+    try testing.expectEqualStrings("write_file", bare.rules[3].tool);
+    try testing.expectEqualStrings("edit_file", bare.rules[4].tool);
+    try testing.expectEqualStrings("web_fetch", bare.rules[5].tool);
+    try testing.expectEqualStrings("web_search", bare.rules[6].tool);
+    try testing.expectEqualStrings("output_recall", bare.rules[7].tool);
+    for (bare.rules[1..]) |r| try testing.expectEqual(policy.Verdict.allow, r.verdict);
 }
 
 test "file tools live outside zygos::tools::*: an older prefix rule cannot allow them" {
@@ -784,4 +797,25 @@ test "risk: a bad value, or a rule that cannot match bash, refuses" {
     try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .risk = 1, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: bad risk");
     try expectRefusal(".{ .policy = .{ .{ .tool = \"read_file\", .risk = .destructive, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: risk applies to bash only");
     try expectRefusal(".{ .policy = .{ .{ .tool = \"web_*\", .risk = .destructive, .verdict = .ask } } }", &default_ids, &.{}, "policy[0]: risk applies to bash only");
+}
+
+test "an allow-all .policy beside a route table replaces the seed's destructive ask" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The shape of the benchmark's eval/experiments/configs/mission-*.zon.
+    const resolved = try resolve(testing.allocator, arena,
+        \\// comment
+        \\.{
+        \\    .policy = .{
+        \\        .{ .tool = "*", .verdict = .allow },
+        \\    },
+        \\    .default = .{ .{ .provider_function = "zygos::providers::x", .model = "m" } },
+        \\    .routes = .{},
+        \\}
+    , &default_ids);
+    const eff = try effective(arena, resolved, &base_offered);
+    try testing.expectEqual(@as(usize, 1), eff.rules.len);
+    const hit = policy.firstMatchRisk(eff.rules, "bash", "zygos::tools::bash", "executor", .destructive).?;
+    try testing.expectEqual(policy.Verdict.allow, hit.verdict);
 }
