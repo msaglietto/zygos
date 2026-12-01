@@ -285,7 +285,8 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     // The mission executor is offered `output_recall` (start.zig), so a
     // shortened result may carry an id for it, unless the effective policy
     // would deny the call: then the marker would advertise an unusable tool.
-    if (zygos.policy_config.recallAllowed(policy_rules, step_ids)) trim.enableRecall();
+    const recall_steps = zygos.mission_boot.toolStepIds(gpa, steps orelse &zygos.mission.pipeline.default_pipeline) catch return oom();
+    if (zygos.policy_config.recallAllowed(policy_rules, recall_steps)) trim.enableRecall();
     const orch = zygos.mission.MissionOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
     _ = orch;
     const caller = zygos.inproc.Worker.spawn(gpa, &actor, &registry, "mission-cli") catch return boot_fail();

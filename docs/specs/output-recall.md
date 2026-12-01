@@ -154,7 +154,7 @@ like any other tool.
 ## Test contract
 
 `recall.zig`: store ids, FIFO by count, by bytes, over-cap entry refused,
-`remove`; id format/parse; render windows (`offset`, `limit`, `grep`, past the
+`clear`; id format/parse; render windows (`offset`, `limit`, `grep`, past the
 end, reply byte cap, over-long line).
 `trim.zig` (`recall:` tests): plain reply carries the id after the hint and
 recalls in full; off unless enabled; envelope stores the decoded text; dedup
