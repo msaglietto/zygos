@@ -52,6 +52,16 @@ fn applyBudget(text_len: usize) usize {
 /// into the output and rtk did not), so the entry filters line by line instead.
 pub const short_circuit_max_lines = 4;
 
+/// `brew-install` is tighter: a lone already-installed package leaves exactly
+/// three lines (Warning, To reinstall, brew reinstall), so a fourth surviving
+/// line is a second package's install (its cellar line). rtk's own rsync case
+/// needs four, so the general cap stays at `short_circuit_max_lines`.
+pub const brew_short_circuit_max_lines = 3;
+
+fn shortCircuitMax(entry: *const Entry) usize {
+    return if (std.mem.eql(u8, entry.name, "brew-install")) brew_short_circuit_max_lines else short_circuit_max_lines;
+}
+
 fn compileAll(arena: std.mem.Allocator, patterns: []const []const u8) ApplyError![]const regex.Regex {
     const out = try arena.alloc(regex.Regex, patterns.len);
     for (patterns, out) |p, *slot| slot.* = try compile(arena, p);
@@ -88,7 +98,7 @@ pub fn applyIn(arena: std.mem.Allocator, entry: *const Entry, text: []const u8, 
         shown = kept;
     }
 
-    if (entry.match_output.len > 0 and countNonBlank(shown.items) <= short_circuit_max_lines) {
+    if (entry.match_output.len > 0 and countNonBlank(shown.items) <= shortCircuitMax(entry)) {
         const blob = try std.mem.join(arena, "\n", lines.items);
         for (entry.match_output) |rule| {
             const pat = try compile(arena, rule.pattern);
@@ -236,8 +246,11 @@ pub fn commandMatches(entry: *const Entry, command: []const u8) bool {
 /// diagnostic text pass through. The result ends in an honest marker and is
 /// taken only when strictly smaller than the input.
 pub fn runEntry(arena: std.mem.Allocator, entry: *const Entry, text: []const u8) error{OutOfMemory}!?[]const u8 {
-    if (guard.shouldSkipOrErrored(text)) return null;
-    if (try parsesAsJson(arena, text)) return null;
+    // `apply` strips ANSI first, so the guards judge what it will read: a
+    // coloured `Error:` or coloured JSON must not slip past them.
+    const seen = if (entry.strip_ansi) try stripAnsi(arena, text) else text;
+    if (guard.shouldSkipOrErrored(seen)) return null;
+    if (try parsesAsJson(arena, seen)) return null;
     const body = apply(arena, entry, text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A budget or pattern failure anywhere aborts the entry: the output
@@ -541,6 +554,30 @@ test "S8.7: the short-circuit rule: it fires only when little else survives the 
     const many = "Warning: jq is already installed\nline 2\nline 3\nline 4\nline 5\n";
     try testing.expect(!std.mem.eql(u8, try apply(a, e, many), "ok (already installed)"));
     try testing.expectEqual(@as(usize, 4), short_circuit_max_lines);
+    try testing.expectEqual(@as(usize, 3), brew_short_circuit_max_lines);
+    // A lone already-installed package leaves exactly three lines; a second
+    // package that installed adds at least one more, so its install survives.
+    const multi = "Warning: jq 1.7.1 is already installed and up-to-date.\nTo reinstall 1.7.1, run:\n  brew reinstall jq\n" ++
+        "==> Fetching ripgrep\n==> Downloading https://ghcr.io/v2/homebrew/core/ripgrep/blobs/sha256:abc\n######## 100.0%\n" ++
+        "==> Pouring ripgrep--14.1.0.arm64_sonoma.bottle.tar.gz\n\xf0\x9f\x8d\xba  /opt/homebrew/Cellar/ripgrep/14.1.0: 14 files, 6.2MB\n";
+    const body = try apply(a, e, multi);
+    try testing.expect(!std.mem.eql(u8, body, "ok (already installed)"));
+    try testing.expect(std.mem.indexOf(u8, body, "Cellar/ripgrep/14.1.0") != null);
+    const lone = "Warning: jq 1.7.1 is already installed and up-to-date.\nTo reinstall 1.7.1, run:\n  brew reinstall jq\n";
+    try testing.expectEqualStrings("ok (already installed)", try apply(a, e, lone));
+}
+
+test "S8.7: the guards judge the text the entry will read, with ANSI stripped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An error line wrapped in colour codes is still an error line.
+    const brew = &table.entries[entryIndex("brew-install")];
+    const colored = "==> Fetching jq\n==> Downloading https://example.invalid/jq.tar.gz\n\x1b[31mError:\x1b[0m post-install hook failed for jq\nWarning: jq 1.7.1 is already installed and up-to-date.\n";
+    try testing.expect(try runEntry(a, brew, colored) == null);
+    // jq -C colours its JSON; the colour codes do not make it non-JSON.
+    const jq = &table.entries[entryIndex("jq")];
+    try testing.expect(try runEntry(a, jq, "\x1b[0;32m\"" ++ "x" ** 300 ++ "\"\x1b[0m\n") == null);
 }
 
 test "S8.7: ported cases excluded from the short-circuit still never fire it" {

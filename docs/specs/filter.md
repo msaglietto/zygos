@@ -563,7 +563,9 @@ matching line can sit next to content it says nothing about (`brew install
 ripgrep jq`: a ripgrep install, its Caveats block, and `jq ... is already
 installed`, which would collapse to `ok (already installed)`).
 
-**Rule:** a short-circuit fires only when at most `short_circuit_max_lines` (4)
+**Rule:** a short-circuit fires only when at most `short_circuit_max_lines` (4;
+`brew-install` uses 3, since a lone already-installed package leaves exactly
+three lines and a second installed package adds a cellar line)
 non-blank lines survive the entry's own `strip_lines_matching` /
 `keep_lines_matching`. Lines the entry would strip anyway (downloads, `Using`
 lines, blanks) are not content; anything beyond four surviving lines is, so the

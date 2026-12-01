@@ -212,7 +212,7 @@ mutate "dispatch: the table is consulted after the other families (du stays list
 LT=src/worker/filter/longtail.zig
 
 mutate "longtail: the short-circuit fires only when little content survives the strip" "$LT" \
-  "s| and countNonBlank\(shown\.items\) <= short_circuit_max_lines||"
+  "s| and countNonBlank\(shown\.items\) <= shortCircuitMax\(entry\)||"
 
 mutate "longtail: output that parses as JSON passes through" "$LT" \
   "s|    if \(try parsesAsJson\(arena, text\)\) return null;\n||"
