@@ -120,7 +120,8 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     }
     if (std.mem.eql(u8, exe, "brew")) {
         const sub = nextWord(argv) orelse return false;
-        return inList(sub, &.{ "install", "upgrade", "reinstall", "uninstall", "remove", "rm", "update", "link", "unlink", "tap", "untap", "services", "cleanup", "autoremove", "pin", "unpin", "bundle", "fetch", "migrate" });
+        // Read-only allow-list: any other verb changes the machine.
+        return !inList(sub, &.{ "list", "ls", "info", "desc", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "home", "--version", "--prefix", "--cellar", "--repository", "help", "commands", "log", "cat", "formulae", "casks" });
     }
     if (inList(exe, &.{ "pnpm", "npm", "yarn" })) {
         // A bare `yarn` installs.
@@ -285,6 +286,8 @@ fn longTailRoute(cmd: []const u8) ?Selection {
 }
 
 fn systemExecutable(path: []const u8) bool {
+    // `/usr/../home/u/make` is not under /usr.
+    if (std.mem.indexOf(u8, path, "/../") != null or std.mem.endsWith(u8, path, "/..")) return false;
     inline for (.{ "/bin/", "/sbin/", "/usr/", "/opt/homebrew/", "/opt/local/", "/snap/bin/", "/run/current-system/sw/bin/" }) |p| {
         if (std.mem.startsWith(u8, path, p)) return true;
     }
@@ -1359,6 +1362,9 @@ test "S8.7: state-changing long-tail commands are mutating, read-only ones are n
     try testing.expect(!isMutating("bash", "helm status x"));
     try testing.expect(!isMutating("bash", "systemctl status nginx"));
     try testing.expect(!isMutating("bash", "shellcheck run.sh"));
+    try testing.expect(isMutating("bash", "brew postinstall jq"));
+    try testing.expect(isMutating("bash", "brew edit jq"));
+    try testing.expect(!isMutating("bash", "brew"));
     try testing.expect(!isMutating("bash", "brew list"));
     try testing.expect(!isMutating("bash", "brew info jq"));
     try testing.expect(!isMutating("bash", "pnpm test"));
@@ -1381,6 +1387,9 @@ test "S8.7: scripts named like a table tool, and user-relative executables, neve
     // An absolute path outside the system and package-manager prefixes is not a system tool.
     try testing.expect(select("bash", "/home/me/proj/df -h") == null);
     try testing.expect(select("bash", "/tmp/make all") == null);
+    // A `..` component can leave the system prefix.
+    try testing.expect(select("bash", "/usr/../home/u/make all") == null);
+    try testing.expect(select("bash", "/usr/local/../../../tmp/df -h") == null);
     // Absolute system paths still route.
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/bin/df -h").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/local/bin/terraform plan").?.family);
