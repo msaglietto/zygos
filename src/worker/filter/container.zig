@@ -254,6 +254,9 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     var it = guard.lines(text);
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
+        // BuildKit plain progress hides a failure behind `#8 0.518 `.
+        const body = stepBody(line);
+        if (body.ptr != line.ptr and (guard.hasErrorSignal(body) or std.mem.indexOf(u8, body, "ERR!") != null)) return null;
         if (std.mem.indexOf(u8, line, "Building") != null) {
             if (first_building == null) first_building = line;
             if (summary == null and std.mem.indexOf(u8, line, "FINISHED") != null) summary = line;
@@ -294,6 +297,27 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     try out.appendSlice(arena, try guard.marker(arena, "docker compose build: {d} lines in, {d} out", .{ guard.countLines(text), guard.countLines(out.items) }));
     try out.append(arena, '\n');
     return guard.keepIfSmaller(text, out.items);
+}
+
+/// A BuildKit plain-progress line without its `#8 ` step id and `0.518 `
+/// elapsed time; any other line comes back as it is.
+fn stepBody(line: []const u8) []const u8 {
+    if (line.len < 2 or line[0] != '#' or !std.ascii.isDigit(line[1])) return line;
+    var i: usize = 1;
+    while (i < line.len and std.ascii.isDigit(line[i])) i += 1;
+    if (i >= line.len or line[i] != ' ') return line;
+    while (i < line.len and line[i] == ' ') i += 1;
+    var j = i;
+    while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
+    if (j > i and j < line.len and line[j] == '.') {
+        var k = j + 1;
+        while (k < line.len and std.ascii.isDigit(line[k])) k += 1;
+        if (k > j + 1 and k < line.len and line[k] == ' ') {
+            i = k;
+            while (i < line.len and line[i] == ' ') i += 1;
+        }
+    }
+    return line[i..];
 }
 
 /// The service in a `[web 3/4]` or `[web internal]` step tag, e.g. in
@@ -571,6 +595,18 @@ test "S8.8 docker compose build: plain progress output and kept warnings" {
     const got = (try composeBuild(a.allocator(), plain)).?;
     try testing.expect(std.mem.indexOf(u8, got, "  Services: web\n  Steps: 4\n") != null);
     try testing.expect(std.mem.indexOf(u8, got, "npm warn deprecated inflight@1.0.6") != null);
+}
+
+test "S8.8 docker compose build: an error behind a BuildKit step prefix leaves it alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const plain =
+        "#1 [web internal] load build definition from Dockerfile\n#1 DONE 0.0s\n\n" ++
+        "#3 [web 2/3] RUN npm ci || true\n#3 8.518 npm ERR! code ERESOLVE\n#3 DONE 9.8s\n\n" ++
+        "#4 exporting to image\n#4 DONE 1.2s\n";
+    try testing.expect((try composeBuild(a.allocator(), plain)) == null);
+    const err_line = plain ++ "#5 ERROR: process \"/bin/sh -c x\" did not complete successfully\n";
+    try testing.expect((try composeBuild(a.allocator(), err_line)) == null);
 }
 
 test "S8.8 docker compose build: an error line in the output leaves it alone" {
