@@ -52,6 +52,24 @@ fn applyBudget(text_len: usize) usize {
 /// into the output and rtk did not), so the entry filters line by line instead.
 pub const short_circuit_max_lines = 4;
 
+/// `brew-install` is tighter: a lone already-installed package leaves exactly
+/// three lines (Warning, To reinstall, brew reinstall), so a fourth surviving
+/// line is a second package's install (its cellar line). rtk's own rsync case
+/// needs four, so the general cap stays at `short_circuit_max_lines`.
+pub const brew_short_circuit_max_lines = 3;
+
+fn shortCircuitMax(entry: *const Entry) usize {
+    return if (std.mem.eql(u8, entry.name, "brew-install")) brew_short_circuit_max_lines else short_circuit_max_lines;
+}
+
+/// `brew-install` collapses only the lone "already installed and up-to-date"
+/// case. An already-installed package that is unlinked or has an upgrade
+/// waiting prints the same three lines, and the command to run is the
+/// answer; those are not collapsed.
+fn shortCircuitNeeds(entry: *const Entry) ?[]const u8 {
+    return if (std.mem.eql(u8, entry.name, "brew-install")) "already installed and up-to-date" else null;
+}
+
 fn compileAll(arena: std.mem.Allocator, patterns: []const []const u8) ApplyError![]const regex.Regex {
     const out = try arena.alloc(regex.Regex, patterns.len);
     for (patterns, out) |p, *slot| slot.* = try compile(arena, p);
@@ -88,9 +106,12 @@ pub fn applyIn(arena: std.mem.Allocator, entry: *const Entry, text: []const u8, 
         shown = kept;
     }
 
-    if (entry.match_output.len > 0 and countNonBlank(shown.items) <= short_circuit_max_lines) {
+    if (entry.match_output.len > 0 and countNonBlank(shown.items) <= shortCircuitMax(entry)) {
         const blob = try std.mem.join(arena, "\n", lines.items);
+        const surviving = try std.mem.join(arena, "\n", shown.items);
+        const needed = if (shortCircuitNeeds(entry)) |n| std.mem.indexOf(u8, surviving, n) != null else true;
         for (entry.match_output) |rule| {
+            if (!needed) break;
             const pat = try compile(arena, rule.pattern);
             if (!try pat.isMatchIn(arena, blob, budget)) continue;
             if (rule.unless) |u| {
@@ -182,7 +203,7 @@ fn splitLines(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!std
     return out;
 }
 
-/// rtk's `strip_ansi`: removes `ESC [ [0-9;]* [A-Za-z]` sequences.
+/// rtk's `strip_ansi`: removes `ESC [ [0-9;:]* [A-Za-z]` sequences.
 fn stripAnsi(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
     if (std.mem.indexOfScalar(u8, line, 0x1b) == null) return line;
     var out: std.ArrayList(u8) = .empty;
@@ -190,7 +211,7 @@ fn stripAnsi(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]co
     while (i < line.len) {
         if (line[i] == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
             var j = i + 2;
-            while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == ';')) j += 1;
+            while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == ';' or line[j] == ':')) j += 1;
             if (j < line.len and std.ascii.isAlphabetic(line[j])) {
                 i = j + 1;
                 continue;
@@ -236,8 +257,11 @@ pub fn commandMatches(entry: *const Entry, command: []const u8) bool {
 /// diagnostic text pass through. The result ends in an honest marker and is
 /// taken only when strictly smaller than the input.
 pub fn runEntry(arena: std.mem.Allocator, entry: *const Entry, text: []const u8) error{OutOfMemory}!?[]const u8 {
-    if (guard.shouldSkipOrErrored(text)) return null;
-    if (try parsesAsJson(arena, text)) return null;
+    // The guards always judge ANSI-stripped text, whether or not the entry
+    // strips it: a coloured `Error:` or coloured JSON must not slip past.
+    const seen = try stripAnsi(arena, text);
+    if (guard.shouldSkipOrErrored(seen)) return null;
+    if (try parsesAsJson(arena, seen)) return null;
     const body = apply(arena, entry, text) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A budget or pattern failure anywhere aborts the entry: the output
@@ -555,6 +579,55 @@ test "S8.7: the short-circuit rule: it fires only when little else survives the 
     const many = "Warning: jq is already installed\nline 2\nline 3\nline 4\nline 5\n";
     try testing.expect(!std.mem.eql(u8, try apply(a, e, many), "ok (already installed)"));
     try testing.expectEqual(@as(usize, 4), short_circuit_max_lines);
+    try testing.expectEqual(@as(usize, 3), brew_short_circuit_max_lines);
+    // A lone already-installed package leaves exactly three lines; a second
+    // package that installed adds at least one more, so its install survives.
+    const multi = "Warning: jq 1.7.1 is already installed and up-to-date.\nTo reinstall 1.7.1, run:\n  brew reinstall jq\n" ++
+        "==> Fetching ripgrep\n==> Downloading https://ghcr.io/v2/homebrew/core/ripgrep/blobs/sha256:abc\n######## 100.0%\n" ++
+        "==> Pouring ripgrep--14.1.0.arm64_sonoma.bottle.tar.gz\n\xf0\x9f\x8d\xba  /opt/homebrew/Cellar/ripgrep/14.1.0: 14 files, 6.2MB\n";
+    const body = try apply(a, e, multi);
+    try testing.expect(!std.mem.eql(u8, body, "ok (already installed)"));
+    try testing.expect(std.mem.indexOf(u8, body, "Cellar/ripgrep/14.1.0") != null);
+    const lone = "Warning: jq 1.7.1 is already installed and up-to-date.\nTo reinstall 1.7.1, run:\n  brew reinstall jq\n";
+    try testing.expectEqualStrings("ok (already installed)", try apply(a, e, lone));
+}
+
+test "S8.7: the guards judge the text the entry will read, with ANSI stripped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An error line wrapped in colour codes is still an error line.
+    const brew = &table.entries[entryIndex("brew-install")];
+    const colored = "==> Fetching jq\n==> Downloading https://example.invalid/jq.tar.gz\n\x1b[31mError:\x1b[0m post-install hook failed for jq\nWarning: jq 1.7.1 is already installed and up-to-date.\n";
+    try testing.expect(try runEntry(a, brew, colored) == null);
+    // jq -C colours its JSON; the colour codes do not make it non-JSON.
+    const jq = &table.entries[entryIndex("jq")];
+    try testing.expect(try runEntry(a, jq, "\x1b[0;32m\"" ++ "x" ** 300 ++ "\"\x1b[0m\n") == null);
+}
+
+test "S8.7: a brew install that only warns keeps the action it names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = &table.entries[entryIndex("brew-install")];
+    const unlinked = "Warning: jq 1.7.1 is already installed, it's just not linked.\nTo link this version, run:\n  brew link jq\n";
+    const body = try apply(a, e, unlinked);
+    try testing.expect(!std.mem.eql(u8, body, "ok (already installed)"));
+    try testing.expect(std.mem.indexOf(u8, body, "brew link jq") != null);
+    const upgrade = "Warning: jq 1.7.1 is already installed\nTo upgrade to 1.8.0, run:\n  brew upgrade jq\n";
+    const body2 = try apply(a, e, upgrade);
+    try testing.expect(!std.mem.eql(u8, body2, "ok (already installed)"));
+    try testing.expect(std.mem.indexOf(u8, body2, "brew upgrade jq") != null);
+}
+
+test "S8.7: the guards read ANSI-stripped text even when the entry does not strip" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const make = &table.entries[entryIndex("make")];
+    try testing.expect(!make.strip_ansi);
+    const text = "\x1b[31mError:\x1b[0m migration skipped\n" ++ "compiling a unit of work\n" ** 55;
+    try testing.expect(try runEntry(a, make, text) == null);
 }
 
 test "S8.7: ported cases excluded from the short-circuit still never fire it" {
@@ -621,4 +694,25 @@ test "S8.7: the tool word must be exact; scripts named like a tool are not the t
     try testing.expect(select("pnpm install") == null);
     try testing.expect(select("g++ -o x x.cc") == null); // rtk's own pattern never matched it
     try testing.expect(select("gcc -o x x.c") != null);
+}
+
+test "S8.7: an unlinked tap named up-to-date does not collapse" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const e = &table.entries[entryIndex("brew-install")];
+    const text = "Warning: acme/up-to-date/widget 1.0 is already installed, it's just not linked.\nTo link this version, run:\n  brew link acme/up-to-date/widget\n";
+    const out = try apply(arena, e, text);
+    try testing.expect(std.mem.indexOf(u8, out, "brew link") != null);
+}
+
+test "S8.7: colon-form SGR is stripped before the guard reads it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const make = &table.entries[entryIndex("make")];
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "\x1b[38:2::255:0:0mError:\x1b[0m code generation skipped\n");
+    for (0..55) |i| try buf.print(arena, "plain line {d}\n", .{i});
+    try testing.expect((try runEntry(arena, make, buf.items)) == null);
 }

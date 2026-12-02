@@ -45,7 +45,7 @@ workflows that verify the tree.
 | `src/cli/task.zig` | Headless `zygos task run` and `zygos task score`. |
 | `build.zig` | Module and executable. Links libc, imports `websocket.zig` into the module, embeds `examples/providers.toml` for catalog tests, stamps a clean git SHA. |
 | `build.zig.zon` | Package name, version 4.1.0, Zig 0.16.0, pinned websocket dependency. |
-| `.github/workflows/ci.yml` | Checksum-pinned Zig 0.16.0 on Ubuntu and macOS. Format, offline tests, a system-cache build, scripted mission and WebSocket checks. |
+| `.github/workflows/ci.yml` | Checksum-pinned Zig 0.16.0 on Ubuntu. Format, offline tests, a system-cache build, scripted mission and WebSocket checks. |
 
 `src/cli/mission/req.zig` and `view.zig` shape the start request and the
 dashboard line. The scan also placed `reports/benchmarks/deepseek-canary-2026-10-06.json`

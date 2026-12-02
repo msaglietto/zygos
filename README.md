@@ -52,7 +52,7 @@ When the mission reaches a terminal state it writes `LEDGER.md` (tokens used, by
 
 ## Install
 
-Zig 0.16.0, on macOS or Linux with glibc. CI runs on Ubuntu 24.04 and macOS 14.
+Zig 0.16.0, on macOS or Linux with glibc. CI runs on Ubuntu 24.04; macOS is checked locally.
 
 ```bash
 zig build          # zig-out/bin/zygos

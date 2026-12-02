@@ -11,6 +11,7 @@ const web_tools = @import("../net/web_tools.zig");
 const policy = @import("policy.zig");
 const policy_config = @import("policy_config.zig");
 const inproc = @import("../kernel/inproc.zig");
+const pipeline = @import("mission/pipeline.zig");
 
 pub const EnvPair = providers.EnvPair;
 
@@ -312,6 +313,16 @@ pub fn policySeed(
     mcp_tools: []const []const u8,
 ) error{OutOfMemory}![]policy.Rule {
     return policy_config.seed(gpa, mcp_tools);
+}
+
+/// Ids of the steps the turn driver hands tools to (`step.tools` and not a
+/// verifier, as in `runRole`). Only these can call `output_recall`, so only
+/// these decide whether recall ids are advertised.
+pub fn toolStepIds(gpa: std.mem.Allocator, steps: []const pipeline.Step) error{OutOfMemory}![][]const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    errdefer ids.deinit(gpa);
+    for (steps) |s| if (s.tools and s.kind != .verifier) try ids.append(gpa, s.id);
+    return ids.toOwnedSlice(gpa);
 }
 
 // ---------------------------------------------------------------------------
@@ -631,4 +642,16 @@ test "checkpointRequest: pre-mission label shape" {
     const req = try checkpointRequest(t.allocator, "brief-2");
     defer t.allocator.free(req);
     try t.expectEqualStrings("{\"label\":\"pre-mission brief-2\"}", req);
+}
+
+test "toolStepIds: a deny scoped to the executor is not masked by a wildcard matching a toolless step" {
+    const ids = try toolStepIds(t.allocator, &pipeline.default_pipeline);
+    defer t.allocator.free(ids);
+    try t.expectEqual(@as(usize, 1), ids.len);
+    try t.expectEqualStrings("executor", ids[0]);
+    const rules = [_]policy.Rule{
+        .{ .step = "executor", .tool = "output_recall", .verdict = .deny },
+        .{ .tool = "*", .verdict = .allow },
+    };
+    try t.expect(!policy_config.recallAllowed(&rules, ids));
 }
