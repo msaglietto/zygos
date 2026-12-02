@@ -872,7 +872,22 @@ mutate "file tools: a new file under a symlinked directory outside is refused" "
   "s|    if \(!isInside\(root_real, anc\)\) return error\.OutsideWorkspace;\n||"
 
 mutate "file tools: a dangling symlink is not written through" "$OPS" \
-  "s|    if \(readlink\(first_z, &link_buf, link_buf\.len\) >= 0\) return error\.OutsideWorkspace;\n||"
+  "s|if \(readlink\(first_z, &link_buf, link_buf\.len\) >= 0\)|if (false and readlink(first_z, \&link_buf, link_buf.len) >= 0)|"
+
+mutate "file tools: a NUL byte in a path is refused" "$OPS" \
+  "s|if \(std\.mem\.indexOfScalar\(u8, rel_path, 0\) != null\) return|if (false and std.mem.indexOfScalar(u8, rel_path, 0) != null) return|"
+
+mutate "file tools: a write or edit under the planning folder is refused" "$OPS" \
+  "s|if \(hit\) return error\.ProtectedPath;|if (hit and false) return error.ProtectedPath;|"
+
+mutate "file tools: a queue's planning family (base-*) is refused by prefix" "$OPS" \
+  "s|if \(p\.prefix\) std\.mem\.startsWith\(u8, real, p\.path\) else|if (p.prefix) false else|"
+
+mutate "file tools: a queue protects its whole planning family, not only the base" "$TL" \
+  "s|if \(queue_mode\) return self\.protectFamily\(planning_base\);|if (queue_mode) return self.protect(planning_base);|"
+
+mutate "file tools: a single mission protects its planning folder" "$TL" \
+  "s|        return self\.protect\(planning\);|        _ = planning;|"
 
 mutate "file tools: a read of a FIFO or directory is refused" "$OPS" \
   "s|\n    if \(!fdstat\.isRegular\(mode\)\) return error\.NotRegular;\n|\n|"

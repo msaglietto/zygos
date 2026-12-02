@@ -1,6 +1,6 @@
 # File tools: `read_file`, `write_file`, `edit_file`
 
-Status: implemented (6.3.0). Owner: `src/worker/tools_ops.zig` (pure
+Status: implemented (7.0.0). Owner: `src/worker/tools_ops.zig` (pure
 operations), `src/worker/tools.zig` (bus handlers), `src/worker/mission/start.zig`
 (the tool list a mission step is handed), `src/worker/policy_config.zig`
 (`base_offered`).
@@ -43,7 +43,10 @@ functions then check what `resolve` cannot (the bench functions do not):
   the mission's planning folder when that folder is inside the workspace, else
   `<path> is in the mission's planning folder; file tools cannot change it.`
   (`ToolsWorker.protect`; the control channel lives there). `read_file` still
-  reads it, and bash can still write it. With `ZYGOS_WORKTREE=1` the folder is
+  reads it, and bash can still write it. In queue mode `protectMission` protects
+  the whole family before any item runs: the base folder and every real path
+  starting with `<base>-` (a single mission matches its folder exactly, never a
+  bare prefix). With `ZYGOS_WORKTREE=1` the folder is
   outside the workspace and nothing is refused for this rule.
 - Files are opened `O_NONBLOCK` and `fstat`ed: a FIFO, device or directory is
   `<path> is not a regular file.` (an unread FIFO would block the run).
@@ -126,7 +129,7 @@ The absent-config seed allows all three (they are in `base_offered`, so the
 seed and the offered list cannot drift). An existing `.policy` replaces the
 seed and denies anything it does not list: add a rule for each of `read_file`,
 `write_file` and `edit_file`, or `*`, or `zygos::files::*`; `zygos::tools::*`
-does not match them. This is in the 6.3.0 CHANGELOG entry.
+does not match them. This is in the 7.0.0 CHANGELOG entry.
 
 ## Tests
 

@@ -54,7 +54,7 @@ tuple of rules:
 
 No `.policy` key ⇒ the CLI seeds exactly what it
 seeds today: `policySeed(mcp_names)`, which is `bash`, `read_file`,
-`write_file`, `edit_file` (added in 6.3.0), `web_fetch`,
+`write_file`, `edit_file` (added in 7.0.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written, the start request is unchanged,
 and every existing test stays green. An absent block changes nothing, byte

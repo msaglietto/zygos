@@ -25,7 +25,7 @@ pub const ToolsWorker = struct {
     lines_read: u64 = 0,
     /// Real paths of mission planning folders inside the workspace. Guarded by
     /// `mutex`; the mission write and edit handlers hold it for the call.
-    protected: std.ArrayList([]u8) = .empty,
+    protected: std.ArrayList(ops.Protected) = .empty,
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -55,7 +55,7 @@ pub const ToolsWorker = struct {
     pub fn stop(self: *ToolsWorker) void {
         self.worker.stop();
         self.mutex.deinit();
-        for (self.protected.items) |p| self.gpa.free(p);
+        for (self.protected.items) |p| self.gpa.free(p.path);
         self.protected.deinit(self.gpa);
         self.gpa.free(self.root);
         const gpa = self.gpa;
@@ -65,20 +65,54 @@ pub const ToolsWorker = struct {
     /// Make the mission file tools refuse to write or edit anything under
     /// `planning_root` (a mission's planning folder holds the control channel
     /// the attach commands arrive on). Stored as a real path, so a symlink
-    /// into it is refused too. A folder outside the workspace is not stored:
+    /// into it is refused too, and a folder that does not exist yet is stored
+    /// in the same real form. A folder outside the workspace is not stored:
     /// the containment check already keeps the tools out of it. Read stays open.
     pub fn protect(self: *ToolsWorker, planning_root: []const u8) error{OutOfMemory}!void {
-        const real = ops.realPathOr(self.gpa, planning_root) catch return error.OutOfMemory;
-        errdefer self.gpa.free(real);
-        const root_real = ops.realPathOr(self.gpa, self.root) catch return error.OutOfMemory;
+        const root_real = try ops.realPathOr(self.gpa, self.root);
         defer self.gpa.free(root_real);
+        const real = try ops.realPathOr(self.gpa, planning_root);
         if (!ops.isInside(root_real, real)) {
             self.gpa.free(real);
             return;
         }
+        try self.store(.{ .path = real });
+    }
+
+    /// Protect a queue's whole planning family: the base folder and every
+    /// sibling whose real path starts with `<base>-` (the dash included), so
+    /// an item that has not started yet cannot be seeded by an earlier one.
+    /// The prefix is skipped when the workspace itself sits inside the family
+    /// (a worktree under an item's root); it would refuse every write.
+    pub fn protectFamily(self: *ToolsWorker, planning_base: []const u8) error{OutOfMemory}!void {
+        try self.protect(planning_base);
+        const root_real = try ops.realPathOr(self.gpa, self.root);
+        defer self.gpa.free(root_real);
+        const base_real = try ops.realPathOr(self.gpa, planning_base);
+        defer self.gpa.free(base_real);
+        const prefix = try std.fmt.allocPrint(self.gpa, "{s}-", .{base_real});
+        if (!ops.isInside(root_real, prefix)) {
+            self.gpa.free(prefix);
+            return;
+        }
+        try self.store(.{ .path = prefix, .prefix = true });
+    }
+
+    /// What a mission protects, given how it was started. One mission: its
+    /// planning folder, exactly. A queue: the base's whole family, before any
+    /// item runs. `planning` is the one-mission folder; `planning_base` is the
+    /// queue's base.
+    pub fn protectMission(self: *ToolsWorker, queue_mode: bool, planning: []const u8, planning_base: []const u8) error{OutOfMemory}!void {
+        if (queue_mode) return self.protectFamily(planning_base);
+        return self.protect(planning);
+    }
+
+    /// Take ownership of `entry.path`.
+    fn store(self: *ToolsWorker, entry: ops.Protected) error{OutOfMemory}!void {
+        errdefer self.gpa.free(entry.path);
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.protected.append(self.gpa, real);
+        try self.protected.append(self.gpa, entry);
     }
 
     /// The workspace as the mission write and edit handlers see it. Caller
@@ -644,4 +678,70 @@ test "protect: a planning folder outside the workspace refuses nothing" {
     var ok = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt\",\"content\":\"x\"}");
     defer ok.deinit();
     try testing.expect(ok.value.object.get("ok").?.bool);
+}
+
+fn expectPlanningRefused(h: *Harness, function: []const u8, request: []const u8, shown: []const u8) !void {
+    var r = try callParsed(h, function, request);
+    defer r.deinit();
+    const want = try std.fmt.allocPrint(testing.allocator, "{s} is in the mission's planning folder; file tools cannot change it.", .{shown});
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, (r.value.object.get("error") orelse return error.TestUnexpectedResult).string);
+}
+
+fn expectWriteAllowed(h: *Harness, path: []const u8) !void {
+    const req = try std.fmt.allocPrint(testing.allocator, "{{\"path\":{f},\"content\":\"x\"}}", .{json.fmt(path, .{})});
+    defer testing.allocator.free(req);
+    var r = try callParsed(h, ops.write_contained_function, req);
+    defer r.deinit();
+    try testing.expect(r.value.object.get("ok").?.bool);
+}
+
+test "protectMission queue: the base and every base-* sibling are refused before they exist; look-alikes are not" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, ".planning-x-123/mission.json", "{}");
+    const base = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
+    defer testing.allocator.free(base);
+    const item = try std.fmt.allocPrint(testing.allocator, "{s}/.planning-a", .{h.tools.root});
+    defer testing.allocator.free(item);
+    try h.tools.protectMission(true, item, base);
+
+    // Item b has not started: its folder does not exist yet.
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning-b/mission.json\",\"content\":\"{}\"}", ".planning-b/mission.json");
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning-b/control.jsonl\",\"content\":\"x\"}", ".planning-b/control.jsonl");
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}", ".planning/control.jsonl");
+    try expectPlanningRefused(h, ops.edit_function, "{\"path\":\".planning-x-123/mission.json\",\"old\":\"{}\",\"new\":\"[]\"}", ".planning-x-123/mission.json");
+    // A dash is required: these are not in the family (`.planningx` is a choice: allowed).
+    try expectWriteAllowed(h, "planner.py");
+    try expectWriteAllowed(h, ".planningx/a");
+}
+
+test "protectMission single: only the planning directory itself, never a bare string prefix" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/plan", .{h.tools.root});
+    defer testing.allocator.free(plan);
+    const base = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
+    defer testing.allocator.free(base);
+    try h.tools.protectMission(false, plan, base);
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan/control.jsonl\",\"content\":\"x\"}", "plan/control.jsonl");
+    try expectWriteAllowed(h, "planner.py");
+    try expectWriteAllowed(h, "plan-b/x");
+    try expectWriteAllowed(h, ".planning-b/x");
+}
+
+test "protect: a planning folder that does not exist yet, named through a symlink, is still protected" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const target = try std.fmt.allocPrintSentinel(testing.allocator, "{s}", .{h.tools.root}, 0);
+    defer testing.allocator.free(target);
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/alias", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    try testing.expectEqual(@as(c_int, 0), symlink(target, link));
+    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/alias/.planning2", .{h.tools.root});
+    defer testing.allocator.free(plan);
+    try h.tools.protect(plan);
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning2/control.jsonl\",\"content\":\"x\"}", ".planning2/control.jsonl");
 }
