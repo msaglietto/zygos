@@ -413,6 +413,9 @@ CL=src/worker/context_limit.zig
 mutate "turn: an error result is never a compressible part" "$U" \
   "s|\\.eligible = !is_error,|.eligible = true,|"
 
+mutate "turn: a result the trim changed without a recall id is never compressed" "$U" \
+  "s|if \\(seamed\\.recall_id == null and !std\\.mem\\.eql\\(u8, seamed\\.text, out\\)\\)|if (false)|"
+
 mutate "turn: an output_recall reply is never compressed into a new recall entry" "$U" \
   "s|if \\(std\\.mem\\.eql\\(u8, route\\.function_id, TurnOrchestrator\\.recall_function\\)\\)|if (false)|"
 

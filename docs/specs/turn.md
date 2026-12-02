@@ -232,7 +232,8 @@ more than a marker's worth. Everything else is not a part at all or is
 skipped: the system prompt, the first user message and any seed message,
 assistant messages and `tool_use` blocks, `is_error` results (denials,
 approval denials, tool failures, "unknown tool"), steering text, a result
-under 2 KiB, `output_recall` replies (the recalled text is what the model asked
+under 2 KiB, a result the output trim changed but could not give a recall id
+(recall would not return what the tool printed), `output_recall` replies (the recalled text is what the model asked
 for), and structured JSON results with no text field (`{"results":[...]}`),
 which are left whole rather than cut by byte offset. Only a result's `content` is replaced; no message or block is
 added, removed or reordered, so a call and its result stay together.

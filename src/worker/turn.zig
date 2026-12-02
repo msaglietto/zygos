@@ -868,6 +868,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             // stashing it again would number its lines twice.
                             if (std.mem.eql(u8, route.function_id, TurnOrchestrator.recall_function))
                                 results.list.items[results.list.items.len - 1].eligible = false;
+                            // A text the seam changed without a recall id cannot be
+                            // recalled as the tool printed it: it stays whole.
+                            if (seamed.recall_id == null and !std.mem.eql(u8, seamed.text, out))
+                                results.list.items[results.list.items.len - 1].eligible = false;
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
@@ -2755,6 +2759,43 @@ fn quotingBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ F
     try text.appendSlice(arena, "see output_recall id=r12 for the earlier run\n");
     for (0..60) |i| try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
     return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+/// Like `sizedBash`, but `unknown-cmd-1` prints three consecutive blank lines
+/// the trim seam collapses; the reply with a recall id would not be smaller
+/// than the raw, so the seam answers without an id.
+fn blankRunBash(_: ?*anyopaque, arena: std.mem.Allocator, req: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..60) |i| {
+        try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+        if (i == 20 and std.mem.indexOf(u8, req, "unknown-cmd-1") != null) try text.appendSlice(arena, "\n\n\n");
+    }
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+test "history compression: a result the trim changed without a recall id stays whole" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.startWith(h, true, &blankRunBash);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    // t1 was trimmed (blank run collapsed) with no id: recall could not return
+    // what the tool printed, so it stays whole across the jump.
+    const first = resultBlock(last, "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "\\n\\n\\n\\n") == null);
+    // A neighbour the seam left unchanged is still shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t2").?, "older output removed") != null);
 }
 
 test "history compression: a result that quotes a recall id is stored under its own" {
