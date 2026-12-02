@@ -103,7 +103,7 @@ def main():
     o = []
     o.append("//! Generated from rtk %s src/filters/*.toml (Apache-2.0). Do not edit by hand." % commit)
     o.append("//! Source: https://github.com/rtk-ai/rtk. Regenerate with scripts/gen_longtail_table.py.")
-    o.append("//! Copyright rtk-ai and contributors; licensed under the Apache License 2.0.")
+    o.append("//! Copyright 2026 RTK AI Labs; licensed under the Apache License 2.0.")
     o.append("//! Each entry is one rtk filter plus its inline test cases (docs/specs/filter.md S8.7).")
     o.append("")
     o.append("pub const commit = %s;" % zstr(commit))

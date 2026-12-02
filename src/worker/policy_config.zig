@@ -33,15 +33,19 @@ pub const base_offered = [_]Offered{
     .{ .name = "edit_file", .function_id = "zygos::files::edit_file" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
-    .{ .name = "output_recall", .function_id = "zygos::output::recall" },
+    recall_offered,
 };
+
+/// The `output_recall` entry of `base_offered`, named so `recallAllowed` does
+/// not depend on its position.
+const recall_offered: Offered = .{ .name = "output_recall", .function_id = "zygos::output::recall" };
 
 /// Would these rules allow the model's `output_recall` call in at least one of
 /// `step_ids`? Evaluated once at boot with the policy worker's own matcher, so
 /// the trim worker advertises an id only when the tool can be used. `ask`
 /// does not count: an approval prompt per recall would defeat the tool.
 pub fn recallAllowed(rules: []const policy.Rule, step_ids: []const []const u8) bool {
-    const recall = base_offered[base_offered.len - 1];
+    const recall = recall_offered;
     for (step_ids) |step| {
         const r = policy.firstMatch(rules, recall.name, recall.function_id, step) orelse continue;
         if (r.verdict == .allow) return true;

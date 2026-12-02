@@ -25,7 +25,7 @@ pub const Diag = struct {
 
     /// `line N: provider "<row>": <message>` (the row part only when the
     /// error is about one row). Shared by every CLI that reads the catalog.
-    /// Truncated to `buf` if it does not fit.
+    /// Returns an empty slice if it does not fit in `buf`.
     pub fn describe(self: *const Diag, buf: []u8) []const u8 {
         const r = self.row();
         return (if (r.len > 0)
@@ -380,7 +380,10 @@ fn validateProviders(arena: std.mem.Allocator, builds: []const ProviderBuild, di
         const mt = b.max_tokens orelse {
             const e = fail(diag, b.line, "provider missing 'max_tokens' (add max_tokens = N to this row)", error.InvalidCatalog);
             if (diag) |d| {
-                d.row_len = @intCast(@min(name.len, d.row_buf.len));
+                var n = @min(name.len, d.row_buf.len);
+                // Do not cut a multi-byte UTF-8 character in half.
+                while (n > 0 and n < name.len and name[n] & 0xC0 == 0x80) n -= 1;
+                d.row_len = @intCast(n);
                 @memcpy(d.row_buf[0..d.row_len], name[0..d.row_len]);
             }
             return e;
@@ -708,6 +711,15 @@ test "Diag.describe names the row for a missing max_tokens and only the line oth
 
     try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, "[[providers]]\ntype = \"google\"", &diag));
     try t.expectEqualStrings("line 1: provider missing 'name'", diag.describe(&buf));
+}
+
+test "Diag row cut stays on a UTF-8 boundary" {
+    var diag: Diag = .{};
+    var text_buf: [256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "[[providers]]\nname = \"{s}\u{e9}\"\ntype = \"google\"\nmodel = \"m\"", .{"a" ** 95});
+    try t.expectError(error.InvalidCatalog, Catalog.parse(t.allocator, text, &diag));
+    try t.expect(std.unicode.utf8ValidateSlice(diag.row()));
+    try t.expectEqual(@as(usize, 95), diag.row().len);
 }
 
 test "validate: temperature out of [0,2] or max_tokens < 1 is InvalidCatalog" {

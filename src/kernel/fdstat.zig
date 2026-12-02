@@ -53,6 +53,21 @@ pub fn isRegular(mode: u32) bool {
     return (mode & 0o170000) == 0o100000;
 }
 
+test "modeOfFd tells a file from a directory and fails on a bad fd" {
+    // Tests run from the repo root (transcript.zig relies on the same).
+    const file_fd = std.c.open("build.zig", .{ .ACCMODE = .RDONLY });
+    try std.testing.expect(file_fd >= 0);
+    defer _ = std.c.close(file_fd);
+    try std.testing.expect(isRegular(modeOfFd(file_fd) orelse return error.TestUnexpectedResult));
+
+    const dir_fd = std.c.open(".", .{ .ACCMODE = .RDONLY });
+    try std.testing.expect(dir_fd >= 0);
+    defer _ = std.c.close(dir_fd);
+    try std.testing.expect(!isRegular(modeOfFd(dir_fd) orelse return error.TestUnexpectedResult));
+
+    try std.testing.expect(modeOfFd(-1) == null);
+}
+
 test "modeOfPath and modeOfFd agree and tell a file from a directory" {
     // Tests run from the repo root (transcript.zig relies on the same).
     const file_mode = modeOfPath("build.zig") orelse return error.TestUnexpectedResult;
