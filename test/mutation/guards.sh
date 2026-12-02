@@ -557,7 +557,7 @@ mutate "retry: a 400 is not a retryable status" "src/net/retry.zig" \
   "s|429, 500, 502, 503, 529 => true|400, 429, 500, 502, 503, 529 => true|"
 
 mutate "retry: a provider's Retry-After replaces the backoff" "src/net/retry.zig" \
-  "s#    if \\(retry_after_ms\\) \\|ra\\| return \@min\\(ra, retry_after_cap_ms\\);\n##"
+  "s#    if \\(retry_after_ms\\) \\|ra\\| return \@min\\(ra, retry_after_cap_ms\\);#    if (retry_after_ms) |ra| if (false) return \@min(ra, retry_after_cap_ms);#"
 
 mutate "retry: a provider's Retry-After is capped at 60 s" "src/net/retry.zig" \
   "s#return \@min\\(ra, retry_after_cap_ms\\);#return ra;#"
@@ -566,7 +566,7 @@ mutate "retry: at most three retries" "src/net/retry.zig" \
   "s|            if \\(retries >= max_retries\\) return err;\n||"
 
 mutate "retry: a wait never runs past the caller's wall clock" "src/net/retry.zig" \
-  "s#                if \\(elapsed \\+\\| wait \\+\\| min_attempt_ms > budget\\) return err;\n##"
+  "s#if \\(elapsed \\+\\| wait \\+\\| min_attempt_ms > budget\\) return err;#if (false and elapsed +| wait +| min_attempt_ms > budget) return err;#"
 
 mutate "retry: output that already streamed is never asked again" "src/net/retry.zig" \
   "s|return self\\.dropped and !self\\.output;|return self.dropped;|"

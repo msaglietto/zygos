@@ -724,6 +724,24 @@ test "streamChat over a scripted network: 401, 403 and a too-long 413 are not re
     try testing.expectEqual(@as(usize, 0), log_.n);
 }
 
+test "streamChat over a scripted network: a 400 with the context-too-long wording is ContextTooLong, one connection, no retry" {
+    const replies = [_][]const u8{fake_net.httpReply("400 Bad Request", "", "{\"error\":{\"code\":\"context_length_exceeded\"}}")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamChat over a scripted network: a 429 then a context-too-long 400 is ContextTooLong after one retry" {
+    const replies = [_][]const u8{ reply_429, fake_net.httpReply("400 Bad Request", "", "{\"error\":{\"code\":\"context_length_exceeded\"}}") };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 2), net.connects);
+    try testing.expectEqual(@as(usize, 1), log_.n);
+}
+
 test "streamChat over a scripted network: Retry-After 5 is slept as 5000 ms, 600 is capped at 60000" {
     const replies = [_][]const u8{
         fake_net.httpReply("429 Too Many Requests", "Retry-After: 5\r\n", ""),
