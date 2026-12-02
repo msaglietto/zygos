@@ -467,7 +467,7 @@ mutate "compact: a preview is cut on codepoint boundaries" "$CP" \
 mutate "trim: stash is refused while recall is off" "$T" \
   "s|        if \\(!self\\.recall_on\\) return recallReply\\(arena, \"error\", \"output recall is off\"\\);\n||"
 
-mutate "context_limit: a 400 needs the provider's wording" "$CL" \
+mutate "context_limit: only a 400 is read for the provider's wording" "$CL" \
   "s|    if \\(status != 400\\) return false;\n    const needles|    const needles|"
 
 mutate "context_limit: 413 is always too long" "$CL" \

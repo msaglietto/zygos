@@ -127,8 +127,9 @@ pub fn streamMessages(
         log.warn("anthropic answered {d}", .{@intFromEnum(response.head.status)});
         // Decide on the status first, so a body is touched only when its
         // wording can matter: a 413 is too long outright, and only a 400
-        // gets its body read. (A bodiless status carrying `Content-Encoding:
-        // compress` would reach `unreachable` in std's decompressor.)
+        // gets its body read. (The `content_encoding != .compress` check below
+        // is defensive only: std.http.Client.receiveHead already rejects
+        // encodings outside gzip, deflate and identity.)
         const status = @intFromEnum(response.head.status);
         if (status == 413) return error.ContextTooLong;
         // std.http.Client asks for gzip/deflate and `reader()` would hand back
