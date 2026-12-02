@@ -154,7 +154,7 @@ pub fn streamChat(
     var trail: retry.Trail = .{};
     const out = retry.run([]u8, AttemptError, env, opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
         error.Retryable => {
-            log.warn("{s} model {s}: still failing after {d} retries", .{ opts.base_url, opts.model, retry.max_retries });
+            log.warn("{s} model {s}: still failing after {d} retries", .{ opts.base_url, opts.model, trail.len });
             return error.RetriesExhausted;
         },
         else => |e| return e,

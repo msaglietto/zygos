@@ -566,7 +566,7 @@ mutate "retry: at most three retries" "src/net/retry.zig" \
   "s|            if \\(retries >= max_retries\\) return err;\n||"
 
 mutate "retry: a wait never runs past the caller's wall clock" "src/net/retry.zig" \
-  "s#                if \\(elapsed \\+\\| wait > budget\\) return err;\n##"
+  "s#                if \\(elapsed \\+\\| wait \\+\\| min_attempt_ms > budget\\) return err;\n##"
 
 mutate "retry: output that already streamed is never asked again" "src/net/retry.zig" \
   "s|return self\\.dropped and !self\\.output;|return self.dropped;|"

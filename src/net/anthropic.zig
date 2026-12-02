@@ -93,7 +93,7 @@ pub fn streamMessages(
     var trail: retry.Trail = .{};
     const out = retry.run([]u8, AttemptError, env, opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
         error.Retryable => {
-            log.warn("anthropic model {s}: still failing after {d} retries", .{ opts.model, retry.max_retries });
+            log.warn("anthropic model {s}: still failing after {d} retries", .{ opts.model, trail.len });
             return error.RetriesExhausted;
         },
         else => |e| return e,
