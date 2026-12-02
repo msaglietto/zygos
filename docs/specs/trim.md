@@ -39,6 +39,12 @@ only when this call stored a recall entry. When bytes were saved and `budget_sco
 `zygos::budget::record {"scope":scope,"kind":"saved_bytes","amount":saved}` —
 fire-and-forget; accounting must never slow the tool path.
 
+`zygos::output::stash` (same worker): request `{"content":"<full text>"}` →
+reply `{"id":"rN"}` once the text is stored in the recall store, or
+`{"error":"<why>"}` (recall off, entry over the store's cap). The turn driver
+calls it before shortening an old result, and leaves the result whole on an
+error. It answers only while recall is on.
+
 Malformed request (no `content` string) ⇒ echo the request back unchanged?
 No — reply `{"content":""}` is lossy and wrong; reply the original request
 text is wrong too. The seam's driver side already falls back to the untrimmed
