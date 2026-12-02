@@ -68,4 +68,4 @@ pair: HTTP/SSE client with a network-free pump, bus function
 `zygos::provider::openai::messages`, base_url + `OPENAI_API_KEY` bearer auth,
 smoke at `test/e2e/openai/` (exit 2 when the key is absent).
 
-Terminal tool arguments must form JSON objects before materialization. A length-limited completion omits partial tool blocks and preserves its max_tokens reason and usage. Other malformed tool arguments stop as unknown with no dispatch; their usage remains available for accounting.
+Terminal tool arguments must form JSON objects before materialization. A length-limited completion omits partial tool blocks and preserves its max_tokens reason and usage. Its dropped calls are counted in `dropped_tool_calls`. Any other tool call whose non-empty arguments are not a JSON object keeps its block with `{}` as input and is listed in `invalid_tool_calls`; the turn driver answers it with an error result instead of running it (docs/specs/turn.md).

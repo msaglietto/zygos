@@ -6,7 +6,7 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
-## [6.0.0] - 2026-11-30
+## [6.0.0] - 2026-12-02
 
 ### Breaking
 

@@ -388,4 +388,4 @@ cuts in a row fail the step.
 
 - Summarising compaction (a model rewriting history), session persistence — M5. The byte-level history compression above involves no model.
 
-Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons. (`max_tokens` is terminal only as the third cut-off in a row; see above.)
+Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons. (`max_tokens` is terminal only as the third cut-off in a row, or as a cut-off on the last allowed step; see above.)
