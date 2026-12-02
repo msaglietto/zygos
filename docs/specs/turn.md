@@ -283,7 +283,8 @@ pointing at a tool the model does not have would be worse than the bytes.
 
 **Too long.** A provider that sees its endpoint refuse the request as too long
 (HTTP 413; or 400 whose body says `prompt is too long`, `request_too_large`,
-`context_length_exceeded`, `maximum context length` or `context window`,
+`context_length_exceeded`, `maximum context length`, `exceed context limit` or
+`context window`,
 case-insensitive; only the first 4 KiB of the decoded body are read; the clients decode gzip and
 deflate error bodies) replies with an
 ok message whose `stop_reason` is `context_too_long`
