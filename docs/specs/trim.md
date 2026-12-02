@@ -34,7 +34,8 @@ pub const Limits = struct {
 
 `TrimWorker.start(gpa, actor, registry, limits, budget_scope)`. The mission CLI and the headless task command (`zygos task`, trim-on) both start this worker; the task writes `zygos::output::stats` onto `trial.json`. A trim-on trial with a missing snapshot or a zero reduction is a scorer error. Trim-off does not register the worker. Handler:
 request `{"content":"..."}` → reply `{"content":"..."}` (the driver's seam
-contract). When bytes were saved and `budget_scope` is non-null, `cast`
+contract), plus `"recall_id":"rN"` and `"recall_bytes":N` (the original's size)
+only when this call stored a recall entry. When bytes were saved and `budget_scope` is non-null, `cast`
 `zygos::budget::record {"scope":scope,"kind":"saved_bytes","amount":saved}` —
 fire-and-forget; accounting must never slow the tool path.
 
