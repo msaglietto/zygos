@@ -234,15 +234,17 @@ pub const Assembler = struct {
             // input_json raw, so validate before the bus.
             const keep_tools = self.stop_reason != .max_tokens;
             var count: usize = 0;
+            var dropped: usize = 0;
             for (self.blocks.items) |b| switch (b) {
                 .tool_use => if (keep_tools) {
                     count += 1;
                 } else {
-                    self.dropped += 1;
+                    dropped += 1;
                 },
                 .text => count += 1,
             };
             const out = try self.gpa.alloc(Block, count);
+            errdefer self.gpa.free(out);
             var i: usize = 0;
             for (self.blocks.items) |*b| switch (b.*) {
                 .text => |t| {
@@ -263,6 +265,7 @@ pub const Assembler = struct {
                     i += 1;
                 },
             };
+            self.dropped += dropped;
             self.materialized = out;
         }
         return .{
