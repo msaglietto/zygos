@@ -884,10 +884,10 @@ mutate "file tools: edit_file renames the temp file over the original" "$OPS" \
   "s|        if \(c\.rename\(tmp, real_z\) != 0\) return error\.AccessDenied;\n||"
 
 mutate "file tools: edit_file keeps the original's mode" "$OPS" \
-  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) return error\.AccessDenied;\n||"
+  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) return error\.AccessDenied;\n|            _ = mode;\n|"
 
 mutate "file tools: a failed edit removes its temp file" "$OPS" \
-  "s|_ = c\.unlink\(tmp\);|_ = tmp;|"
+  "s|_ = c\.unlink\(tmp\);|_ = &tmp;|"
 
 mutate "file tools: the mission read default fits the trim budget" "$OPS" \
   "s|pub const read_default_limit: usize = 300;|pub const read_default_limit: usize = 2000;|"
@@ -911,7 +911,7 @@ mutate "file tools: a numbered read refuses a binary or non-UTF-8 file" "$OPS" \
   "s|    if \(!isText\(content\)\) return error\.NotText;\n||"
 
 mutate "file tools: a long line is cut on a codepoint boundary" "$OPS" \
-  "s|    while \(end > 0 and \(s\[end\] & 0xc0\) == 0x80\) end -= 1;\n||"
+  "s|    while \(end > 0 and \(s\[end\] & 0xc0\) == 0x80\) end -= 1;|    while (false and end > 0 and (s[end] \& 0xc0) == 0x80) end -= 1;|"
 
 mutate "file tools: the bench read_file keeps its raw reply" "$TL" \
   "s|registerFunction\(\x22zygos::tools::read_file\x22, self, &readHandler\)|registerFunction(\x22zygos::tools::read_file\x22, self, &readNumberedHandler)|"

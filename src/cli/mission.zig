@@ -214,7 +214,9 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
 
     const turns = zygos.turn.TurnOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
     const tools = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, workspace) catch return boot_fail();
-    _ = tools;
+    // The planning folder holds the control channel: the file tools may not
+    // change it (a no-op when it is outside the workspace, as with a worktree).
+    if (!queue_mode) tools.protect(planning) catch return oom();
 
     // ---- MCP servers (.mcp_servers in zygos.zon): spawn + handshake ---------
     // A configured-but-broken server refuses the run (fail closed); its tools
@@ -469,9 +471,11 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
             // ToolsWorker re-registers zygos::tools::* (last-wins) at the
             // new workspace.
             var q_bash = bash_desc;
+            tools.protect(root) catch return oom();
             if (zygos.mission_boot.worktreeEnabled(env)) {
                 const q_workspace = setupWorktree(gpa, cwd, root) orelse return 2;
-                _ = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, q_workspace) catch return boot_fail();
+                const q_tools = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, q_workspace) catch return boot_fail();
+                q_tools.protect(root) catch return oom();
                 q_bash = bashDesc(gpa, q_workspace) catch return oom();
             }
 

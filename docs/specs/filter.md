@@ -347,7 +347,7 @@ numbered, see "Numbered mission reads" below.)
   of M lines ...; read the missing lines with offset and limit ...`). It does
   not mention `write_file`. A default mission read (300 lines and its note) is
   inside the 400-line mission budget, so only an explicit large `limit` is
-  elided. The bench function id `zygos::tools::read_file` is unchanged.
+  elided (or very long lines, which can still pass the 64 KiB byte cap). The bench function id `zygos::tools::read_file` is unchanged.
 - `cat FILE` with exactly one operand and no flags shares the `read_file` path
   (same read table, same read-mode elision and marker). Like `read_file`, the
   read mode is gated on the bus function id (`zygos::tools::bash`), not the tool

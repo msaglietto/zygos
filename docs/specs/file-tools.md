@@ -38,6 +38,13 @@ functions then check what `resolve` cannot (the bench functions do not):
   first missing component is refused (writing through it would create its
   target). A link that stays inside works; `edit_file` edits its target and the
   link remains.
+- A path with a NUL byte is `PathEscapesWorkspace` (libc would stop at it).
+- Mission `write_file` and `edit_file` refuse a file whose real path is under
+  the mission's planning folder when that folder is inside the workspace, else
+  `<path> is in the mission's planning folder; file tools cannot change it.`
+  (`ToolsWorker.protect`; the control channel lives there). `read_file` still
+  reads it, and bash can still write it. With `ZYGOS_WORKTREE=1` the folder is
+  outside the workspace and nothing is refused for this rule.
 - Files are opened `O_NONBLOCK` and `fstat`ed: a FIFO, device or directory is
   `<path> is not a regular file.` (an unread FIFO would block the run).
 - Open failures say what happened: a missing path is `does not exist`, a

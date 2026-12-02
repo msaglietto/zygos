@@ -23,6 +23,9 @@ pub const ToolsWorker = struct {
     /// Guarded: the bus may deliver concurrent reads.
     mutex: sync.Mutex = .{},
     lines_read: u64 = 0,
+    /// Real paths of mission planning folders inside the workspace. Guarded by
+    /// `mutex`; the mission write and edit handlers hold it for the call.
+    protected: std.ArrayList([]u8) = .empty,
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -52,9 +55,38 @@ pub const ToolsWorker = struct {
     pub fn stop(self: *ToolsWorker) void {
         self.worker.stop();
         self.mutex.deinit();
+        for (self.protected.items) |p| self.gpa.free(p);
+        self.protected.deinit(self.gpa);
         self.gpa.free(self.root);
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// Make the mission file tools refuse to write or edit anything under
+    /// `planning_root` (a mission's planning folder holds the control channel
+    /// the attach commands arrive on). Stored as a real path, so a symlink
+    /// into it is refused too. A folder outside the workspace is not stored:
+    /// the containment check already keeps the tools out of it. Read stays open.
+    pub fn protect(self: *ToolsWorker, planning_root: []const u8) error{OutOfMemory}!void {
+        const real = ops.realPathOr(self.gpa, planning_root) catch return error.OutOfMemory;
+        errdefer self.gpa.free(real);
+        const root_real = ops.realPathOr(self.gpa, self.root) catch return error.OutOfMemory;
+        defer self.gpa.free(root_real);
+        if (!ops.isInside(root_real, real)) {
+            self.gpa.free(real);
+            return;
+        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.protected.append(self.gpa, real);
+    }
+
+    /// The workspace as the mission write and edit handlers see it. Caller
+    /// holds `mutex`.
+    fn guardedWs(self: *ToolsWorker) ops.Workspace {
+        var ws = self.ws;
+        ws.protected = self.protected.items;
+        return ws;
     }
 
     /// Lines returned by successful `read_file` calls since start.
@@ -124,7 +156,9 @@ pub const ToolsWorker = struct {
         const new = strField(obj, "new") orelse return error.Failed;
         const replace_all = if (obj.get("replace_all")) |v| (v == .bool and v.bool) else false;
 
-        const outcome = ops.editFile(self.gpa, self.ws, path, old, new, replace_all) catch |err|
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const outcome = ops.editFile(self.gpa, self.guardedWs(), path, old, new, replace_all) catch |err|
             return fileError(arena, err, path, "edit_file");
         switch (outcome) {
             .replaced => |n| return std.fmt.allocPrint(arena, "{{\"ok\":true,\"replacements\":{d}}}", .{n}),
@@ -141,7 +175,9 @@ pub const ToolsWorker = struct {
         const path = strField(obj, "path") orelse return error.Failed;
         const content = strField(obj, "content") orelse return error.Failed;
 
-        ops.writeFileContained(self.gpa, self.ws, path, content) catch |err| return fileError(arena, err, path, "write_file");
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        ops.writeFileContained(self.gpa, self.guardedWs(), path, content) catch |err| return fileError(arena, err, path, "write_file");
         return arena.dupe(u8, "{\"ok\":true}");
     }
 
@@ -177,11 +213,14 @@ fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool
             errorMessage(arena, "{s}: a parent directory could not be created or is not a directory.", .{path})
         else
             errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
+        error.ProtectedPath => errorMessage(arena, "{s} is in the mission's planning folder; file tools cannot change it.", .{path}),
         error.OutsideWorkspace => errorMessage(arena, "{s}: path resolves outside the workspace (through a symbolic link).", .{path}),
         error.NotRegular => errorMessage(arena, "{s} is not a regular file.", .{path}),
         // write_file truncates before it writes; only edit_file is atomic.
         error.AccessDenied => if (std.mem.eql(u8, tool, "edit_file"))
             errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path})
+        else if (std.mem.eql(u8, tool, "read_file"))
+            errorMessage(arena, "{s}: permission denied.", .{path})
         else
             errorMessage(arena, "{s}: permission denied or the write failed.", .{path}),
         error.OpenFailed => errorMessage(arena, "{s} could not be opened.", .{path}),
@@ -496,4 +535,113 @@ test "mission file tools: only edit_file claims the file was not changed on a de
     var w = try callParsed(h, ops.write_contained_function, "{\"path\":\"ro.txt\",\"content\":\"y\"}");
     defer w.deinit();
     try testing.expectEqualStrings("ro.txt: permission denied or the write failed.", w.value.object.get("error").?.string);
+}
+
+test "mission read_file: a file without read permission says permission denied" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "locked.txt", "x");
+    const abs = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/locked.txt", .{h.tools.root}, 0);
+    defer testing.allocator.free(abs);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(abs, 0o000));
+    defer _ = std.c.chmod(abs, 0o644);
+    var r = try callParsed(h, ops.read_numbered_function, "{\"path\":\"locked.txt\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings("locked.txt: permission denied.", r.value.object.get("error").?.string);
+}
+
+test "mission file tools: a path with a NUL byte is refused, not cut at the NUL" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    inline for (.{
+        .{ ops.read_numbered_function, "{\"path\":\"evil\\u0000x\"}" },
+        .{ ops.write_contained_function, "{\"path\":\"evil\\u0000x\",\"content\":\"y\"}" },
+        .{ ops.edit_function, "{\"path\":\"evil\\u0000x\",\"old\":\"a\",\"new\":\"b\"}" },
+    }) |call| {
+        var r = try callParsed(h, call[0], call[1]);
+        defer r.deinit();
+        try testing.expectEqualStrings("PathEscapesWorkspace", r.value.object.get("error").?.string);
+    }
+    var seen = try callParsed(h, "zygos::tools::read_file", "{\"path\":\"evil\"}");
+    defer seen.deinit();
+    try testing.expectEqualStrings("NotFound", seen.value.object.get("error").?.string);
+}
+
+const planning_refusal = ".planning/control.jsonl is in the mission's planning folder; file tools cannot change it.";
+
+fn protectPlanning(h: *Harness) !void {
+    try writeVia(h, ".planning/control.jsonl", "orig\n");
+    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
+    defer testing.allocator.free(plan);
+    try h.tools.protect(plan);
+}
+
+fn expectControlUnchanged(h: *Harness) !void {
+    var r = try callParsed(h, "zygos::tools::read_file", "{\"path\":\".planning/control.jsonl\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings("orig\n", r.value.object.get("content").?.string);
+}
+
+test "mission write_file and edit_file refuse the planning folder; read_file and other writes work" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try protectPlanning(h);
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings(planning_refusal, w.value.object.get("error").?.string);
+    var e = try callParsed(h, ops.edit_function, "{\"path\":\".planning/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}");
+    defer e.deinit();
+    try testing.expectEqualStrings(planning_refusal, e.value.object.get("error").?.string);
+    var fresh = try callParsed(h, ops.write_contained_function, "{\"path\":\".planning/new/f.json\",\"content\":\"x\"}");
+    defer fresh.deinit();
+    try testing.expectEqualStrings(
+        ".planning/new/f.json is in the mission's planning folder; file tools cannot change it.",
+        fresh.value.object.get("error").?.string,
+    );
+    try expectControlUnchanged(h);
+
+    var read = try callParsed(h, ops.read_numbered_function, "{\"path\":\".planning/control.jsonl\"}");
+    defer read.deinit();
+    try testing.expectEqualStrings("     1\torig\n", read.value.object.get("content").?.string);
+    var ok = try callParsed(h, ops.write_contained_function, "{\"path\":\"src/a.txt\",\"content\":\"x\"}");
+    defer ok.deinit();
+    try testing.expect(ok.value.object.get("ok").?.bool);
+    var ed = try callParsed(h, ops.edit_function, "{\"path\":\"src/a.txt\",\"old\":\"x\",\"new\":\"y\"}");
+    defer ed.deinit();
+    try testing.expect(ed.value.object.get("ok").?.bool);
+}
+
+test "mission file tools: a symlink in the workspace to the planning folder is refused too" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try protectPlanning(h);
+    const target = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/.planning", .{h.tools.root}, 0);
+    defer testing.allocator.free(target);
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/alias", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    try testing.expectEqual(@as(c_int, 0), symlink(target, link));
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\"alias/control.jsonl\",\"content\":\"x\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings(
+        "alias/control.jsonl is in the mission's planning folder; file tools cannot change it.",
+        w.value.object.get("error").?.string,
+    );
+    var e = try callParsed(h, ops.edit_function, "{\"path\":\"alias/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}");
+    defer e.deinit();
+    try testing.expect(e.value.object.get("error") != null);
+    try expectControlUnchanged(h);
+}
+
+test "protect: a planning folder outside the workspace refuses nothing" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    // The workspace's parent holds it (the worktree layout): not inside the workspace.
+    const parent = std.fs.path.dirname(h.tools.root).?;
+    try h.tools.protect(parent);
+    var ok = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt\",\"content\":\"x\"}");
+    defer ok.deinit();
+    try testing.expect(ok.value.object.get("ok").?.bool);
 }
