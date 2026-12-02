@@ -150,6 +150,7 @@ pub const TrimWorker = struct {
     /// bytes quote `output_recall id=r12` does not make r12 theirs.
     fn sealedRecall(self: *TrimWorker, out: []const u8, raw: []const u8) ?Sealed {
         const key = "output_recall id=r";
+        if (std.mem.indexOf(u8, out, key) == null) return null;
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const payload: ?[]const u8 = if (envelopePayload(arena_state.allocator(), raw)) |e| e.text else null;
