@@ -213,7 +213,6 @@ const payload_keys = [_][]const u8{ "output", "text", "content" };
 fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
     const t = std.mem.trim(u8, content, " \t\r\n");
     if (t.len == 0 or t[0] != '{') return null;
-        // Numbers stay `.number_string` so sibling fields are written back verbatim.
     // Numbers stay `.number_string` so sibling fields are written back verbatim.
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{ .parse_numbers = false }) catch return null;
     if (root != .object) return null;
