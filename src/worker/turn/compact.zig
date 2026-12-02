@@ -213,7 +213,9 @@ const payload_keys = [_][]const u8{ "output", "text", "content" };
 fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
     const t = std.mem.trim(u8, content, " \t\r\n");
     if (t.len == 0 or t[0] != '{') return null;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{}) catch return null;
+        // Numbers stay `.number_string` so sibling fields are written back verbatim.
+    // Numbers stay `.number_string` so sibling fields are written back verbatim.
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{ .parse_numbers = false }) catch return null;
     if (root != .object) return null;
     const key = blk: {
         for (payload_keys) |k| {
@@ -472,6 +474,27 @@ test "shrink: an envelope keeps its shape and the store gets the decoded text" {
     const inner = try std.json.parseFromSliceLeaky(std.json.Value, arena, content, .{});
     try testing.expectEqual(@as(i64, 0), inner.object.get("exit_code").?.integer);
     try testing.expect(std.mem.indexOf(u8, inner.object.get("output").?.string, "output_recall id=r1") != null);
+}
+
+test "shrink: an envelope's sibling numbers are written back byte for byte" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    const text = try bigText(arena, "a", 100);
+    const env = try std.fmt.allocPrint(
+        arena,
+        "{{\"amount\":0.123456789012345678901234567890,\"big\":123456789012345678901234567890,\"output\":{f}}}",
+        .{std.json.fmt(text, .{})},
+    );
+    try addStep(arena, &h, &t, "a", env, false);
+    try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
+    var fs: FakeStash = .{};
+    _ = try h.shrink(arena, &t, fs.stasher(), 0, 1);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "0.123456789012345678901234567890") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "123456789012345678901234567890") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "output_recall id=r1") != null);
 }
 
 test "shrink: a structured JSON result with no text payload is left whole" {
