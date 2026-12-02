@@ -125,13 +125,21 @@ pub fn streamMessages(
     if (guard) |*g| g.poke();
     if (response.head.status != .ok) {
         log.warn("anthropic answered {d}", .{@intFromEnum(response.head.status)});
+        // Decide on the status first, so a body is touched only when its
+        // wording can matter: a 413 is too long outright, and only a 400
+        // gets its body read. (A bodiless status carrying `Content-Encoding:
+        // compress` would reach `unreachable` in std's decompressor.)
+        const status = @intFromEnum(response.head.status);
+        if (status == 413) return error.ContextTooLong;
         // std.http.Client asks for gzip/deflate and `reader()` would hand back
         // the compressed bytes, hiding the provider's wording.
-        var err_buf: [16 * 1024]u8 = undefined;
-        var err_decompress: std.http.Decompress = undefined;
-        var err_window: [std.compress.flate.max_window_len]u8 = undefined;
-        const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
-        if (context_limit.rejected(@intFromEnum(response.head.status), err_reader)) return error.ContextTooLong;
+        if (status == 400 and response.head.content_encoding != .compress) {
+            var err_buf: [16 * 1024]u8 = undefined;
+            var err_decompress: std.http.Decompress = undefined;
+            var err_window: [std.compress.flate.max_window_len]u8 = undefined;
+            const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
+            if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+        }
         return error.ApiError;
     }
 
