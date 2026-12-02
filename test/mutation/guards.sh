@@ -802,7 +802,7 @@ mutate "transcript: the printed text has terminal controls removed" "$X" \
   "s#try scrub\\.appendScrubbed\\(gpa, &out, raw\\);#try out.appendSlice(gpa, raw);#"
 
 mutate "transcript: a result names the recall id of its full text" "$X" \
-  "s#const id = p\\.recall_id orelse continue;#const id = \\\"\\\";#"
+  "s#const id = p\\.recall_id orelse continue;#const id: []const u8 = if (p.recall_id) |_| \\\"\\\" else continue;#"
 
 mutate "turn: the transcript starts with the system prompt, tools and seed messages" "$U" \
   "s#    try tx\\.start\\([^\n]*\n##"
