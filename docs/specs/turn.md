@@ -231,8 +231,10 @@ the last `keep_steps` steps, whose preview is shorter than the original by
 more than a marker's worth. Everything else is not a part at all or is
 skipped: the system prompt, the first user message and any seed message,
 assistant messages and `tool_use` blocks, `is_error` results (denials,
-approval denials, tool failures, "unknown tool"), steering text, and a result
-under 2 KiB. Only a result's `content` is replaced; no message or block is
+approval denials, tool failures, "unknown tool"), steering text, a result
+under 2 KiB, `output_recall` replies (the recalled text is what the model asked
+for), and structured JSON results with no text field (`{"results":[...]}`),
+which are left whole rather than cut by byte offset. Only a result's `content` is replaced; no message or block is
 added, removed or reordered, so a call and its result stay together.
 
 **Read results.** `read_file` and every other tool are treated alike: the full
