@@ -45,11 +45,10 @@ const Groups = std.StringArrayHashMapUnmanaged(Group);
 
 pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkip(text)) return null;
-    if (guard.countLines(text) < min_lines) return null;
     // Structured logs (one JSON object per line) are data: folding them would
     // hand back text no parser reads.
     if (try longtail.parsesAsJson(arena, text)) return null;
-    if (firstLineIsJsonObject(text)) return null;
+    if (anyLineIsJsonObject(text)) return null;
 
     var errors: Groups = .empty;
     var warnings: Groups = .empty;
@@ -61,15 +60,22 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
     // The error group the previous line belonged to, while continuation lines follow it.
     var in_trace: ?usize = null;
     var trace_is_first = false;
+    // Set once a `goroutine N [...]:` line is seen in the current trace: Go
+    // frames (`main.f(0x1)`) are unindented and only then continuation lines.
+    var go_trace = false;
 
     var it = guard.lines(text);
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        if (isBlankBody(line)) continue;
         total += 1;
         const kind = classify(line);
-        if (kind != .error_line and in_trace != null and isContinuation(line)) {
+        // Inside a Go trace a frame is a continuation even when its text holds an
+        // error word (`panic({...})`, `.../panic.go:770 +0x132`, `errors.Wrap(...)`).
+        const go_frame = go_trace and isGoFrame(line);
+        if ((kind != .error_line or go_frame) and in_trace != null and isContinuation(line, go_trace)) {
             n_trace += 1;
+            if (startsWithGoroutine(line)) go_trace = true;
             if (trace_is_first) {
                 const g = &errors.values()[in_trace.?];
                 g.trace_total += 1;
@@ -78,6 +84,7 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
             continue;
         }
         in_trace = null;
+        go_trace = false;
         switch (kind) {
             .error_line => {
                 n_errors += 1;
@@ -92,6 +99,9 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
             .other => n_other += 1,
         }
     }
+
+    // Blank and prefix-only lines were not counted: the minimum is of real lines.
+    if (total < min_lines) return null;
 
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "Log summary: {d} lines, {d} errors ({d} unique), {d} warnings ({d} unique), {d} other", .{
@@ -127,6 +137,9 @@ pub fn run(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]con
         .{ total, n_other },
     ));
     try out.append(arena, '\n');
+    // The seam's line limit elides lines the original would have kept, so a
+    // summary with more lines than the log is not worth returning.
+    if (guard.countLines(out.items) > guard.countLines(text)) return null;
     return guard.keepIfSmaller(text, out.items);
 }
 
@@ -135,14 +148,58 @@ fn moreFrequent(groups: []const Group, a: usize, b: usize) bool {
     return a < b;
 }
 
-fn firstLineIsJsonObject(text: []const u8) bool {
+/// Some line, read through the compose, kubectl and timestamp prefixes, is a
+/// JSON object: `worker-1  | {"level":50,...}` is a structured record, even
+/// when another service's plain-text lines come first.
+fn anyLineIsJsonObject(text: []const u8) bool {
     var it = guard.lines(text);
     while (it.next()) |l| {
-        const t = std.mem.trim(u8, l, " \t\r");
-        if (t.len == 0) continue;
-        return t[0] == '{';
+        const t = std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, l, " \t\r")), " \t\r");
+        if (t.len > 1 and t[0] == '{' and t[t.len - 1] == '}') return true;
     }
     return false;
+}
+
+/// Nothing but whitespace, or nothing after the line prefixes: Go prints a
+/// blank line between `panic:` and `goroutine 1 [running]:`, and compose and
+/// kubectl put their prefix on it.
+/// A line that reads as an error as printed (`migration_0042 | FAILED |`) is
+/// never blank: its text is its body.
+fn isBlankBody(line: []const u8) bool {
+    if (std.mem.trim(u8, stripPrefixes(std.mem.trim(u8, line, " \t")), " \t").len != 0) return false;
+    return classify(line) != .error_line;
+}
+
+/// A line shaped like a Go stack frame: `created by ...`, `pkg.f(args)`, or a
+/// `file:line +0x1c` location. Read through the line prefixes.
+fn isGoFrame(line: []const u8) bool {
+    return goFrameBody(line) or goFrameBody(stripPrefixes(line));
+}
+
+fn goFrameBody(line: []const u8) bool {
+    if (line.len == 0) return false;
+    if (std.mem.startsWith(u8, line, "created by ")) return true;
+    if (line[0] == '\t' or line[0] == ' ') {
+        // `\t/app/main.go:42 +0x1a`, or `\t/app/errors.go:18` on an inlined frame.
+        var t = std.mem.trim(u8, line, " \t");
+        if (std.mem.lastIndexOf(u8, t, " +0x")) |at| {
+            const hex = t[at + 4 ..];
+            if (hex.len > 0) {
+                for (hex) |c| if (!std.ascii.isHex(c)) return false;
+                t = t[0..at];
+            }
+        }
+        if (std.mem.indexOfScalar(u8, t, ' ') != null) return false;
+        var d = t.len;
+        while (d > 0 and std.ascii.isDigit(t[d - 1])) d -= 1;
+        return d < t.len and d > 1 and t[d - 1] == ':';
+    }
+    // `main.handler(0xc0)`, `net/http.(*conn).serve.func1()`, `panic({...})`: a
+    // Go-qualified symbol (a `.` before the first `(`) or the bare `panic`.
+    const open = std.mem.indexOfScalar(u8, line, '(') orelse return false;
+    const sym = line[0..open];
+    return line[line.len - 1] == ')' and std.mem.indexOfScalar(u8, sym, ' ') == null and
+        (std.mem.indexOfScalar(u8, sym, '.') != null or std.mem.eql(u8, sym, "panic"));
 }
 
 const Noted = struct { index: usize, is_new: bool };
@@ -159,13 +216,70 @@ fn note(arena: std.mem.Allocator, groups: *Groups, line: []const u8) error{OutOf
 }
 
 /// An indented line, a stack frame (`at ...`, `File "..."`, `goroutine N`), a
-/// `Caused by:` or a `... N more`: the detail that follows an error line.
-fn isContinuation(line: []const u8) bool {
+/// `Caused by:` or a `... N more`: the detail that follows an error line. Read
+/// through the line prefixes, so `api-1  |     at x` is a frame. `go_trace` is
+/// true once the trace has shown a `goroutine N` line: then an unindented Go
+/// frame (`main.f(0x1)`) or `created by ...` line continues it too.
+fn isContinuation(line: []const u8, go_trace: bool) bool {
+    return continuationBody(line, go_trace) or continuationBody(stripPrefixes(line), go_trace);
+}
+
+fn continuationBody(line: []const u8, go_trace: bool) bool {
+    if (line.len == 0) return false;
     if (line[0] == ' ' or line[0] == '\t') return true;
     inline for (.{ "at ", "File \"", "goroutine ", "Caused by:", "... " }) |p| {
         if (std.mem.startsWith(u8, line, p)) return true;
     }
-    return false;
+    if (!go_trace) return false;
+    if (std.mem.startsWith(u8, line, "created by ")) return true;
+    // `main.handler(0xc000010000)`: no space before the first `(`, ends in `)`.
+    const open = std.mem.indexOfScalar(u8, line, '(') orelse return false;
+    return line[line.len - 1] == ')' and std.mem.indexOfScalar(u8, line[0..open], ' ') == null;
+}
+
+fn startsWithGoroutine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "goroutine ") or std.mem.startsWith(u8, stripPrefixes(line), "goroutine ");
+}
+
+/// The line without the prefixes `docker compose logs` (`name  | `), `kubectl
+/// logs --prefix` (`[pod/x/c] `) and `-t` / `--timestamps` (an ISO timestamp
+/// and a space) put in front of it, in any combination. For classification
+/// only: lines are shown as printed.
+fn stripPrefixes(line: []const u8) []const u8 {
+    var s = line;
+    while (true) {
+        const n = prefixLen(s);
+        if (n == 0) return s;
+        s = s[n..];
+    }
+}
+
+fn prefixLen(s: []const u8) usize {
+    // `[pod/web-7d9f/app] `
+    if (std.mem.startsWith(u8, s, "[pod/")) {
+        const close = std.mem.indexOfScalar(u8, s, ']') orelse return 0;
+        if (std.mem.indexOfScalar(u8, s[0..close], ' ') != null) return 0;
+        if (close + 1 == s.len) return close + 1;
+        if (s[close + 1] == ' ') return close + 2;
+        return 0;
+    }
+    // `2026-11-30T10:00:01.123456789Z `
+    if (s.len > 11 and digitsAt(s, 0, 4) and (s[4] == '-' or s[4] == '/')) {
+        const n = timestampLen(s) orelse return 0;
+        if (n == s.len) return n;
+        if (s[n] == ' ') return n + 1;
+        return 0;
+    }
+    // `api-1  | `: a compose service name, spaces, a bar, a space.
+    var i: usize = 0;
+    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_' or s[i] == '.' or s[i] == '-')) i += 1;
+    if (i == 0) return 0;
+    var j = i;
+    while (j < s.len and s[j] == ' ') j += 1;
+    if (j == s.len or s[j] != '|') return 0;
+    if (j + 1 == s.len) return j + 1;
+    if (s[j + 1] == ' ') return j + 2;
+    return 0;
 }
 
 /// glog/klog severity prefix: `E1130 10:00:01.000000 ...` (E error, F fatal).
@@ -188,7 +302,7 @@ fn writeLastLines(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []con
     var it = guard.lines(text);
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        if (isBlankBody(line)) continue;
         ring[n % tail_lines] = line;
         n += 1;
     }
@@ -208,14 +322,25 @@ fn shorten(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]cons
     return std.fmt.allocPrint(arena, "{s}...", .{line[0..end]});
 }
 
-/// Severity of a line. The error bucket is wide on purpose: a line wrongly
-/// filed as an error is shown, a line wrongly left out is not.
+/// Severity of a line, read both as printed and without the compose, kubectl
+/// and timestamp prefixes; the more severe reading wins. The error bucket is
+/// wide on purpose: a line wrongly filed as an error is shown, a line wrongly
+/// left out is not.
 fn classify(line: []const u8) Kind {
-    if (isKlogError(line)) return .error_line;
+    const raw = classifyBody(line);
+    if (raw == .error_line) return raw;
+    const stripped = classifyBody(stripPrefixes(line));
+    if (stripped == .error_line or raw == .other) return stripped;
+    return raw;
+}
+
+fn classifyBody(line: []const u8) Kind {
+    if (isKlogError(line) or isServerErrorAccess(line)) return .error_line;
     inline for (.{
-        "error",     "fatal",     "panic",         "critical", "alert",              "emerg",     "severe",
-        "exception", "traceback", "fail",          "denied",   "refused",            "unable to", "cannot",
-        "killed",    "oom-kill",  "out of memory", "abort",    "segmentation fault", "segfault",  "core dumped",
+        "error",                  "fatal",     "panic",         "critical", "alert",              "emerg",     "severe",
+        "exception",              "traceback", "fail",          "denied",   "refused",            "unable to", "cannot",
+        "killed",                 "oom-kill",  "out of memory", "abort",    "segmentation fault", "segfault",  "core dumped",
+        "segmentation violation", "sigsegv",
     }) |w| {
         if (std.ascii.indexOfIgnoreCase(line, w) != null) return .error_line;
     }
@@ -223,6 +348,15 @@ fn classify(line: []const u8) Kind {
         if (std.ascii.indexOfIgnoreCase(line, w) != null) return .warn_line;
     }
     return .other;
+}
+
+/// An access-log line whose request ended in a 5xx: `"POST /x HTTP/1.1" 500 21`.
+fn isServerErrorAccess(line: []const u8) bool {
+    const at = std.mem.indexOf(u8, line, "HTTP/") orelse return false;
+    const quote = std.mem.indexOfScalarPos(u8, line, at, '"') orelse return false;
+    const rest = line[quote + 1 ..];
+    return rest.len >= 4 and rest[0] == ' ' and rest[1] == '5' and std.ascii.isDigit(rest[2]) and std.ascii.isDigit(rest[3]) and
+        (rest.len == 4 or rest[4] == ' ');
 }
 
 /// The folding key: the line with the parts that vary per occurrence (a
@@ -472,4 +606,239 @@ test "S8.8 logs: a klog error line is an error without any error keyword" {
     const got = (try run(a.allocator(), text)).?;
     try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
     try testing.expect(std.mem.indexOf(u8, got, "reconcile loop exited") != null);
+}
+
+/// `n_before` INFO lines, `mid`, then `n_after` INFO lines, every line behind `prefix`.
+fn prefixedLog(arena: std.mem.Allocator, prefix: []const u8, mid: []const []const u8) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(arena, "{s}INFO job {d} finished without any problem at all\n", .{ prefix, i });
+    for (mid) |m| try b.print(arena, "{s}{s}\n", .{ prefix, m });
+    while (i < 120) : (i += 1) try b.print(arena, "{s}INFO job {d} finished without any problem at all\n", .{ prefix, i });
+    return b.items;
+}
+
+test "S8.8 logs: a klog error line behind a compose, kubectl or timestamp prefix is still an error" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const klog = "E1130 10:00:01.000000       1 main.go:40] reconcile loop exited";
+    inline for (.{
+        "api-1  | ",
+        "web.v2_x-3 | ",
+        "[pod/web-7d9f/app] ",
+        "2026-11-30T10:00:01.123456789Z ",
+        "api-1  | 2026-11-30T10:00:01.123456789Z ",
+        "[pod/web-7d9f/app] 2026-11-30T10:00:01Z ",
+    }) |prefix| {
+        const text = try prefixedLog(a.allocator(), prefix, &.{klog});
+        const got = (try run(a.allocator(), text)).?;
+        try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+        try testing.expect(std.mem.indexOf(u8, got, "reconcile loop exited") != null);
+    }
+}
+
+test "S8.8 logs: stack frames behind a compose prefix stay under their error" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const text = try prefixedLog(a.allocator(), "api-1  | ", &.{
+        "Exception in thread \"main\" java.lang.IllegalStateException: billing down",
+        "    at com.acme.Billing.charge(Billing.java:88)",
+        "    at com.acme.Main.main(Main.java:12)",
+    });
+    const got = (try run(a.allocator(), text)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "at com.acme.Billing.charge(Billing.java:88)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "at com.acme.Main.main(Main.java:12)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "2 trace lines") != null);
+}
+
+test "S8.8 logs: stripPrefixes peels each prefix and leaves other text alone" {
+    try testing.expectEqualStrings("E1 x", stripPrefixes("api-1  | [pod/a/b] 2026-11-30T10:00:01Z E1 x"));
+    try testing.expectEqualStrings("    at x", stripPrefixes("api-1  |     at x"));
+    try testing.expectEqualStrings("ERROR a | b", stripPrefixes("ERROR a | b"));
+    try testing.expectEqualStrings("12:00:01 hello", stripPrefixes("12:00:01 hello"));
+}
+
+test "S8.8 logs: a Go panic keeps its goroutine frames" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "panic: runtime error: invalid memory address or nil pointer dereference\n" ++
+        "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c]\n" ++
+        "\n" ++
+        "goroutine 1 [running]:\n" ++
+        "main.handler(0xc000010000)\n" ++
+        "\t/src/main.go:88 +0x1c\n" ++
+        "main.main()\n" ++
+        "\t/src/main.go:20 +0x25\n" ++
+        "created by main.start in goroutine 1\n" ++
+        "\t/src/start.go:7 +0x9\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "main.go:88") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "main.main()") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/src/start.go:7") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "segmentation violation") != null);
+}
+
+test "S8.8 logs: a call-shaped line outside a Go trace is not a continuation" {
+    try testing.expect(!isContinuation("main.main()", false));
+    try testing.expect(isContinuation("main.main()", true));
+    try testing.expect(isContinuation("created by main.start in goroutine 1", true));
+    try testing.expect(!isContinuation("started worker (id 4)", true));
+}
+
+test "S8.8 logs: an access-log line with a 5xx status is an error" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 150) : (i += 1) {
+        const status: u16 = if (i % 10 == 3) 500 else 200;
+        try b.print(a.allocator(), "10.0.0.7 - - [30/Nov/2026:10:00:01 +0000] \"POST /api/pay HTTP/1.1\" {d} {d}\n", .{ status, 20 + i % 3 });
+    }
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "15 errors") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "HTTP/1.1\" 500 ") != null);
+    try testing.expect(classify("\"GET /x HTTP/2.0\" 404 12") == .other);
+    try testing.expect(classify("\"GET /x HTTP/1.1\" 503") == .error_line);
+}
+
+test "S8.8 logs: a summary with more lines than the log is not returned" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 6) : (i += 1) try b.print(a.allocator(), "INFO {d} {s}\n", .{ i, "x" ** 700 });
+    i = 0;
+    while (i < 250) : (i += 1) try b.print(a.allocator(), "ERROR e{d}\n", .{i});
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a Go panic keeps its frames behind every prefix, blank body line included" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const prefixes = [_][]const u8{ "api-1  | ", "[pod/x/c] ", "2026-11-30T10:00:01.123456789Z " };
+    const lines = [_][]const u8{
+        "panic: runtime error: invalid memory address or nil pointer dereference",
+        "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c]",
+        "",
+        "goroutine 1 [running]:",
+        "main.handler(0xc000010000)",
+        "\t/src/main.go:88 +0x1c",
+        "main.main()",
+        "\t/src/main.go:20 +0x25",
+    };
+    for (prefixes) |p| {
+        for ([_]bool{ false, true }) |trimmed| {
+            var b: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < 60) : (i += 1) try b.print(a.allocator(), "{s}INFO tick {d} heartbeat ok and quiet\n", .{ p, i });
+            for (lines) |l| {
+                const one = try std.fmt.allocPrint(a.allocator(), "{s}{s}", .{ p, l });
+                try b.print(a.allocator(), "{s}\n", .{if (trimmed) std.mem.trimEnd(u8, one, " ") else one});
+            }
+            while (i < 160) : (i += 1) try b.print(a.allocator(), "{s}INFO tock {d} heartbeat ok and quiet\n", .{ p, i });
+            const got = (try run(a.allocator(), b.items)).?;
+            try testing.expect(std.mem.indexOf(u8, got, "main.go:88") != null);
+            try testing.expect(std.mem.indexOf(u8, got, "main.main()") != null);
+        }
+    }
+}
+
+test "S8.8 logs: a Go frame with an error word stays in its trace" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "http: panic serving 10.0.0.7:5123: runtime error: invalid memory address or nil pointer dereference\n" ++
+        "goroutine 34 [running]:\n" ++
+        "net/http.(*conn).serve.func1()\n" ++
+        "\t/usr/local/go/src/net/http/server.go:1898 +0xbe\n" ++
+        "panic({0x6b5f40?, 0x9c2b10?})\n" ++
+        "\t/usr/local/go/src/runtime/panic.go:770 +0x132\n" ++
+        "main.handler({0x7385e0, 0xc00012c000}, 0xc000128000)\n" ++
+        "\t/app/main.go:42 +0x1a\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "main.handler") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/app/main.go:42") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+}
+
+test "S8.8 logs: compose-prefixed JSON records are structured logs and pass through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "api-1  | {{\"level\":30,\"msg\":\"ok\",\"n\":{d}}}\n", .{i});
+    try b.appendSlice(a.allocator(), "api-1  | {\"level\":50,\"msg\":\"connection reset by peer\"}\n");
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a JSON record interleaved after a plain first line passes the log through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), "api-1  | server started\n");
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "api-1  | INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "worker-1  | {\"level\":50,\"msg\":\"connection reset by peer\"}\n");
+    try testing.expect((try run(a.allocator(), b.items)) == null);
+}
+
+test "S8.8 logs: a call-shaped error line after a repeated Go panic is an error, not a frame" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    var k: usize = 0;
+    while (k < 2) : (k += 1) try b.appendSlice(a.allocator(), "panic: boom\n\ngoroutine 1 [running]:\nmain.handler(0xc000010000)\n\t/app/main.go:42 +0x1a\n");
+    try b.appendSlice(a.allocator(), "ERROR(database connection refused)\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "3 errors (2 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "ERROR(database connection refused)") != null);
+    try testing.expect(!goFrameBody("ERROR(database connection refused)"));
+    try testing.expect(goFrameBody("net/http.(*conn).serve.func1()"));
+    try testing.expect(goFrameBody("panic({0x6b5f40?, 0x9c2b10?})"));
+}
+
+test "S8.8 logs: an inlined Go frame without an offset stays in its trace" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "panic: bad request\n\ngoroutine 1 [running]:\nmain.checkError(...)\n\t/app/errors.go:18\n" ++
+        "main.handler(0xc000128000)\n\t/app/main.go:42 +0x1a\nmain.main()\n\t/app/main.go:10 +0x25\n");
+    while (i < 160) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/app/main.go:42") != null);
+}
+
+test "S8.8 logs: a prefixed line whose body is blank but whose text says FAILED is counted" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) try b.print(a.allocator(), "INFO tick {d} heartbeat ok and quiet\n", .{i});
+    try b.appendSlice(a.allocator(), "migration_0042 | FAILED |\n");
+    while (i < 125) : (i += 1) try b.print(a.allocator(), "INFO tock {d} heartbeat ok and quiet\n", .{i});
+    const got = (try run(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "1 errors (1 unique)") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "migration_0042 | FAILED |") != null);
+}
+
+test "S8.8 logs: blank and prefix-only lines do not count toward the 100-line minimum" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < 60) : (i += 1) try b.print(a.allocator(), "api-1  | INFO tick {d} heartbeat ok and quiet\napi-1  | \n", .{i});
+    try testing.expect((try run(a.allocator(), b.items)) == null);
 }

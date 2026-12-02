@@ -35,7 +35,7 @@ wire-protocol changes, and deployments need maintainer approval. Do not edit
 the mission's success criteria to justify a change. Use conventional commits
 scoped by module, without attribution trailers.
 
-The CI workflow checks macOS and Linux. Requiring its checks in branch
+The CI workflow checks Linux; run `zig build test` locally on macOS. Requiring its checks in branch
 protection is a repository setting the maintainer enables after publication.
 Report suspected vulnerabilities privately using [SECURITY.md](SECURITY.md).
 Participation follows [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
