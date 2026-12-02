@@ -438,7 +438,7 @@ mutate "turn: a too-long reply with nothing left to shorten stops the turn" "$U"
   "s|                    if \\(saved == 0\\) \\{|                    if (false) {|"
 
 mutate "compact: the too-long retry shortens harder than the normal jump" "$CP" \
-  "s|const saved = try self\\.shrink(arena, transcript, stasher, 0, keep);|const saved = try self.shrink(arena, transcript, stasher, 1 << 40, keep);|"
+  "s|const saved = try self\\.shrink\\(arena, transcript, stasher, 0, keep\\);|const saved = try self.shrink(arena, transcript, stasher, 1 << 40, keep);|"
 
 mutate "compact: a too-long shrink lets the normal jump work again" "$CP" \
   "s|if \\(saved > 0\\) self\\.next_at = 0;||"
