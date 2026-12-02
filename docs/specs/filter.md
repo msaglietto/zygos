@@ -121,9 +121,14 @@ that. Extend it, additively:
 - In a mission the same marker also carries `; full output: output_recall
   id=rN`, which reads the shortened text back without re-running the command
   (`docs/specs/output-recall.md`).
+- Older results already in the conversation are shortened the same way by the
+  turn itself, with the same ids (`docs/specs/turn.md`, "History compression");
+  that is not part of this seam.
 - The MCP bridge drops a top-level `"raw"` from the arguments it forwards,
   unless the tool's schema declares its own `raw` property.
-- Reply shape is unchanged: `{"content": <str>}`.
+- Reply shape: `{"content": <str>}`, plus the optional `"recall_id":"rN"` and
+  `"recall_bytes":N` when this call stored a recall entry (`docs/specs/turn.md`,
+  "History compression").
 
 Not a `docs/PROTOCOL.md` change — `output::compress` is a Zygos function on the
 bus, not an iii wire message. No human gate needed.

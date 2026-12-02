@@ -41,6 +41,15 @@ const TurnControl = registry_mod.Control;
 const req_mod = @import("turn/req.zig");
 const toolResult = req_mod.toolResult;
 const joinComma = req_mod.joinComma;
+pub const compact_mod = @import("turn/compact.zig");
+const context_limit = @import("context_limit.zig");
+
+// Nested imports are not walked by the root's refAllDecls: name them so their
+// test blocks run.
+test {
+    _ = compact_mod;
+    _ = req_mod;
+}
 
 /// In-process observer of streamed text deltas (e.g. the mission TUI).
 /// Called on the per-step drain thread; `bytes` are valid only for the
@@ -339,6 +348,17 @@ pub const TurnOrchestrator = struct {
     /// the seam shortened earlier, and shortening it again would defeat it.
     /// The bus function behind the `output_recall` tool (trim worker).
     const recall_function = "zygos::output::recall";
+    /// The bus function history compression stores an old result's full text
+    /// through (trim worker; same store `output_recall` reads).
+    const stash_function = "zygos::output::stash";
+
+    /// What the seam answered: the text, and the recall entry it put behind
+    /// that text when it did (history compression reuses it).
+    const Seamed = struct {
+        text: []const u8,
+        recall_id: ?[]const u8 = null,
+        recall_bytes: usize = 0,
+    };
 
     fn compressSeam(
         self: *TurnOrchestrator,
@@ -347,10 +367,10 @@ pub const TurnOrchestrator = struct {
         tool_name: []const u8,
         function_id: []const u8,
         input: json.Value,
-    ) error{OutOfMemory}![]const u8 {
-        if (std.mem.eql(u8, function_id, recall_function)) return arena.dupe(u8, out);
+    ) error{OutOfMemory}!Seamed {
+        if (std.mem.eql(u8, function_id, recall_function)) return .{ .text = try arena.dupe(u8, out) };
         if (input == .object) if (input.object.get("raw")) |v|
-            if (v == .bool and v.bool) return arena.dupe(u8, out);
+            if (v == .bool and v.bool) return .{ .text = try arena.dupe(u8, out) };
 
         const request = try std.fmt.allocPrint(
             arena,
@@ -358,21 +378,88 @@ pub const TurnOrchestrator = struct {
             .{ json.fmt(out, .{}), json.fmt(tool_name, .{}), json.fmt(function_id, .{}), try rawJson(arena, input) },
         );
         const res = self.worker.call("zygos::output::compress", request) catch
-            return arena.dupe(u8, out);
+            return .{ .text = try arena.dupe(u8, out) };
         switch (res) {
             .err => |code| {
                 self.gpa.free(code);
-                return arena.dupe(u8, out);
+                return .{ .text = try arena.dupe(u8, out) };
             },
             .ok => |payload| {
                 defer self.gpa.free(payload);
                 const root = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch
-                    return arena.dupe(u8, out);
-                if (root == .object) if (root.object.get("content")) |v| if (v == .string)
-                    return v.string;
-                return arena.dupe(u8, out);
+                    return .{ .text = try arena.dupe(u8, out) };
+                if (root == .object) if (root.object.get("content")) |v| if (v == .string) {
+                    var seamed: Seamed = .{ .text = v.string };
+                    if (strField(root.object, "recall_id")) |id| {
+                        seamed.recall_id = id;
+                        seamed.recall_bytes = @intCast(@max(0, intField(root.object, "recall_bytes")));
+                    }
+                    return seamed;
+                };
+                return .{ .text = try arena.dupe(u8, out) };
             },
         }
+    }
+};
+
+/// History compression's way to the recall store: one bus call per result.
+/// Anything but an `{"id":...}` reply (no trim worker, recall off, entry too
+/// large) is null, and the result then stays whole.
+const BusStash = struct {
+    orch: *TurnOrchestrator,
+
+    fn stash(ctx: *anyopaque, arena: std.mem.Allocator, content: []const u8) ?[]const u8 {
+        const self: *BusStash = @ptrCast(@alignCast(ctx));
+        const request = std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(content, .{})}) catch return null;
+        const res = self.orch.worker.call(TurnOrchestrator.stash_function, request) catch return null;
+        switch (res) {
+            .err => |code| {
+                self.orch.gpa.free(code);
+                return null;
+            },
+            .ok => |payload| {
+                defer self.orch.gpa.free(payload);
+                const root = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch return null;
+                if (root != .object) return null;
+                return strField(root.object, "id");
+            },
+        }
+    }
+};
+
+/// The blocks of one step's user message, kept as parts so history
+/// compression can later rewrite a result's content and nothing else.
+const StepParts = struct {
+    list: std.ArrayList(compact_mod.Part) = .empty,
+
+    fn result(self: *StepParts, arena: std.mem.Allocator, tool_id: []const u8, content: []const u8, is_error: bool) error{OutOfMemory}!void {
+        // `eligible` alone keeps an error result whole, so the part holds the
+        // text like any other (copied: a tool's error code is freed right
+        // after this call).
+        try self.list.append(arena, .{
+            .raw = try toolResult(arena, tool_id, content, is_error),
+            .tool_use_id = tool_id,
+            .content = try arena.dupe(u8, content),
+            .eligible = !is_error,
+        });
+    }
+
+    fn resultWith(
+        self: *StepParts,
+        arena: std.mem.Allocator,
+        tool_id: []const u8,
+        content: []const u8,
+        recall_id: ?[]const u8,
+        recall_bytes: usize,
+    ) error{OutOfMemory}!void {
+        try self.result(arena, tool_id, content, false);
+        const part = &self.list.items[self.list.items.len - 1];
+        part.recall_id = recall_id;
+        part.full_bytes = recall_bytes;
+    }
+
+    fn text(self: *StepParts, arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!void {
+        try self.list.append(arena, .{ .raw = raw });
     }
 };
 
@@ -441,6 +528,23 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     const tools_json = q.tools_json;
     var transcript = q.transcript;
 
+    // History compression runs only where the model can get a result back:
+    // the request offers `output_recall`. Otherwise a marker would point at a
+    // tool it does not have, and the history is left alone.
+    const compress_history = blk: {
+        var it = routes.valueIterator();
+        while (it.next()) |r| if (std.mem.eql(u8, r.function_id, TurnOrchestrator.recall_function)) break :blk true;
+        break :blk false;
+    };
+    var retry_reason: ?[]const u8 = null; // set when the next step event is a resend
+    var cfg: compact_mod.Config = .{};
+    if (q.history_high_water) |v| cfg.high_water = v;
+    cfg.low_water = @min(q.history_low_water orelse cfg.high_water / 2, cfg.high_water);
+    if (q.history_keep_steps) |v| cfg.keep_steps = v;
+    var history: compact_mod.History = .{};
+    var bus_stash: BusStash = .{ .orch = self };
+    const stasher: compact_mod.Stasher = .{ .ctx = &bus_stash, .stashFn = &BusStash.stash };
+
     var deltas: DeltaLog = .{
         .observer = self.delta_observer,
         .turn_id = turn_id orelse "",
@@ -489,6 +593,14 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 stop = "budget_exhausted";
                 break :turn;
             }
+        }
+
+        // One large jump at the high-water mark, not a little every step:
+        // between jumps the transcript is byte-identical, so the provider's
+        // cached prefix stays valid.
+        if (compress_history) {
+            const saved = try history.maybeShrink(arena, &transcript, stasher, cfg);
+            if (saved > 0) log.info("turn {s}: history compressed, {d} bytes saved", .{ turn_id orelse "?", saved });
         }
 
         // U3 routing: resolve this step's provider; without a router the
@@ -544,7 +656,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             .provider = step_provider,
             .model = step_model,
             .attempt = @intCast(attempt),
+            .retry = retry_reason,
         } });
+        retry_reason = null;
         state = try Fsm.apply(state, .provider_started); // → streaming
         const drain_thread = std.Thread.spawn(.{}, DeltaLog.drain, .{ &deltas, self.gpa, &receiver }) catch
             return error.Failed;
@@ -587,11 +701,50 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             },
             .ok => |payload| {
                 defer self.gpa.free(payload);
-                steps += 1;
                 const msg = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch
                     return error.Failed;
                 if (msg != .object) return error.Failed;
                 const stop_reason = strField(msg.object, "stop_reason") orelse "end_turn";
+
+                // The endpoint refused the request as too long. Shorten
+                // harder (every eligible old result, the last few whole) and
+                // retry this same attempt. The retry is the same request with
+                // nothing left to shorten, so a second refusal of it finds
+                // nothing to save and stops the turn. Not a step, not a ladder
+                // escalation: a smaller request is the cure, not another model.
+                if (std.mem.eql(u8, stop_reason, context_limit.stop_reason)) {
+                    const saved = if (!compress_history) 0 else try history.shrinkTooLong(
+                        arena,
+                        &transcript,
+                        stasher,
+                        @min(cfg.keep_steps, compact_mod.hard_keep_steps),
+                    );
+                    if (saved == 0) {
+                        // Shortening cannot help (or already did): with a
+                        // router the next rung may have a larger window.
+                        if (router_fn != null) {
+                            attempt += 1;
+                            state = try Fsm.apply(state, .provider_retry); // → provisioning
+                            continue :turn;
+                        }
+                        state = try Fsm.apply(state, .provider_error); // → failed
+                        try trace_mod.emit(arena, trace_path, .{ .turn_end = .{
+                            .turn_id = turn_id orelse "",
+                            .stop = "failed",
+                            .steps = @intCast(steps),
+                            .err = context_limit.stop_reason,
+                        } });
+                        return try std.fmt.allocPrint(
+                            arena,
+                            "{{\"stop\":\"failed\",\"steps\":{d},\"error\":\"context_too_long\"}}",
+                            .{steps},
+                        );
+                    }
+                    retry_reason = context_limit.stop_reason;
+                    state = try Fsm.apply(state, .provider_retry); // → provisioning
+                    continue :turn;
+                }
+                steps += 1;
 
                 // U5 accounting — synchronous so the next provisioning
                 // check observes this step's usage. The usage trace event is
@@ -640,7 +793,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 state = try Fsm.apply(state, .provider_tool_use); // → dispatching
 
                 // Dispatch every tool_use block over the bus.
-                var results: std.ArrayList([]const u8) = .empty;
+                var results: StepParts = .{};
                 if (content == .array) for (content.array.items) |block| {
                     if (block != .object) continue;
                     const btype = strField(block.object, "type") orelse continue;
@@ -664,7 +817,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
 
                     const route = routes.get(tool_name) orelse {
                         try traceToolResult(arena, trace_path, steps, tool_name, "unknown tool", true);
-                        try results.append(arena, try toolResult(arena, tool_id, "unknown tool", true));
+                        try results.result(arena, tool_id, "unknown tool", true);
                         continue;
                     };
 
@@ -684,7 +837,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             .deny => |reason| {
                                 const denied = try std.fmt.allocPrint(arena, "policy_denied: {s}", .{reason});
                                 try traceToolResult(arena, trace_path, steps, tool_name, denied, true);
-                                try results.append(arena, try toolResult(arena, tool_id, denied, true));
+                                try results.result(arena, tool_id, denied, true);
                                 continue;
                             },
                         }
@@ -697,7 +850,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         } else {
                             state = try Fsm.apply(state, .denied); // → dispatching
                             try traceToolResult(arena, trace_path, steps, tool_name, "approval_denied", true);
-                            try results.append(arena, try toolResult(arena, tool_id, "approval_denied", true));
+                            try results.result(arena, tool_id, "approval_denied", true);
                             continue;
                         }
                     }
@@ -708,14 +861,22 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     switch (tool_res) {
                         .ok => |out| {
                             defer self.gpa.free(out);
-                            const final = try self.compressSeam(arena, out, tool_name, route.function_id, input);
-                            try traceToolResult(arena, trace_path, steps, tool_name, final, false);
-                            try results.append(arena, try toolResult(arena, tool_id, final, false));
+                            const seamed = try self.compressSeam(arena, out, tool_name, route.function_id, input);
+                            try traceToolResult(arena, trace_path, steps, tool_name, seamed.text, false);
+                            try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes);
+                            // A recall reply is already the stored text, numbered:
+                            // stashing it again would number its lines twice.
+                            if (std.mem.eql(u8, route.function_id, TurnOrchestrator.recall_function))
+                                results.list.items[results.list.items.len - 1].eligible = false;
+                            // A text the seam changed without a recall id cannot be
+                            // recalled as the tool printed it: it stays whole.
+                            if (seamed.recall_id == null and !std.mem.eql(u8, seamed.text, out))
+                                results.list.items[results.list.items.len - 1].eligible = false;
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
                             try traceToolResult(arena, trace_path, steps, tool_name, code, true);
-                            try results.append(arena, try toolResult(arena, tool_id, code, true));
+                            try results.result(arena, tool_id, code, true);
                         },
                     }
                 };
@@ -724,7 +885,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // user message through the FSM's steering path.
                 if (try self.drainSteer(ctl, arena)) |stext| {
                     state = try Fsm.apply(state, .steer); // → steering
-                    try results.append(arena, try std.fmt.allocPrint(
+                    try results.text(arena, try std.fmt.allocPrint(
                         arena,
                         "{{\"type\":\"text\",\"text\":{f}}}",
                         .{json.fmt(stext, .{})},
@@ -733,11 +894,8 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 } else {
                     state = try Fsm.apply(state, .tools_done); // → provisioning
                 }
-                try transcript.append(arena, try std.fmt.allocPrint(
-                    arena,
-                    "{{\"role\":\"user\",\"content\":[{s}]}}",
-                    .{try joinComma(arena, results.items)},
-                ));
+                try transcript.append(arena, try compact_mod.message(arena, results.list.items));
+                try history.add(arena, transcript.items.len - 1, results.list.items);
             },
         }
     }
@@ -875,6 +1033,8 @@ const FakeProvider = struct {
     mutex: sync.Mutex = .{},
     calls: usize = 0,
     last_request: ?[]u8 = null,
+    /// Every request, in call order (history compression tests compare them).
+    all: std.ArrayList([]u8) = .empty,
 
     fn start(gpa: std.mem.Allocator, actor: *actor_mod.Actor, registry: *inproc.Registry, script: []const []const u8) !*FakeProvider {
         const self = try gpa.create(FakeProvider);
@@ -891,6 +1051,8 @@ const FakeProvider = struct {
     fn stop(self: *FakeProvider) void {
         self.worker.stop();
         if (self.last_request) |r| self.gpa.free(r);
+        for (self.all.items) |r| self.gpa.free(r);
+        self.all.deinit(self.gpa);
         self.mutex.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -904,6 +1066,7 @@ const FakeProvider = struct {
             defer self.mutex.unlock();
             if (self.last_request) |r| self.gpa.free(r);
             self.last_request = self.gpa.dupe(u8, request_json) catch null;
+            if (self.gpa.dupe(u8, request_json)) |copy| self.all.append(self.gpa, copy) catch self.gpa.free(copy) else |_| {}
             const n = self.calls;
             self.calls += 1;
             break :blk n;
@@ -2205,4 +2368,503 @@ test "output_recall: a trimmed bash result carries an id; recalling it returns t
         try testing.expect(std.mem.indexOf(u8, req, needle) != null);
     }
     try testing.expect(std.mem.indexOf(u8, req, "out-line-05 with") == null);
+}
+
+// -- History compression + too-long retry (docs/specs/turn.md) --------------
+
+/// A bash stand-in answering with ~4 KiB of numbered lines.
+fn sizedBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..60) |i| try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+fn toolStep(comptime n: []const u8) []const u8 {
+    return "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t" ++ n ++
+        "\",\"name\":\"bash\",\"input\":{\"command\":\"unknown-cmd-" ++ n ++ "\"}}]}";
+}
+
+const too_long_msg = "{\"stop_reason\":\"context_too_long\",\"content\":[]}";
+
+const compress_request_head =
+    \\{"model":"fake-1","system":"s","max_steps":12,
+    \\ "provider_function":"zygos::provider::fake::messages",
+    \\ "messages":[{"role":"user","content":"go"}],
+;
+const bash_and_recall_tools =
+    \\ "tools":[{"name":"bash","function_id":"zygos::tools::bash"},
+    \\          {"name":"output_recall","function_id":"zygos::output::recall"}]
+;
+const bash_only_tools =
+    \\ "tools":[{"name":"bash","function_id":"zygos::tools::bash"}]
+;
+
+/// The `tool_result` block for `id` in a provider request, exactly as sent.
+fn resultBlock(req: []const u8, id: []const u8) ?[]const u8 {
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\"tool_use_id\":\"{s}\"", .{id}) catch return null;
+    const at = std.mem.indexOf(u8, req, needle) orelse return null;
+    const open = "{\"type\":\"tool_result\",";
+    if (at < open.len) return null;
+    const start = at - open.len;
+    const end_marker = "\"is_error\":";
+    const e = std.mem.indexOfPos(u8, req, at, end_marker) orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, req, e, '}') orelse return null;
+    return req[start .. close + 1];
+}
+
+const CompressRig = struct {
+    bash: *inproc.Worker,
+    trim_worker: *trim_mod.TrimWorker,
+
+    fn start(h: *Harness, recall: bool) !CompressRig {
+        return startWith(h, recall, &sizedBash);
+    }
+
+    fn startWith(h: *Harness, recall: bool, bash_fn: *const inproc.Handler) !CompressRig {
+        const bash = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "sized-bash");
+        errdefer bash.stop();
+        try bash.registerFunction("zygos::tools::bash", null, bash_fn);
+        const tw = try trim_mod.TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{
+            .max_bytes = 1 << 20,
+            .max_lines = 100_000,
+            .head_lines = 3,
+            .tail_lines = 2,
+        }, null);
+        if (recall) tw.enableRecall();
+        return .{ .bash = bash, .trim_worker = tw };
+    }
+
+    fn stop(self: CompressRig) void {
+        self.trim_worker.stop();
+        self.bash.stop();
+    }
+};
+
+const six_steps = [_][]const u8{
+    toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), toolStep("5"), toolStep("6"), end_turn_msg,
+};
+
+test "history compression: a long turn shortens old results in one jump, keeps every call and the task" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 7), h.provider.all.items.len);
+    const last = h.provider.all.items[6];
+
+    // The task text is the first message, untouched; every tool call has its result.
+    try testing.expect(std.mem.indexOf(u8, last, "\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\"") != null);
+    for ([_][]const u8{ "1", "2", "3", "4", "5", "6" }) |n| {
+        var buf: [64]u8 = undefined;
+        const use = try std.fmt.bufPrint(&buf, "\"id\":\"t{s}\"", .{n});
+        try testing.expect(std.mem.indexOf(u8, last, use) != null); // the tool_use block
+        var id_buf: [8]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "t{s}", .{n});
+        try testing.expect(resultBlock(last, id) != null); // its result
+        const cmd = try std.fmt.bufPrint(&buf, "unknown-cmd-{s}", .{n});
+        try testing.expect(std.mem.indexOf(u8, last, cmd) != null); // the call's input
+    }
+    // The oldest result is shortened with a way back; the last two are whole.
+    const first = resultBlock(last, "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "output_recall id=r") != null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t5").?, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t6").?, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t5").?, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t6").?, "older output removed") == null);
+
+    // Once compressed, a block's bytes never change on a later step.
+    var seen_compressed = false;
+    for (h.provider.all.items[0 .. h.provider.all.items.len - 1], 0..) |req, k| {
+        for ([_][]const u8{ "t1", "t2", "t3", "t4", "t5" }) |id| {
+            const a = resultBlock(req, id) orelse continue;
+            if (std.mem.indexOf(u8, a, "older output removed") == null) continue;
+            seen_compressed = true;
+            const b = resultBlock(h.provider.all.items[k + 1], id).?;
+            try testing.expectEqualStrings(a, b);
+        }
+    }
+    try testing.expect(seen_compressed);
+
+    // Between jumps nothing changes: the second request is the first plus two messages.
+    const r1 = h.provider.all.items[1];
+    const r2 = h.provider.all.items[2];
+    const head = r1[0..std.mem.indexOf(u8, r1, "],\"tools\"").?];
+    try testing.expect(std.mem.startsWith(u8, r2, head));
+}
+
+test "history compression: the full text is one output_recall away" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    const first = resultBlock(h.provider.all.items[6], "t1").?;
+    const at = std.mem.indexOf(u8, first, "output_recall id=r").? + "output_recall id=".len;
+    var end = at + 1;
+    while (end < first.len and std.ascii.isDigit(first[end])) end += 1;
+    var req_buf: [64]u8 = undefined;
+    const call = try std.fmt.bufPrint(&req_buf, "{{\"id\":\"{s}\",\"offset\":59,\"limit\":2}}", .{first[at..end]});
+    h.provider.mutex.unlock();
+
+    const back = try h.caller.call("zygos::output::recall", call);
+    defer back.deinit(testing.allocator);
+    try testing.expect(back == .ok);
+    try testing.expect(std.mem.indexOf(u8, back.ok, "tool-line-058") != null);
+}
+
+fn recallStep(comptime id: []const u8) []const u8 {
+    return "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" ++ id ++
+        "\",\"name\":\"output_recall\",\"input\":{\"id\":\"r1\",\"offset\":1,\"limit\":60}}]}";
+}
+
+test "history compression: an output_recall reply is never shortened again" {
+    const script = [_][]const u8{
+        toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), recallStep("tr"),
+        toolStep("6"), toolStep("7"), toolStep("8"), toolStep("9"), end_turn_msg,
+    };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[h.provider.all.items.len - 1];
+    // The recall reply is old, big and over the mark, yet it stays whole.
+    const rb = resultBlock(last, "tr").?;
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-030") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "older output removed") == null);
+    // Ordinary old results still are shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t6").?, "older output removed") != null);
+}
+
+test "history compression: not offered output_recall, the history is left whole" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_only_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    try testing.expect(std.mem.indexOf(u8, last, "older output removed") == null);
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, last, "tool-line-059"));
+}
+
+test "history compression: recall off in the trim worker, the history is left whole" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, false);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    try testing.expect(std.mem.indexOf(u8, last, "older output removed") == null);
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, last, "tool-line-059"));
+}
+
+/// A policy that denies everything with a long reason: every result is an
+/// error result, and each is large.
+fn longDeny(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    const reason = "x" ** 3000;
+    return std.fmt.allocPrint(arena, "{{\"verdict\":\"deny\",\"reason\":\"{s}\"}}", .{reason});
+}
+
+test "history compression: an error result is never shortened" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const policy = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "long-deny");
+    defer policy.stop();
+    try policy.registerFunction("zygos::policy::check", null, &longDeny);
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+        \\ "policy_function":"zygos::policy::check",
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    try testing.expect(std.mem.indexOf(u8, last, "older output removed") == null);
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, last, "\"is_error\":true"));
+    try testing.expect(last.len > 6 * 3000);
+}
+
+test "too long: one smaller retry of the same step, then the turn goes on" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_keep_steps":1,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop").?.string);
+    // The rejected call was not a step.
+    try testing.expectEqual(@as(i64, 5), p.value.object.get("steps").?.integer);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 6), h.provider.all.items.len);
+    const rejected = h.provider.all.items[4];
+    const retried = h.provider.all.items[5];
+    try testing.expect(retried.len < rejected.len);
+    try testing.expect(std.mem.indexOf(u8, rejected, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(retried, "t1").?, "older output removed") != null);
+    // The newest result stays whole, and every call still has its result.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(retried, "t4").?, "tool-line-059") != null);
+    for ([_][]const u8{ "t1", "t2", "t3", "t4" }) |id| try testing.expect(resultBlock(retried, id) != null);
+}
+
+test "too long: a second rejection stops the turn after exactly one retry" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), too_long_msg, too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_keep_steps":1,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"failed\"") != null);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "context_too_long") != null);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 6), h.provider.all.items.len); // 4 steps + rejected + one retry
+}
+
+test "too long: nothing to shorten stops the turn without a retry" {
+    const script = [_][]const u8{ toolStep("1"), too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "context_too_long") != null);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 2), h.provider.all.items.len);
+}
+
+test "too long: without output_recall there is nothing to shorten, the turn stops" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_keep_steps":1,
+    ++ bash_only_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "context_too_long") != null);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 5), h.provider.all.items.len);
+}
+
+fn messagesBytes(req: []const u8) usize {
+    const a = std.mem.indexOf(u8, req, "\"messages\":[") orelse return 0;
+    const b = std.mem.indexOf(u8, req, "],\"tools\"") orelse return 0;
+    return b - a;
+}
+
+test "history compression: nothing changes until the size crosses the high-water mark" {
+    const script = [_][]const u8{
+        toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), toolStep("5"), toolStep("6"), toolStep("7"), end_turn_msg,
+    };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const high: usize = 14_000;
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":14000,"history_low_water":7000,"history_keep_steps":1,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const reqs = h.provider.all.items;
+    try testing.expectEqual(@as(usize, 8), reqs.len);
+    var first_marked: ?usize = null;
+    for (reqs, 0..) |r, k| {
+        const marked = std.mem.indexOf(u8, r, "older output removed") != null;
+        if (!marked) try testing.expect(messagesBytes(r) <= high + 64);
+        if (marked and first_marked == null) first_marked = k;
+    }
+    const k = first_marked.?;
+    try testing.expect(k >= 2);
+    // The jump came because the unshortened transcript would have crossed the mark...
+    const growth = messagesBytes(reqs[k - 1]) - messagesBytes(reqs[k - 2]);
+    try testing.expect(messagesBytes(reqs[k - 1]) + growth > high);
+    // ...and it landed at or under the low-water mark, not a little under the high one.
+    try testing.expect(messagesBytes(reqs[k]) <= 7_000 + growth);
+    // The request after the jump is the jump's request plus the new step: nothing else moved.
+    const before = reqs[k][0..std.mem.indexOf(u8, reqs[k], "],\"tools\"").?];
+    try testing.expect(std.mem.startsWith(u8, reqs[k + 1], before));
+}
+
+/// ~4 KiB of numbered lines that also quote someone else's recall id.
+fn quotingBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "see output_recall id=r12 for the earlier run\n");
+    for (0..60) |i| try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+/// Like `sizedBash`, but `unknown-cmd-1` prints three consecutive blank lines
+/// the trim seam collapses; the reply with a recall id would not be smaller
+/// than the raw, so the seam answers without an id.
+fn blankRunBash(_: ?*anyopaque, arena: std.mem.Allocator, req: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..60) |i| {
+        try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+        if (i == 20 and std.mem.indexOf(u8, req, "unknown-cmd-1") != null) try text.appendSlice(arena, "\n\n\n");
+    }
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+test "history compression: a result the trim changed without a recall id stays whole" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.startWith(h, true, &blankRunBash);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    // t1 was trimmed (blank run collapsed) with no id: recall could not return
+    // what the tool printed, so it stays whole across the jump.
+    const first = resultBlock(last, "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "\\n\\n\\n\\n") == null);
+    // A neighbour the seam left unchanged is still shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t2").?, "older output removed") != null);
+}
+
+test "history compression: a result that quotes a recall id is stored under its own" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.startWith(h, true, &quotingBash);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const first = resultBlock(h.provider.all.items[6], "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "id=r12 to read it again") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "id=r1 to read it again") != null);
+}
+
+test "too long: with a router, a refusal that shortening cannot cure moves to the next rung" {
+    const script = [_][]const u8{ too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rw = try startRouter(h,
+        \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "small-window" },
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "big-window" },
+        \\} } } }
+    );
+    defer rw.stop();
+    const res = try h.runTurnCall(routed_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 2), h.provider.all.items.len);
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[0], "small-window") != null);
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[1], "big-window") != null);
+}
+
+test "too long: the resend is marked in the trace" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{dir});
+    defer testing.allocator.free(tpath);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator, compress_request_head ++
+        \\ "history_keep_steps":1,"turn_id":"tr","trace_path":TRACEPATH,
+    ++ bash_and_recall_tools ++ "}", "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"retry\":\"context_too_long\""));
 }

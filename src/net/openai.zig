@@ -12,6 +12,7 @@ const sse = @import("../worker/sse.zig");
 const assembler_mod = @import("../worker/openai.zig");
 const channel_mod = @import("../kernel/channel.zig");
 const stream_guard = @import("stream_guard.zig");
+const context_limit = @import("../worker/context_limit.zig");
 
 const log = std.log.scoped(.openai);
 
@@ -36,7 +37,7 @@ pub const StreamOptions = struct {
     idle_timeout_ms: u64 = stream_guard.default_idle_ms,
 };
 
-pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, BadStream, BadRequest };
+pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, BadStream, BadRequest };
 
 /// Join a version-carrying base URL with the chat completions path.
 /// Caller owns the result.
@@ -199,6 +200,22 @@ pub fn streamChat(
         log.warn("{s} model {s}: endpoint answered {d}", .{
             opts.base_url, opts.model, @intFromEnum(response.head.status),
         });
+        // Decide on the status first, so a body is touched only when its
+        // wording can matter: a 413 is too long outright, and only a 400
+        // gets its body read. (The `content_encoding != .compress` check below
+        // is defensive only: std.http.Client.receiveHead already rejects
+        // encodings outside gzip, deflate and identity.)
+        const status = @intFromEnum(response.head.status);
+        if (status == 413) return error.ContextTooLong;
+        // std.http.Client asks for gzip/deflate and `reader()` would hand back
+        // the compressed bytes, hiding the provider's wording.
+        if (status == 400 and response.head.content_encoding != .compress) {
+            var err_buf: [16 * 1024]u8 = undefined;
+            var err_decompress: std.http.Decompress = undefined;
+            var err_window: [std.compress.flate.max_window_len]u8 = undefined;
+            const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
+            if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+        }
         return error.ApiError;
     }
 

@@ -18,6 +18,7 @@ const channel_mod = @import("../kernel/channel.zig");
 const client = @import("openai.zig");
 
 const stream_guard = @import("stream_guard.zig");
+const context_limit = @import("../worker/context_limit.zig");
 
 const log = std.log.scoped(.provider_openai);
 
@@ -173,6 +174,7 @@ pub const OpenAiProvider = struct {
         }, if (sender) |*s| s else null) catch |err| {
             if (sender) |*s| s.deinit();
             log.warn("{s} (model {s}): stream failed: {t}", .{ self.name, merged.model, err });
+            if (err == error.ContextTooLong) return arena.dupe(u8, context_limit.reply);
             return error.Failed;
         };
         if (sender) |*s| s.deinit();

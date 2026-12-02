@@ -168,3 +168,11 @@ end): the third request holds the id and the full recalled lines far over the
 trim limits. `start.zig`, `policy_config.zig`, `mission_boot.zig`: the tool is
 offered and seeded. Mutation guards in `test/mutation/guards.sh` pin the
 bypass, the opt-in, and both size checks.
+
+## History compression (5.10.0)
+
+The turn stores the full text of an old tool result through
+`zygos::output::stash` before shortening it in the conversation, into this same
+store (`docs/specs/turn.md`, "History compression"). The worker answers only
+while recall is on; the entry follows the same caps, eviction and per-mission
+reset. A result that already carries an id from the trim seam keeps it.

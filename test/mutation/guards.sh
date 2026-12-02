@@ -369,7 +369,7 @@ mutate "dispatch: kubectl get -L adds columns and bypasses the filter" "$D" \
   "s|\"ignore-not-found\" \}, \"owL\"|\"ignore-not-found\" }, \"ow\"|"
 
 mutate "turn: an output_recall reply bypasses the trim seam" "$U" \
-  "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return arena\.dupe\(u8, out\);\n||"
+  "s|        if \(std\.mem\.eql\(u8, function_id, recall_function\)\) return \.\{ \.text = try arena\.dupe\(u8, out\) \};\n||"
 
 mutate "trim: recall is off until a mission turns it on" "$T" \
   "s|if \\(!self\\.recall_on or !recall_mod|if (false or !recall_mod|"
@@ -406,6 +406,75 @@ mutate "policy_config: an id is advertised only when the policy allows output_re
 
 mutate "policy_config: an MCP tool named like a built-in is refused" "$PC" \
   "s|if \(std\.mem\.eql\(u8, m\.name, b\.name\)\) return m\.name;|if (false) return m.name;|"
+
+CP=src/worker/turn/compact.zig
+CL=src/worker/context_limit.zig
+
+mutate "turn: an error result is never a compressible part" "$U" \
+  "s|\\.eligible = !is_error,|.eligible = true,|"
+
+mutate "turn: a result the trim changed without a recall id is never compressed" "$U" \
+  "s|if \\(seamed\\.recall_id == null and !std\\.mem\\.eql\\(u8, seamed\\.text, out\\)\\)|if (false)|"
+
+mutate "turn: an output_recall reply is never compressed into a new recall entry" "$U" \
+  "s|if \\(std\\.mem\\.eql\\(u8, route\\.function_id, TurnOrchestrator\\.recall_function\\)\\)|if (false)|"
+
+mutate "turn: history is compressed only where the model has output_recall" "$U" \
+  "s|        if \\(compress_history\\) \\{\n            const saved = try history\\.maybeShrink|        if (true) {\n            const saved = try history.maybeShrink|"
+
+mutate "compact: history compression waits for the high-water mark" "$CP" \
+  "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\) return 0;|if (size(transcript.items) <= 0) return 0;|"
+
+mutate "compact: a jump that cannot reach the low mark waits before the next one" "$CP" \
+  "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\)|if (size(transcript.items) <= cfg.high_water)|"
+
+mutate "turn: a too-long refusal that shortening cannot cure tries the next router rung" "$U" \
+  "s|                        if \\(router_fn != null\\) \\{\n                            attempt \\+= 1;|                        if (false) {\n                            attempt += 1;|"
+
+mutate "turn: the too-long resend is marked in the trace" "$U" \
+  "s|\\.retry = retry_reason,|.retry = null,|"
+
+mutate "trim: a recall id counts only for the entry this call stored" "$T" \
+  "s|            if \\(std\\.mem\\.eql\\(u8, text, raw\\) or|            if (true or|"
+
+mutate "turn: a too-long reply with nothing left to shorten stops the turn" "$U" \
+  "s|                    if \\(saved == 0\\) \\{|                    if (false) {|"
+
+mutate "compact: the too-long retry shortens harder than the normal jump" "$CP" \
+  "s|const saved = try self\\.shrink\\(arena, transcript, stasher, 0, keep\\);|const saved = try self.shrink(arena, transcript, stasher, 1 << 40, keep);|"
+
+mutate "compact: a too-long shrink lets the normal jump work again" "$CP" \
+  "s|if \\(saved > 0\\) self\\.next_at = 0;||"
+
+mutate "compact: the last steps' results stay whole" "$CP" \
+  "s|if \\(self\\.batches\\.items\\.len > keep\\) self\\.batches\\.items\\.len - keep else 0|self.batches.items.len|"
+
+mutate "compact: a shortened block is never rewritten" "$CP" \
+  "s| or p\\.state != \\.whole||"
+
+mutate "compact: a tool envelope keeps its shape" "$CP" \
+  "s|const env = envelope\\(arena, p\\.content\\);|const env: ?Envelope = null;|"
+
+mutate "compact: a result the seam already stored reuses its id" "$CP" \
+  "s|const reused = p\\.recall_id;|const reused: ?[]const u8 = null;|"
+
+mutate "compact: a structured JSON result with no text payload stays whole" "$CP" \
+  "s|if \\(env == null and isStructured\\(arena, p\\.content\\)\\) \\{|if (false) {|"
+
+mutate "compact: a result that cannot be stored stays whole" "$CP" \
+  "s|const id = reused orelse stasher\\.stash\\(arena, text\\) orelse \\{\n                    p\\.state = \\.skipped;\n                    continue;\n                \\};|const id = reused orelse stasher.stash(arena, text) orelse \"r0\";|"
+
+mutate "compact: a preview is cut on codepoint boundaries" "$CP" \
+  "s|        while \\(head_end > 0 and isContinuation\\(content\\[head_end\\]\\)\\) head_end -= 1;\n||"
+
+mutate "trim: stash is refused while recall is off" "$T" \
+  "s|        if \\(!self\\.recall_on\\) return recallReply\\(arena, \"error\", \"output recall is off\"\\);\n||"
+
+mutate "context_limit: only a 400 is read for the provider's wording" "$CL" \
+  "s|    if \\(status != 400\\) return false;\n    const needles|    const needles|"
+
+mutate "context_limit: 413 is always too long" "$CL" \
+  "s|    if \\(status == 413\\) return true;\n    if \\(status != 400\\) return false;\n    const needles|    if (status != 400) return false;\n    const needles|"
 
 mutate "logs: an access-log 5xx is an error" "$LG" \
   "s| or isServerErrorAccess\(line\)||"

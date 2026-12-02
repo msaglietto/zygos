@@ -107,6 +107,9 @@ pub const TraceEvent = union(enum) {
         provider: []const u8 = "?",
         model: []const u8 = "?",
         attempt: i64 = 0,
+        /// Why this step is sent again (`context_too_long`); absent on a
+        /// first send.
+        retry: ?[]const u8 = null,
     };
     pub const ToolCall = struct {
         turn_id: []const u8 = "",
@@ -169,11 +172,14 @@ pub fn body(arena: std.mem.Allocator, ev: TraceEvent) error{OutOfMemory}![]const
         ),
         .task_start => |t| taskBody(arena, "task_start", t),
         .task_done => |t| taskBody(arena, "task_done", t),
-        .step => |s| std.fmt.allocPrint(
-            arena,
-            "\"event\":\"step\",\"turn_id\":{f},\"step\":{d},\"provider\":{f},\"model\":{f},\"attempt\":{d}",
-            .{ json.fmt(s.turn_id, .{}), s.step, json.fmt(s.provider, .{}), json.fmt(s.model, .{}), s.attempt },
-        ),
+        .step => |s| blk: {
+            const retry = if (s.retry) |r| try std.fmt.allocPrint(arena, ",\"retry\":{f}", .{json.fmt(r, .{})}) else "";
+            break :blk std.fmt.allocPrint(
+                arena,
+                "\"event\":\"step\",\"turn_id\":{f},\"step\":{d},\"provider\":{f},\"model\":{f},\"attempt\":{d}{s}",
+                .{ json.fmt(s.turn_id, .{}), s.step, json.fmt(s.provider, .{}), json.fmt(s.model, .{}), s.attempt, retry },
+            );
+        },
         .tool_call => |tc| std.fmt.allocPrint(
             arena,
             "\"event\":\"tool_call\",\"turn_id\":{f},\"step\":{d},\"tool\":{f},\"input\":{f}",
@@ -314,6 +320,7 @@ pub fn parse(arena: std.mem.Allocator, line: []const u8) ?Parsed {
         .provider = str(obj, "provider") orelse "?",
         .model = str(obj, "model") orelse "?",
         .attempt = int(obj, "attempt"),
+        .retry = str(obj, "retry"),
     } } else if (std.mem.eql(u8, name, "tool_call")) .{ .tool_call = .{
         .turn_id = str(obj, "turn_id") orelse "",
         .step = int(obj, "step"),
@@ -471,6 +478,9 @@ test "body: every variant serializes byte-identical to the legacy emitters" {
     try expectBody(
         \\"event":"step","turn_id":"t1","step":1,"provider":"zygos::providers::glm","model":"glm-5.2","attempt":0
     , .{ .step = .{ .turn_id = "t1", .step = 1, .provider = "zygos::providers::glm", .model = "glm-5.2" } });
+    try expectBody(
+        \\"event":"step","turn_id":"t1","step":4,"provider":"p","model":"m","attempt":0,"retry":"context_too_long"
+    , .{ .step = .{ .turn_id = "t1", .step = 4, .provider = "p", .model = "m", .retry = "context_too_long" } });
     try expectBody(
         \\"event":"tool_call","turn_id":"t1","step":1,"tool":"bash","input":"{\"command\":\"ls\"}"
     , .{ .tool_call = .{ .turn_id = "t1", .step = 1, .tool = "bash", .input = "{\"command\":\"ls\"}" } });

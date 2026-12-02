@@ -208,8 +208,120 @@ Driver (fake provider + fake tool, both inproc):
   when no budget scope rides the request (the TUI token counter's source).
 - Default `max_steps` is **8** when the request omits it.
 
+## History compression and the too-long retry (5.10.0)
+
+Owner: `src/worker/turn/compact.zig` (pure: previews, the size rule, the
+rewrite), wired in `runTurn`; provider signal in `src/worker/context_limit.zig`.
+
+**Why.** Each step sends the whole transcript. Failing benchmark trials re-sent
+a median of 187k input tokens per run and the worst 1.2M; past the model's
+window the provider refuses the request.
+
+**What is compressed.** A step's tool results travel in one user message. The
+turn records each block of it as a `Part`. When `size(transcript)` (message
+bytes plus separators) is above `high_water` at the start of a step, the
+oldest *eligible* results are replaced until it is at or under `low_water`
+(or none are left). Defaults: `high_water` 400 KiB (about 100k tokens),
+`low_water` 200 KiB, `keep_steps` 3. The request may carry `history_high_water`,
+`history_low_water` (default half of the high mark, never above it) and
+`history_keep_steps`; callers leave them out and tests set small ones.
+
+Eligible: a non-error `tool_result` of 2 KiB or more, outside the results of
+the last `keep_steps` steps, whose preview is shorter than the original by
+more than a marker's worth. Everything else is not a part at all or is
+skipped: the system prompt, the first user message and any seed message,
+assistant messages and `tool_use` blocks, `is_error` results (denials,
+approval denials, tool failures, "unknown tool"), steering text, a result
+under 2 KiB, a result the output trim changed but could not give a recall id
+(recall would not return what the tool printed), `output_recall` replies (the recalled text is what the model asked
+for), and structured JSON results with no text field (`{"results":[...]}`),
+which are left whole rather than cut by byte offset. Only a result's `content` is replaced; no message or block is
+added, removed or reordered, so a call and its result stay together.
+
+**Read results.** `read_file` and every other tool are treated alike: the full
+text is in the recall store, so a shortened read is recoverable and the model
+can page it back. (rtk never compresses its Read results; Zygos has no way to
+say "this read is still needed", and a re-read costs the same as a recall.)
+
+**The preview.** First 10 and last 10 lines (each line cut at 240 bytes) with
+the marker between them; for text with 20 lines or fewer, the first and last
+1 KiB, cut on codepoint boundaries. A tool envelope (`output` / `text` /
+`content` field, as the trim seam recognises) keeps its siblings and its
+shape: the preview is the new value of that field. The text stored and
+recalled is that field's decoded text, so `output_recall` numbers real lines.
+
+**One jump, stable bytes.** Between jumps the transcript is not touched. A
+jump sets the size past which the next may happen: the high-water mark, or,
+when the jump could not reach the low-water mark (bulk the rule never touches:
+error results, the kept steps, a large resumed transcript), the size it
+stopped at plus `high - low`. So a history that stays over the mark is
+rewritten again only after it has grown by a jump's distance, not on every
+step. A
+compressed block is rebuilt once and its bytes never change again (its part
+leaves the `whole` state), so the provider's cached prefix of earlier messages
+stays byte-identical after the jump. A part that cannot be shortened (store
+refused it, preview not smaller) is marked skipped and left whole for good.
+
+**Where the full text goes (decision).** The turn is not the trim worker, so it
+does not touch the store directly: it calls the bus function
+`zygos::output::stash` (`{"content":<str>}`, reply `{"id":"r7"}` or
+`{"error":...}`) on the trim worker, which puts the text in the same store
+`output_recall` reads, under the same `r<n>` ids and the same limits (256
+entries, 32 MiB, 8 MiB per entry, per-mission reset). If the result already
+carries an id from the trim seam, that id is reused: recall then returns the
+original raw output, and nothing is stored twice, and the marker's byte count
+is that original's size. The id travels as data, not as text to be found: the
+seam reply is `{"content":..., "recall_id":"rN","recall_bytes":N}`, and the
+trim worker names an entry only when it holds exactly this call's input, so a
+result that merely quotes `output_recall id=r12` (a file, a trace) is stored
+under its own id. If the entry was evicted since, recall says so and the
+answer is to re-run the command, as for any evicted id.
+
+**Only where the model can recall.** Compression runs only when the request's
+tool table routes a tool to `zygos::output::recall`, and a result is shortened
+only if the stash succeeds (recall on in the worker, entry within the cap).
+`zygos task run` offers no `output_recall` (ADR 001) and a mission whose policy
+does not allow it has none, so their history is never shortened: a marker
+pointing at a tool the model does not have would be worse than the bytes.
+
+**Too long.** A provider that sees its endpoint refuse the request as too long
+(HTTP 413; or 400 whose body says `prompt is too long`, `request_too_large`,
+`context_length_exceeded`, `maximum context length`, `exceed context limit` or
+`context window`,
+case-insensitive; only the first 4 KiB of the decoded body are read; the clients decode gzip and
+deflate error bodies) replies with an
+ok message whose `stop_reason` is `context_too_long`
+(`context_limit.reply`), because the inproc handler contract carries only
+`Failed`. The turn, on that reply: does not count a step; shortens every
+eligible result outside the last `min(keep_steps, 3)` steps (target 0, a harder
+version of the normal jump); and, if that saved bytes, sends the same step
+again with the same router attempt. If it saved nothing (nothing eligible,
+recall not offered, or this was already the retry, whose request has nothing
+left to shorten) the turn ends `{"stop":"failed","error":"context_too_long"}`.
+So a request is retried at most once; a later, larger request gets its own
+one retry. With a router, when shortening cannot help (nothing saved, which
+also covers the second refusal of the retried request) the turn moves to the
+next ladder rung instead of stopping, as for any provider failure: that rung
+may have a larger window. Without a router it stops. The resent step's trace
+`step` event carries `"retry":"context_too_long"` (docs/specs/trace.md).
+`maximum context length` also appears in OpenAI's refusal for prompt plus
+`max_tokens` over the window; shortening may not cure that, which the single
+retry bounds.
+`checkPolicy` and the budget gate are untouched; the budget gate runs again on
+the retry like on any provisioning pass.
+
+**Tests.** `compact.zig`: preview shape and UTF-8, recall-id reuse, envelope,
+error results, last-N whole, byte stability, store refusal, small results.
+`turn.zig`: a long fake-provider turn keeps every call with its result and the
+task text, shortens in one jump at the mark, never changes a shortened block,
+recall brings the text back, no `output_recall` / recall off / error results
+leave the history whole; too long: exactly one smaller retry, a second refusal
+stops, nothing to shorten stops without a retry. `context_limit.zig`: the
+status and wording rules. The HTTP read of the error body is covered by the
+manual provider smoke only.
+
 ## Out of scope
 
-- Context compaction, session persistence — M5.
+- Summarising compaction (a model rewriting history), session persistence — M5. The byte-level history compression above involves no model.
 
 Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons.

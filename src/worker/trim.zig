@@ -89,6 +89,7 @@ pub const TrimWorker = struct {
         try self.worker.registerFunction("zygos::output::compress", self, &handler);
         try self.worker.registerFunction("zygos::output::stats", self, &statsHandler);
         try self.worker.registerFunction("zygos::output::recall", self, &recallHandler);
+        try self.worker.registerFunction("zygos::output::stash", self, &stashHandler);
         return self;
     }
 
@@ -129,7 +130,45 @@ pub const TrimWorker = struct {
 
         const out = try self.compressEnvelope(arena, raw, Call.classify(tool, function_id, command, path));
         if (raw.len > out.len) self.recordSavings(arena, raw.len - out.len);
+        // Tell the turn which stored entry this reply carries, so history
+        // compression reuses it without reading ids out of text a tool wrote.
+        if (self.sealedRecall(out, raw)) |sealed| {
+            return std.fmt.allocPrint(
+                arena,
+                "{{\"content\":{f},\"recall_id\":\"r{d}\",\"recall_bytes\":{d}}}",
+                .{ json.fmt(out, .{}), sealed.seq, sealed.bytes },
+            );
+        }
         return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(out, .{})});
+    }
+
+    const Sealed = struct { seq: u64, bytes: usize };
+
+    /// The recall entry `out` was given by this call, or null. A marker in
+    /// `out` counts only when the entry it names holds exactly this call's
+    /// input (the raw reply, or the payload of its envelope): a tool whose own
+    /// bytes quote `output_recall id=r12` does not make r12 theirs.
+    fn sealedRecall(self: *TrimWorker, out: []const u8, raw: []const u8) ?Sealed {
+        const key = "output_recall id=r";
+        if (std.mem.indexOf(u8, out, key) == null) return null;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const payload: ?[]const u8 = if (envelopePayload(arena_state.allocator(), raw)) |e| e.text else null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, out, from, key)) |at| {
+            const digits = at + key.len;
+            var end = digits;
+            while (end < out.len and std.ascii.isDigit(out[end])) end += 1;
+            from = digits;
+            if (end == digits) continue;
+            const seq = std.fmt.parseInt(u64, out[digits..end], 10) catch continue;
+            const text = self.recall.get(seq) orelse continue;
+            if (std.mem.eql(u8, text, raw) or (payload != null and std.mem.eql(u8, text, payload.?)))
+                return .{ .seq = seq, .bytes = text.len };
+        }
+        return null;
     }
 
     fn inputString(input: ?json.Value, field: []const u8) ?[]const u8 {
@@ -450,6 +489,25 @@ pub const TrimWorker = struct {
         const content = try recall_mod.render(arena, id, text, win);
         self.stats.recalled_bytes += content.len;
         return recallReply(arena, "content", content);
+    }
+
+    /// `zygos::output::stash` — the turn driver's history compression puts the
+    /// full text of an old tool result here before shortening it. Request
+    /// `{"content":<str>}`; reply `{"id":"r7"}`, or `{"error":<why>}` (recall
+    /// off, entry over the store's cap): the driver then leaves the result
+    /// whole, since a marker without a way back is worse than the bytes.
+    fn stashHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *TrimWorker = @ptrCast(@alignCast(ctx.?));
+        const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch return error.Failed;
+        if (root != .object) return error.Failed;
+        const content = strField(root.object, "content") orelse return error.Failed;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.recall_on) return recallReply(arena, "error", "output recall is off");
+        if (!recall_mod.Store.fits(content.len)) return recallReply(arena, "error", "output too large to keep");
+        const seq = (self.recall.put(self.gpa, content) catch return error.OutOfMemory) orelse
+            return recallReply(arena, "error", "output too large to keep");
+        return recallReply(arena, "id", try recall_mod.formatId(arena, seq));
     }
 
     fn recallReply(arena: std.mem.Allocator, key: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {
@@ -3409,6 +3467,35 @@ test "recall: byte_offset pages into one long line over the bus" {
     }
     try testing.expect(found);
     try testing.expect(std.mem.indexOf(u8, try recallCall(h, arena, "{\"id\":\"r1\",\"byte_offset\":-1}"), "byte_offset") != null);
+}
+
+test "seam reply names the entry it stored, and only that one" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const tw = try recallWorker(h);
+    defer tw.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Shortened: the reply carries the structured id and the stored size.
+    const long = try numberedBody(arena);
+    const req = try seamReq(testing.allocator, long, "some-tool", "test::tool", "{}");
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::output::compress", req);
+    defer res.deinit(testing.allocator);
+    const root = try json.parseFromSliceLeaky(json.Value, arena, res.ok, .{});
+    try testing.expect(std.mem.startsWith(u8, root.object.get("recall_id").?.string, "r"));
+    try testing.expectEqual(@as(i64, @intCast(long.len)), root.object.get("recall_bytes").?.integer);
+
+    // Left alone, but quoting an id of someone else's output: no id claimed.
+    const quoting = "note: output_recall id=r1 holds the long run";
+    const req2 = try seamReq(testing.allocator, quoting, "some-tool", "test::tool", "{}");
+    defer testing.allocator.free(req2);
+    const res2 = try h.caller.call("zygos::output::compress", req2);
+    defer res2.deinit(testing.allocator);
+    const root2 = try json.parseFromSliceLeaky(json.Value, arena, res2.ok, .{});
+    try testing.expect(root2.object.get("recall_id") == null);
 }
 
 test "S8.8: a find piped to head keeps its diagnostic line" {
