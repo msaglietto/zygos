@@ -194,6 +194,7 @@ zygos mission start  <brief.md> [--planning <dir>] [--resume] [--run-stamp] [--n
 zygos mission resume <brief.md> [--planning <dir>]
 zygos mission queue  [--planning <base>] [--run-stamp] <brief.md>...
 zygos mission trace  <planning-dir|events.jsonl> [--format agui|html]
+zygos mission trace  <planning-dir> --transcript <turn_id>
 zygos mission attach <planning-dir>
 zygos mission dashboard <dir>
 ```
@@ -217,6 +218,8 @@ zygos mission trace <jobs>/<trial>/agent --format html > run.html
 ```
 
 The projection is specified in `docs/specs/trace.md`, under "AG-UI projection".
+
+`events.jsonl` clips long payloads. Each role turn also keeps a full transcript in `<planning>/transcripts/<turn_id>.jsonl` (`t003-executor` is the third role turn): the system prompt, the tool list, every message the model was sent and its replies, with secrets redacted. `zygos mission trace <planning-dir> --transcript t003-executor` prints one. The role turn number is the `role_turn` of the `role_start` event. See `docs/specs/trace.md`, under "Transcripts".
 
 `attach` follows that same log from another terminal. Commands you type are appended to `control.jsonl`. A crashed run still shows its history, and the commands wait there until a resume picks them up.
 

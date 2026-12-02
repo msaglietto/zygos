@@ -1,6 +1,6 @@
 # Architecture
 
-Zygos is a single-binary agent harness in Zig 0.16. A local operator runs it. Workers register functions and triggers on one message bus. The mission CLI drives role agents (product-owner, planner, executor, verifier) over a durable `.planning/` directory until a brief reaches `done` or `failed`.
+Zygos is a single-binary agent harness in Zig 0.16. A local operator runs it. Workers register functions and triggers on one message bus. The mission CLI drives role agents (product-owner, planner, executor, verifier) over a durable `.planning/` directory until a brief reaches `done` or `failed`. The directory holds the mission state and artifacts, `events.jsonl` (the clipped event log) and `transcripts/<turn_id>.jsonl` (one full, redacted transcript per role turn).
 
 Design intent that this map does not replace: `GOAL.md` (milestone contracts and human gates), `docs/ARCHITECTURE.md` (layer sketch, Z-01/Z-02), `docs/PROTOCOL.md` (wire format; human-gated), `docs/specs/` (per-module contracts). This file is the implemented system those audits compare against.
 

@@ -20,6 +20,7 @@ const sync = @import("../kernel/sync.zig");
 const clock = @import("../kernel/clock.zig");
 const channel_mod = @import("../kernel/channel.zig");
 const trace_mod = @import("trace.zig");
+const transcript_mod = @import("transcript.zig");
 const approval_mod = @import("approval.zig");
 
 const log = std.log.scoped(.turn);
@@ -524,6 +525,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     const budget_scope = q.budget_scope;
     const budget_fn = q.budget_fn;
     const trace_path = q.trace_path;
+    var tx: transcript_mod.Writer = .{ .path = q.transcript_path };
     const routes = q.routes;
     const tools_json = q.tools_json;
     var transcript = q.transcript;
@@ -563,6 +565,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     var steps: usize = 0;
     var attempt: usize = 0; // provider failures so far (U3 escalation ladder)
     var stop: []const u8 = "end_turn";
+    try tx.start(arena, turn_id orelse (if (tx.path) |p| transcript_mod.idFromPath(p) else ""), model, system, tools_json, max_steps, transcript.items);
 
     turn: while (true) {
         std.debug.assert(state == .provisioning);
@@ -601,7 +604,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         // cached prefix stays valid.
         if (compress_history) {
             const saved = try history.maybeShrink(arena, &transcript, stasher, cfg);
-            if (saved > 0) log.info("turn {s}: history compressed, {d} bytes saved", .{ turn_id orelse "?", saved });
+            if (saved > 0) {
+                log.info("turn {s}: history compressed, {d} bytes saved", .{ turn_id orelse "?", saved });
+                try tx.compressed(arena, steps + 1, saved, "high_water");
+            }
         }
 
         // U3 routing: resolve this step's provider; without a router the
@@ -620,6 +626,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     .steps = @intCast(steps),
                     .err = "route_exhausted",
                 } });
+                try tx.end(arena, "failed", steps, "route_exhausted");
                 return try std.fmt.allocPrint(
                     arena,
                     "{{\"stop\":\"failed\",\"steps\":{d},\"error\":\"route_exhausted\"}}",
@@ -666,6 +673,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             .attempt = @intCast(attempt),
             .retry = retry_reason,
         } });
+        try tx.step(arena, steps + 1, step_provider, step_model, attempt, retry_reason);
         retry_reason = null;
         state = try Fsm.apply(state, .provider_started); // → streaming
         const drain_thread = std.Thread.spawn(.{}, DeltaLog.drain, .{ &deltas, self.gpa, &receiver }) catch
@@ -684,16 +692,16 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
 
         switch (res) {
             .err => |code| {
+                defer self.gpa.free(code);
                 // With a router, a failed provider escalates to the next
                 // ladder attempt instead of failing the turn; the failed
                 // call does not count as a step.
                 if (router_fn != null) {
-                    self.gpa.free(code);
+                    try tx.failure(arena, steps + 1, code);
                     attempt += 1;
                     state = try Fsm.apply(state, .provider_retry); // → provisioning
                     continue :turn;
                 }
-                defer self.gpa.free(code);
                 state = try Fsm.apply(state, .provider_error); // → failed
                 try trace_mod.emit(arena, trace_path, .{ .turn_end = .{
                     .turn_id = turn_id orelse "",
@@ -701,6 +709,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     .steps = @intCast(steps),
                     .err = code,
                 } });
+                try tx.end(arena, "failed", steps, code);
                 return try std.fmt.allocPrint(
                     arena,
                     "{{\"stop\":\"failed\",\"steps\":{d},\"error\":{f}}}",
@@ -736,6 +745,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         // Shortening cannot help (or already did): with a
                         // router the next rung may have a larger window.
                         if (router_fn != null) {
+                            try tx.failure(arena, steps + 1, context_limit.stop_reason);
                             attempt += 1;
                             state = try Fsm.apply(state, .provider_retry); // → provisioning
                             continue :turn;
@@ -747,12 +757,14 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             .steps = @intCast(steps),
                             .err = context_limit.stop_reason,
                         } });
+                        try tx.end(arena, "failed", steps, "context_too_long");
                         return try std.fmt.allocPrint(
                             arena,
                             "{{\"stop\":\"failed\",\"steps\":{d},\"error\":\"context_too_long\"}}",
                             .{steps},
                         );
                     }
+                    try tx.compressed(arena, steps + 1, saved, "context_too_long");
                     retry_reason = context_limit.stop_reason;
                     state = try Fsm.apply(state, .provider_retry); // → provisioning
                     continue :turn;
@@ -784,7 +796,9 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     // and leaves the note unsent.
                     const more_steps = steps < max_steps;
                     if (cutoffs < max_cutoffs and more_steps) {
-                        try continueAfterCutoff(arena, &transcript, &history, content, intField(msg.object, "dropped_tool_calls"));
+                        try tx.cutOffReply(arena, steps, content, intField(msg.object, "dropped_tool_calls"));
+                        const note = try continueAfterCutoff(arena, &transcript, &history, content, intField(msg.object, "dropped_tool_calls"));
+                        try tx.note(arena, steps, note);
                         retry_reason = "cut_off";
                         state = try Fsm.apply(state, .provider_retry); // → provisioning
                         continue :turn;
@@ -799,6 +813,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     "{{\"role\":\"assistant\",\"content\":{s}}}",
                     .{try rawJson(arena, content)},
                 ));
+                try tx.message(arena, steps, stop_reason, transcript.items[transcript.items.len - 1]);
 
                 const terminal_stop = std.mem.eql(u8, stop_reason, "end_turn") or
                     std.mem.eql(u8, stop_reason, "max_tokens") or
@@ -811,6 +826,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         .steps = @intCast(steps),
                         .err = "unknown_provider_stop",
                     } });
+                    try tx.end(arena, "failed", steps, "unknown_provider_stop");
                     return try std.fmt.allocPrint(
                         arena,
                         "{{\"stop\":\"failed\",\"steps\":{d},\"error\":\"unknown_provider_stop\"}}",
@@ -939,6 +955,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     state = try Fsm.apply(state, .tools_done); // → provisioning
                 }
                 try transcript.append(arena, try compact_mod.message(arena, results.list.items));
+                try tx.results(arena, steps, transcript.items[transcript.items.len - 1], results.list.items);
                 try history.add(arena, transcript.items.len - 1, results.list.items);
             },
         }
@@ -950,6 +967,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         .stop = stop,
         .steps = @intCast(steps),
     } });
+    try tx.end(arena, stop, steps, null);
     deltas.mutex.lock();
     const delta_text = deltas.buf.items;
     deltas.mutex.unlock();
@@ -1010,14 +1028,15 @@ fn invalidArgsText(arena: std.mem.Allocator, tool_name: []const u8, why: []const
 /// assembler removed before the turn saw the reply. The note joins the last
 /// user message instead of following it when that is where the transcript
 /// stands (a cut reply that kept nothing), so roles always alternate: some
-/// OpenAI-compatible servers refuse two user messages in a row.
+/// OpenAI-compatible servers refuse two user messages in a row. Returns the
+/// note's text.
 fn continueAfterCutoff(
     arena: std.mem.Allocator,
     transcript: *std.ArrayList([]const u8),
     history: *compact_mod.History,
     content: json.Value,
     already_dropped: i64,
-) error{OutOfMemory}!void {
+) error{OutOfMemory}![]const u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     var dropped: usize = if (already_dropped > 0) @intCast(already_dropped) else 0;
     if (content == .array) for (content.array.items) |block| {
@@ -1054,7 +1073,7 @@ fn continueAfterCutoff(
         if (!std.mem.eql(u8, role, "user")) break :merge;
         if (try history.appendText(arena, last, note_block)) |rendered| {
             transcript.items[last] = rendered;
-            return;
+            return note;
         }
         const old = msg.object.get("content") orelse break :merge;
         var blocks: std.ArrayList([]const u8) = .empty;
@@ -1069,13 +1088,14 @@ fn continueAfterCutoff(
             "{{\"role\":\"user\",\"content\":[{s}]}}",
             .{try joinComma(arena, blocks.items)},
         );
-        return;
+        return note;
     }
     try transcript.append(arena, try std.fmt.allocPrint(
         arena,
         "{{\"role\":\"user\",\"content\":{f}}}",
         .{json.fmt(note, .{})},
     ));
+    return note;
 }
 
 /// One `provider_retry` trace event per entry of the reply's `retries` array
@@ -3476,4 +3496,359 @@ test "bad tool arguments: the trace shows the call before its error result" {
     const result_at = std.mem.indexOf(u8, text, "\"event\":\"tool_result\"") orelse return error.NoToolResult;
     try testing.expect(call_at < result_at);
     try testing.expect(std.mem.indexOf(u8, text, "not valid JSON") != null);
+}
+
+// -- Transcripts (docs/specs/trace.md "Transcripts") --------------------------
+
+/// A tmp dir's absolute path, and the transcript file inside it.
+fn transcriptFixture(tmp: *std.testing.TmpDir, dir_buf: []u8, file_buf: []u8) !struct { dir: []const u8, file: []const u8 } {
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = std.mem.span(realpath(rel, &real_buf) orelse return error.RealpathFailed);
+    const dir = try std.fmt.bufPrint(dir_buf, "{s}", .{real});
+    return .{ .dir = dir, .file = try std.fmt.bufPrint(file_buf, "{s}/transcripts/t-1.jsonl", .{dir}) };
+}
+
+/// A turn request with `transcript_path` and the given system prompt.
+fn transcriptRequest(arena: std.mem.Allocator, file: []const u8, system: []const u8, tools_json: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena,
+        \\{{"model":"fake-1","system":{f},"max_steps":6,"turn_id":"t-1","transcript_path":{f},
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{{"role":"user","content":"go"}}],"tools":{s}}}
+    , .{ json.fmt(system, .{}), json.fmt(file, .{}), tools_json });
+}
+
+/// The `message` objects of a transcript's `message` lines, as raw JSON.
+fn transcriptMessages(arena: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    while (lines.next()) |line| {
+        const v = try json.parseFromSliceLeaky(json.Value, arena, line, .{});
+        const kind = strField(v.object, "kind") orelse return error.NoKind;
+        if (!std.mem.eql(u8, kind, "message")) continue;
+        try out.append(arena, try rawJson(arena, v.object.get("message").?));
+    }
+    return out.items;
+}
+
+test "transcript: a turn's file holds every message the provider was sent, in order" {
+    var h = try Harness.init(testing.allocator, &.{ tool_use_msg, end_turn_msg });
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try h.runTurnCall(try transcriptRequest(arena, fx.file, "you are a test", "[{\"name\":\"runner\",\"function_id\":\"test::tool::run\"}]"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    const sent = try json.parseFromSliceLeaky(json.Value, arena, h.provider.last_request.?, .{});
+    const sent_msgs = sent.object.get("messages").?.array.items;
+    const logged = try transcriptMessages(arena, text);
+    // The last request carried [user, assistant, user]; the log adds the reply it got back.
+    try testing.expectEqual(sent_msgs.len + 1, logged.len);
+    for (sent_msgs, 0..) |m, i| try testing.expectEqualStrings(try rawJson(arena, m), logged[i]);
+    try testing.expect(std.mem.indexOf(u8, logged[logged.len - 1], "\"text\":\"done\"") != null);
+    // The system prompt and the tool list are on the first line.
+    const first = text[0..std.mem.indexOfScalar(u8, text, '\n').?];
+    try testing.expect(std.mem.indexOf(u8, first, "\"system\":\"you are a test\"") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "\"function_id\":\"test::tool::run\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\",\"stop\":\"end_turn\"") != null);
+}
+
+fn leakyTool(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    return arena.dupe(u8, "{\"output\":\"env: OPENAI_API_KEY=planted-tool-secret-9876\\nauth: Bearer abcdefghijklmnop123456\\nfine line\"}");
+}
+
+test "transcript: a planted key in the system prompt or a tool result never reaches the file" {
+    var h = try Harness.init(testing.allocator, &.{ tool_use_msg, end_turn_msg });
+    defer h.deinit();
+    const leaky = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "leaky");
+    defer leaky.stop();
+    try leaky.registerFunction("test::tool::leak", null, &leakyTool);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try h.runTurnCall(try transcriptRequest(
+        arena,
+        fx.file,
+        "use key sk-abcdefghijklmnopqrstuvwxyz0123 for the API",
+        "[{\"name\":\"runner\",\"function_id\":\"test::tool::leak\"}]",
+    ));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "sk-abcdefghijklmnopqrstuvwxyz0123") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "planted-tool-secret-9876") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "abcdefghijklmnop123456") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "[REDACTED]") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fine line") != null);
+    _ = try transcriptMessages(arena, text); // every line is still valid JSON
+}
+
+test "transcript: history compression leaves each message as first sent, and says when it jumped" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = try std.mem.concat(arena, u8, &.{
+        compress_request_head,
+        " \"transcript_path\":",
+        try std.fmt.allocPrint(arena, "{f}", .{json.fmt(fx.file, .{})}),
+        ",\"history_high_water\":9000,\"history_low_water\":5000,\"history_keep_steps\":2,",
+        bash_and_recall_tools,
+        "}",
+    });
+
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    // The last request shows the oldest result shortened; the file does not.
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[6], "older output removed") != null);
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"compressed\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"reason\":\"high_water\"") != null);
+    // Seed + six (assistant, results) pairs + the closing reply.
+    try testing.expectEqual(@as(usize, 1 + 12 + 1), (try transcriptMessages(arena, text)).len);
+}
+
+test "transcript: a cut-off reply is kept as received, with the note the model was sent" {
+    var h = try Harness.init(testing.allocator, &.{ cut_tool_msg, end_turn_msg });
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try h.runTurnCall(try transcriptRequest(arena, fx.file, "s", "[{\"name\":\"runner\",\"function_id\":\"test::tool::run\"}]"));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"reply\",\"step\":1,\"stop_reason\":\"max_tokens\",\"dropped_tool_calls\":1,\"content\":[{\"type\":\"text\",\"text\":\"writing the file\"}]") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"note\",\"step\":1,\"text\":\"Your last reply was cut off at the output limit, so the tool call in it was not run.") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"retry\":\"cut_off\"") != null);
+}
+
+test "transcript: a result the trim seam shortened names the id its full text is under" {
+    const bash_use =
+        \\{"stop_reason":"tool_use","content":[
+        \\ {"type":"tool_use","id":"toolu_b","name":"bash","input":{"command":"some-unknown-tool"}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ bash_use, end_turn_msg });
+    defer h.deinit();
+    const bash = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "big-bash");
+    defer bash.stop();
+    try bash.registerFunction("zygos::tools::bash", null, &bigBash);
+    const trim_worker = try trim_mod.TrimWorker.start(testing.allocator, &h.actor, &h.registry, .{
+        .max_bytes = 200,
+        .max_lines = 10,
+        .head_lines = 3,
+        .tail_lines = 2,
+    }, null);
+    defer trim_worker.stop();
+    trim_worker.enableRecall();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try h.runTurnCall(try transcriptRequest(
+        arena,
+        fx.file,
+        "s",
+        "[{\"name\":\"bash\",\"function_id\":\"zygos::tools::bash\"},{\"name\":\"output_recall\",\"function_id\":\"zygos::output::recall\"}]",
+    ));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    // What the model saw is in the file, and so is the way to the rest.
+    try testing.expect(std.mem.indexOf(u8, text, "output_recall id=r1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "out-line-20 with") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"recalls\":[{\"tool_use_id\":\"toolu_b\",\"recall_id\":\"r1\",\"full_bytes\":") != null);
+}
+
+test "transcript: a too-long refusal's harder shortening is written, and a failed turn still ends the file" {
+    const script = [_][]const u8{ toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), too_long_msg, too_long_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = try std.mem.concat(arena, u8, &.{
+        compress_request_head,
+        " \"transcript_path\":",
+        try std.fmt.allocPrint(arena, "{f}", .{json.fmt(fx.file, .{})}),
+        ",\"history_keep_steps\":1,",
+        bash_and_recall_tools,
+        "}",
+    });
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("failed", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"reason\":\"context_too_long\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\",\"stop\":\"failed\",\"steps\":4,\"error\":\"context_too_long\"") != null);
+}
+
+const quoted_tool_msg =
+    \\{"stop_reason":"tool_use","content":[
+    \\ {"type":"tool_use","id":"toolu_q","name":"runner","input":{"api_key":"inputsecretvalue99","command":"export DB_PASSWORD=\"cmdquoted123456\""}}]}
+;
+
+fn quotedLeak(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    return arena.dupe(u8,
+        \\{"output":"API_KEY=\"abcdefgh12345678\"\n{\"password\": \"hunter2hunter2xx\"}\nTOKEN='single-quoted-1'\nfine line"}
+    );
+}
+
+test "transcript: quoted secrets in a tool result, a tool call and the system prompt never reach the file" {
+    var h = try Harness.init(testing.allocator, &.{ quoted_tool_msg, end_turn_msg });
+    defer h.deinit();
+    const leaky = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "quoted-leaky");
+    defer leaky.stop();
+    try leaky.registerFunction("test::tool::leak", null, &quotedLeak);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try h.runTurnCall(try transcriptRequest(
+        arena,
+        fx.file,
+        "login with PASSWORD=\"systemsecret1234\" please",
+        "[{\"name\":\"runner\",\"function_id\":\"test::tool::leak\"}]",
+    ));
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    for ([_][]const u8{ "abcdefgh12345678", "hunter2hunter2xx", "single-quoted-1", "inputsecretvalue99", "cmdquoted123456", "systemsecret1234" }) |secret| {
+        try testing.expect(std.mem.indexOf(u8, text, secret) == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, text, "fine line") != null);
+    _ = try transcriptMessages(arena, text);
+}
+
+test "transcript: a provider error that moved the turn to the next rung leaves a line" {
+    var h = try Harness.init(testing.allocator, &.{end_turn_msg});
+    defer h.deinit();
+    const rw = try startRouter(h,
+        \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
+        \\    .{ .provider_function = "zygos::provider::missing::messages", .model = "ghost" },
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "fallback-model" },
+        \\} } } }
+    );
+    defer rw.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = try std.mem.concat(arena, u8, &.{
+        "{\"transcript_path\":",
+        try std.fmt.allocPrint(arena, "{f}", .{json.fmt(fx.file, .{})}),
+        ",",
+        routed_request[1..],
+    });
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    const err_at = std.mem.indexOf(u8, text, "\"kind\":\"error\",\"step\":1") orelse return error.NoErrorLine;
+    const next_at = std.mem.indexOf(u8, text, "\"attempt\":1") orelse return error.NoSecondRung;
+    try testing.expect(err_at < next_at);
+}
+
+test "transcript: a too-long refusal nothing can shorten, moved to the next rung, leaves a line" {
+    var h = try Harness.init(testing.allocator, &.{ too_long_msg, end_turn_msg });
+    defer h.deinit();
+    const rw = try startRouter(h,
+        \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "small-window" },
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "large-window" },
+        \\} } } }
+    );
+    defer rw.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fx = try transcriptFixture(&tmp, &dir_buf, &file_buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = try std.mem.concat(arena, u8, &.{
+        "{\"transcript_path\":",
+        try std.fmt.allocPrint(arena, "{f}", .{json.fmt(fx.file, .{})}),
+        ",",
+        routed_request[1..],
+    });
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+
+    const text = trace_mod.readFile(testing.allocator, fx.file) orelse return error.NoTranscript;
+    defer testing.allocator.free(text);
+    const err_at = std.mem.indexOf(u8, text, "\"kind\":\"error\",\"step\":1,\"error\":\"context_too_long\"") orelse return error.NoErrorLine;
+    const next_at = std.mem.indexOf(u8, text, "\"model\":\"large-window\"") orelse return error.NoSecondRung;
+    try testing.expect(err_at < next_at);
 }

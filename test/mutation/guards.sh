@@ -429,7 +429,7 @@ mutate "compact: a jump that cannot reach the low mark waits before the next one
   "s|if \\(size\\(transcript\\.items\\) <= \\@max\\(cfg\\.high_water, self\\.next_at\\)\\)|if (size(transcript.items) <= cfg.high_water)|"
 
 mutate "turn: a too-long refusal that shortening cannot cure tries the next router rung" "$U" \
-  "s|                        if \\(router_fn != null\\) \\{\n                            attempt \\+= 1;|                        if (false) {\n                            attempt += 1;|"
+  "s|                        if \\(router_fn != null\\) \\{\n(                            try tx\\.failure[^\n]*\n)                            attempt \\+= 1;|                        if (false) {\n\$1                            attempt += 1;|"
 
 mutate "turn: the too-long resend is marked in the trace" "$U" \
   "s|\\.retry = retry_reason,|.retry = null,|"
@@ -732,6 +732,113 @@ mutate "gh: a fence behind a blockquote marker is still a fence" "src/worker/fil
 
 mutate "dispatch: gh pr diff --patch is not filtered" "$D" \
   "s|\x22name-only\x22, \x22color\x22, \x22patch\x22|\x22name-only\x22, \x22color\x22|"
+
+X=src/worker/transcript.zig
+
+mutate "transcript: every string of a line is redacted on its decoded text" "$X" \
+  "s#const clean = try agui\\.redact\\(arena, text\\);#const clean = text;#"
+
+mutate "transcript: a string holding JSON is redacted level by level" "$X" \
+  "s#(if \\(try redactValue\\(arena, &inner, depth \\+ 1\\)\\)) text = try jsonx\\.rawJson\\(arena, inner\\);#\$1 text = s;#"
+
+mutate "transcript: a secret-named field loses its value whole" "$X" \
+  "s#if \\(e\\.value_ptr\\.\\* == \\.string and secretKey#if (false and e.value_ptr.* == .string and secretKey#"
+
+mutate "transcript: the size cap counts what an earlier run wrote" "$X" \
+  "s#self\\.written = fileSize\\(path\\);#self.written = 0;#"
+
+mutate "transcript: a subtree past the depth limit is replaced, siblings still redacted" "$X" \
+  "s#v\\.\\* = \\.\\{ \\.string = too_deep \\};#v.* = .null;#"
+
+mutate "transcript: a suffixed key never overwrites an existing key" "$X" \
+  "s#if \\(!out\\.contains\\(key\\)\\) break;#break;#"
+
+mutate "transcript: a directory named like an events file is the planning folder" "$X" \
+  "s# or isDirectory\\(trimmed\\)##"
+
+mutate "transcript: a non-UTF-8 output written as byte numbers is redacted" "$X" \
+  "s#if \\(try redactBytes\\(arena, arr\\.items, depth\\)\\) \\|clean\\|#if (\\@as(?[]const u8, null)) |clean|#"
+
+mutate "transcript: a resumed writer on a full file writes no second marker" "$X" \
+  "s#            if \\(self\\.written >= self\\.cap\\) self\\.truncated = true;\n##"
+
+mutate "transcript: a cut-off reply nested past the depth limit is not serialized" "$X" \
+  "s#if \\(nestsWithin\\(content, 0\\)\\)#if (true)#"
+
+mutate "transcript: a secret used as an object key is redacted" "$X" \
+  "s#if \\(try redactString\\(arena, e\\.key_ptr\\.\\*, depth \\+ 1\\)\\) \\|_\\| key_changed = true;#if (try redactString(arena, e.key_ptr.*, depth + 1)) |_| key_changed = false;#"
+
+mutate "transcript: the file is private to the operator" "$X" \
+  "s#\@as\\(c\\.mode_t, 0o600\\)#\@as(c.mode_t, 0o644)#"
+
+mutate "transcript: the folder exists before the first line, whatever it is" "$X" \
+  "s#            makeDir\\(path\\);\n            self\\.written#            self.written#"
+
+mutate "transcript: a directory is not a transcript" "$X" \
+  "s#    if \\(!fdstat\\.isRegular\\(mode\\)\\) return error\\.NotAFile;\n#    _ = mode;\n#"
+
+mutate "transcript: a long step id is cut to a readable file name" "$X" \
+  "s#step_id\\[0\\.\\.\@min\\(step_id\\.len, max_id_bytes -\\| prefix\\.len\\)\\]#step_id#"
+
+mutate "turn: a provider error that moved to the next rung is written" "$U" \
+  "s#                    try tx\\.failure\\(arena, steps \\+ 1, code\\);\n##"
+
+mutate "turn: a too-long refusal that moved to the next rung is written" "$U" \
+  "s#                            try tx\\.failure\\(arena, steps \\+ 1, context_limit\\.stop_reason\\);\n##"
+
+mutate "transcript: a line past the size cap is dropped" "$X" \
+  "s#if \\(!closing and self\\.written \\+ line\\.len > self\\.cap\\) \\{#if (false) {#"
+
+mutate "transcript: after the cap only the end line is written" "$X" \
+  "s#if \\(self\\.truncated and !closing\\) return;#if (self.truncated and false) return;#"
+
+mutate "transcript: a turn id cannot climb out of the folder" "$X" \
+  "s#return std\\.mem\\.indexOf\\(u8, id, \"\\.\\.\"\\) == null;#return true;#"
+
+mutate "transcript: a leading dot is not a turn id" "$X" \
+  "s# or id\\[0\\] == '\\.'##"
+
+mutate "transcript: the printed text has terminal controls removed" "$X" \
+  "s#try scrub\\.appendScrubbed\\(gpa, &out, raw\\);#try out.appendSlice(gpa, raw);#"
+
+mutate "transcript: a result names the recall id of its full text" "$X" \
+  "s#const id = p\\.recall_id orelse continue;#const id: []const u8 = if (p.recall_id) |_| \\\"\\\" else continue;#"
+
+mutate "turn: the transcript starts with the system prompt, tools and seed messages" "$U" \
+  "s#    try tx\\.start\\([^\n]*\n##"
+
+mutate "turn: the model's reply is written to the transcript" "$U" \
+  "s#                try tx\\.message\\(arena, steps, stop_reason[^\n]*\n##"
+
+mutate "turn: the tool results are written to the transcript" "$U" \
+  "s#                try tx\\.results\\([^\n]*\n##"
+
+mutate "turn: a history compression jump is written to the transcript" "$U" \
+  "s#                try tx\\.compressed\\(arena, steps \\+ 1, saved, \"high_water\"\\);\n##"
+
+mutate "turn: a cut-off reply and its note are written to the transcript" "$U" \
+  "s#                        try tx\\.cutOffReply\\([^\n]*\n##"
+
+mutate "turn: the cut-off note is written to the transcript" "$U" \
+  "s#                        try tx\\.note\\(arena, steps, note\\);#                        _ = note;#"
+
+mutate "turn: a too-long shortening is written to the transcript" "$U" \
+  "s#                    try tx\\.compressed\\(arena, steps \\+ 1, saved, \"context_too_long\"\\);\n##"
+
+mutate "turn: a failed turn still ends the transcript" "$U" \
+  "s#                        try tx\\.end\\(arena, \"failed\", steps, \"context_too_long\"\\);\n##"
+
+mutate "turn: the transcript ends with an end line" "$U" \
+  "s#    try tx\\.end\\(arena, stop, steps, null\\);\n##"
+
+mutate "mission: a role turn is given a transcript path" "src/worker/mission.zig" \
+  "s#\\.transcript_path = if \\(cfg\\.trace_path != null\\) try#.transcript_path = if (false) try#"
+
+mutate "mission_boot: --transcript and --format together are usage" "src/worker/mission_boot.zig" \
+  "s#    if \\(out\\.transcript != null and format_set\\) return error\\.Usage;\n##"
+
+mutate "mission_boot: --transcript belongs to trace only" "src/worker/mission_boot.zig" \
+  "s#if \\(out\\.verb != \\.trace or i >= argv\\.len\\) return error\\.Usage;\n            out\\.transcript#if (i >= argv.len) return error.Usage;\n            out.transcript#"
 
 if [ "$fail" -ne 0 ]; then
   echo

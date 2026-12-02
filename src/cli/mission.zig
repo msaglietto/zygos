@@ -33,7 +33,7 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     while (args.next()) |a| argv.append(gpa, a) catch return oom();
     const parsed = zygos.mission_boot.parseArgs(argv.items) catch return usage();
-    if (parsed.verb == .trace) return runTrace(gpa, parsed.brief_path, parsed.format);
+    if (parsed.verb == .trace) return runTrace(gpa, parsed.brief_path, parsed.format, parsed.transcript);
     if (parsed.verb == .attach) return runAttach(gpa, parsed.brief_path);
     if (parsed.verb == .dashboard) return runDashboard(gpa, parsed.brief_path);
     const queue_mode = parsed.verb == .queue;
@@ -634,7 +634,7 @@ fn usage() u8 {
     eprint(
         "usage: zygos mission start|resume <brief.md> [--planning <dir>] [--resume] [--run-stamp] [--no-tui]\n" ++
             "       zygos mission queue [--planning <base>] [--run-stamp] <brief.md>...\n" ++
-            "       zygos mission trace <planning-dir|events.jsonl|trial-agent-dir> [--format text|agui|html]\n" ++
+            "       zygos mission trace <planning-dir|events.jsonl|trial-agent-dir> [--format text|agui|html | --transcript <turn_id>]\n" ++
             "       zygos mission attach <planning-dir>\n" ++
             "       zygos mission dashboard <dir>\n",
         .{},
@@ -774,11 +774,28 @@ fn runAttach(gpa: std.mem.Allocator, target: []const u8) u8 {
 /// `zygos mission trace <planning-dir|events.jsonl|trial-agent-dir>
 /// [--format text|agui|html]` — render the run's event log to stdout as a
 /// human view, AG-UI JSONL, or a self-contained HTML viewer. Read-only;
-/// exits 2 when there is no trace.
-fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_boot.TraceFormat) u8 {
+/// exits 2 when there is no trace. With `--transcript <turn_id>` it prints
+/// that turn's `transcripts/<turn_id>.jsonl` instead, control bytes scrubbed;
+/// exits 2 for an unknown or malformed id.
+fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_boot.TraceFormat, transcript: ?[]const u8) u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (transcript) |id| {
+        // No events.jsonl needed: a planning folder holds the transcripts.
+        const dir = zygos.transcript.planningDirOf(target);
+        const body = zygos.transcript.readScrubbed(arena, dir, id) catch |err| {
+            switch (err) {
+                error.OutOfMemory => return oom(),
+                error.NotAFile => eprint("mission: transcript \"{s}\" in {s}/{s} is not a file\n", .{ id, dir, zygos.transcript.dir_name }),
+                error.BadId => eprint("mission: bad turn id \"{s}\" (letters, digits, '_', '-' and '.' only)\n", .{id}),
+                error.NotFound => eprint("mission: no transcript \"{s}\" in {s}/{s} (turn ids look like t003-executor)\n", .{ id, dir, zygos.transcript.dir_name }),
+            }
+            return 2;
+        };
+        writeStdout(body);
+        return 0;
+    }
     // Planning root first: fopen("r") on a directory succeeds with an empty
     // read on macOS, so trying the bare target first would render nothing.
     const target_dir = std.mem.trimEnd(u8, target, "/");
