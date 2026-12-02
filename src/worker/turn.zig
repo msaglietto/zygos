@@ -796,7 +796,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     // and leaves the note unsent.
                     const more_steps = steps < max_steps;
                     if (cutoffs < max_cutoffs and more_steps) {
-                        try tx.cutOffReply(arena, steps, try rawJson(arena, content), intField(msg.object, "dropped_tool_calls"));
+                        try tx.cutOffReply(arena, steps, content, intField(msg.object, "dropped_tool_calls"));
                         const note = try continueAfterCutoff(arena, &transcript, &history, content, intField(msg.object, "dropped_tool_calls"));
                         try tx.note(arena, steps, note);
                         retry_reason = "cut_off";

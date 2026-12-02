@@ -210,8 +210,9 @@ first reply?").
   are seen as quotes. Nesting is followed 64 levels (a string holding JSON
   counts as one); beyond that the text is scrubbed flat. Tool output that is
   not UTF-8 reaches the line as an array of byte numbers; such an array is
-  decoded, scrubbed, and written back as a string with the bad bytes
-  replaced by U+FFFD. A string field whose key names a secret (`api_key`,
+  decoded and scrubbed, and when the scrub changed something written back
+  as a string with the bad bytes replaced by U+FFFD (otherwise it stays as
+  byte numbers). An object key is scrubbed too. A string field whose key names a secret (`api_key`,
   `password`, ...) is replaced whole. A line with nothing to hide is written
   byte for byte. The scrub is best effort: it does not know a secret that
   has no key-like name or prefix. The system prompt and tool-call inputs are
@@ -220,7 +221,7 @@ first reply?").
   opens a file a resumed turn already wrote counts those bytes, and one that
   opens a file already at the cap writes nothing but the `end` line. The line
   that would cross the cap is dropped, one `truncated` line is written in its
-  place (it counts toward the size), and from then on only the `end` line is
+  place, and from then on only the `end` line is
   written. No other limit.
 - **Reading.** `zygos mission trace <planning-dir> --transcript <turn_id>`
   prints the file with terminal controls removed (see `mission-cli.md`).

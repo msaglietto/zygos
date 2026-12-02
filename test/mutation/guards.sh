@@ -739,7 +739,7 @@ mutate "transcript: every string of a line is redacted on its decoded text" "$X"
   "s#const clean = try agui\\.redact\\(arena, text\\);#const clean = text;#"
 
 mutate "transcript: a string holding JSON is redacted level by level" "$X" \
-  "s#if \\(try redactValue\\(arena, &inner\\)\\) text = try jsonx\\.rawJson\\(arena, inner\\);#_ = \\&inner;#"
+  "s#if \\(changed\\) text = try jsonx\\.rawJson\\(arena, inner\\);#if (changed) text = s;#"
 
 mutate "transcript: a secret-named field loses its value whole" "$X" \
   "s#if \\(e\\.value_ptr\\.\\* == \\.string and secretKey#if (false and e.value_ptr.* == .string and secretKey#"
@@ -756,8 +756,11 @@ mutate "transcript: a non-UTF-8 output written as byte numbers is redacted" "$X"
 mutate "transcript: a resumed writer on a full file writes no second marker" "$X" \
   "s#            if \\(self\\.written >= self\\.cap\\) self\\.truncated = true;\n##"
 
-mutate "transcript: the truncated marker counts toward the size" "$X" \
-  "s#            self\\.written \\+= marker\\.len;\n##"
+mutate "transcript: a cut-off reply nested past the depth limit is not serialized" "$X" \
+  "s#if \\(nestsWithin\\(content, 0\\)\\)#if (true)#"
+
+mutate "transcript: a secret used as an object key is redacted" "$X" \
+  "s#if \\(try redactString\\(arena, e\\.key_ptr\\.\\*, depth \\+ 1\\)\\) \\|_\\| key_changed = true;#if (try redactString(arena, e.key_ptr.*, depth + 1)) |_| key_changed = false;#"
 
 mutate "transcript: the file is private to the operator" "$X" \
   "s#\@as\\(c\\.mode_t, 0o600\\)#\@as(c.mode_t, 0o644)#"
@@ -766,7 +769,7 @@ mutate "transcript: the folder exists before the first line, whatever it is" "$X
   "s#            makeDir\\(path\\);\n            self\\.written#            self.written#"
 
 mutate "transcript: a directory is not a transcript" "$X" \
-  "s#    if \\(!fdstat\\.isRegular\\(mode\\)\\) return error\\.NotAFile;\n##"
+  "s#    if \\(!fdstat\\.isRegular\\(mode\\)\\) return error\\.NotAFile;\n#    _ = mode;\n#"
 
 mutate "transcript: a long step id is cut to a readable file name" "$X" \
   "s#step_id\\[0\\.\\.\@min\\(step_id\\.len, max_id_bytes -\\| prefix\\.len\\)\\]#step_id#"
@@ -811,7 +814,7 @@ mutate "turn: a cut-off reply and its note are written to the transcript" "$U" \
   "s#                        try tx\\.cutOffReply\\([^\n]*\n##"
 
 mutate "turn: the cut-off note is written to the transcript" "$U" \
-  "s#                        try tx\\.note\\([^\n]*\n##"
+  "s#                        try tx\\.note\\(arena, steps, note\\);#                        _ = note;#"
 
 mutate "turn: a too-long shortening is written to the transcript" "$U" \
   "s#                    try tx\\.compressed\\(arena, steps \\+ 1, saved, \"context_too_long\"\\);\n##"
@@ -823,7 +826,7 @@ mutate "turn: the transcript ends with an end line" "$U" \
   "s#    try tx\\.end\\(arena, stop, steps, null\\);\n##"
 
 mutate "mission: a role turn is given a transcript path" "src/worker/mission.zig" \
-  "s#\\.transcript_path = if \\(cfg\\.trace_path != null\\) try#.transcript_path = if (\\@as(?[]const u8, null)) try#"
+  "s#\\.transcript_path = if \\(cfg\\.trace_path != null\\) try#.transcript_path = if (false) try#"
 
 mutate "mission_boot: --transcript and --format together are usage" "src/worker/mission_boot.zig" \
   "s#    if \\(out\\.transcript != null and format_set\\) return error\\.Usage;\n##"

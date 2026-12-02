@@ -404,8 +404,8 @@ history compression rewrites it), the system prompt and tool list, the reply
 of a cut-off step, the cut-off note, compression jumps, and a closing `end`
 line. The format, redaction and size cap are in `trace.md`, "Transcripts".
 Fail-open, and a request without the field writes nothing. The mission driver
-sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` beside
-`events.jsonl`; `zygos task run` does not set it.
+sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` in the
+planning root; `zygos task run` does not set it.
 
 ## Out of scope
 
