@@ -413,6 +413,9 @@ CL=src/worker/context_limit.zig
 mutate "turn: an error result is never a compressible part" "$U" \
   "s|\\.eligible = !is_error,|.eligible = true,|"
 
+mutate "turn: an output_recall reply is never compressed into a new recall entry" "$U" \
+  "s|if \\(std\\.mem\\.eql\\(u8, route\\.function_id, TurnOrchestrator\\.recall_function\\)\\)|if (false)|"
+
 mutate "turn: history is compressed only where the model has output_recall" "$U" \
   "s|        if \\(compress_history\\) \\{\n            const saved = try history\\.maybeShrink|        if (true) {\n            const saved = try history.maybeShrink|"
 

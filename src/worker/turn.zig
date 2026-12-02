@@ -865,6 +865,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             const seamed = try self.compressSeam(arena, out, tool_name, route.function_id, input);
                             try traceToolResult(arena, trace_path, steps, tool_name, seamed.text, false);
                             try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes);
+                            // A recall reply is already the stored text, numbered:
+                            // stashing it again would number its lines twice.
+                            if (std.mem.eql(u8, route.function_id, TurnOrchestrator.recall_function))
+                                results.list.items[results.list.items.len - 1].eligible = false;
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
@@ -2521,6 +2525,39 @@ test "history compression: the full text is one output_recall away" {
     defer back.deinit(testing.allocator);
     try testing.expect(back == .ok);
     try testing.expect(std.mem.indexOf(u8, back.ok, "tool-line-058") != null);
+}
+
+fn recallStep(comptime id: []const u8) []const u8 {
+    return "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" ++ id ++
+        "\",\"name\":\"output_recall\",\"input\":{\"id\":\"r1\",\"offset\":1,\"limit\":60}}]}";
+}
+
+test "history compression: an output_recall reply is never shortened again" {
+    const script = [_][]const u8{
+        toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), recallStep("tr"),
+        toolStep("6"), toolStep("7"), toolStep("8"), toolStep("9"), end_turn_msg,
+    };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[h.provider.all.items.len - 1];
+    // The recall reply is old, big and over the mark, yet it stays whole.
+    const rb = resultBlock(last, "tr").?;
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-030") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "older output removed") == null);
+    // Ordinary old results still are shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t6").?, "older output removed") != null);
 }
 
 test "history compression: not offered output_recall, the history is left whole" {
