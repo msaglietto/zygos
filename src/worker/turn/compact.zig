@@ -109,6 +109,22 @@ pub const History = struct {
         return saved;
     }
 
+    /// The endpoint refused the request as too long: shorten every eligible
+    /// old result outside the last `keep` steps, whatever the marks say.
+    pub fn shrinkTooLong(
+        self: *History,
+        arena: std.mem.Allocator,
+        transcript: *std.ArrayList([]const u8),
+        stasher: Stasher,
+        keep: usize,
+    ) error{OutOfMemory}!usize {
+        const saved = try self.shrink(arena, transcript, stasher, 0, keep);
+        // The transcript is far under any earlier jump's wait point now; the
+        // normal high-water mark governs again.
+        if (saved > 0) self.next_at = 0;
+        return saved;
+    }
+
     /// Compress eligible results, oldest first, outside the last `keep`
     /// steps, until the transcript is at most `target` bytes. Returns the
     /// bytes saved (0 when nothing could be shortened). Never called to
@@ -546,6 +562,29 @@ test "maybeShrink: a jump that cannot reach the low mark does not repeat on ever
     // 8 steps over the mark, yet far fewer rewrites than steps.
     try testing.expect(rewrites >= 1);
     try testing.expect(rewrites <= 3);
+}
+
+test "shrinkTooLong: the normal jump works again once the transcript is back under the mark" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    var fs: FakeStash = .{};
+    const cfg: Config = .{ .high_water = 30_000, .low_water = 15_000, .keep_steps = 1 };
+    for (0..2) |i| try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "e{d}", .{i}), try bigText(arena, "e", 100), true);
+    for (0..6) |i| try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "r{d}", .{i}), try bigText(arena, "r", 70), false);
+    // An earlier jump could not reach the low mark and set the next one far out.
+    h.next_at = 1 << 30;
+    try testing.expect((try h.shrinkTooLong(arena, &t, fs.stasher(), 1)) > 0);
+    try testing.expect(History.size(t.items) <= cfg.high_water);
+
+    var fired = false;
+    for (0..4) |i| {
+        try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "n{d}", .{i}), try bigText(arena, "n", 70), false);
+        if ((try h.maybeShrink(arena, &t, fs.stasher(), cfg)) > 0) fired = true;
+    }
+    try testing.expect(fired);
 }
 
 test "shrink: small results are left whole" {

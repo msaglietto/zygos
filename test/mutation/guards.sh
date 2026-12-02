@@ -437,8 +437,11 @@ mutate "trim: a recall id counts only for the entry this call stored" "$T" \
 mutate "turn: a too-long reply with nothing left to shorten stops the turn" "$U" \
   "s|                    if \\(saved == 0\\) \\{|                    if (false) {|"
 
-mutate "turn: the too-long retry shortens harder than the normal jump" "$U" \
-  "s|                        stasher,\n                        0,\n|                        stasher,\n                        1 << 40,\n|"
+mutate "compact: the too-long retry shortens harder than the normal jump" "$CP" \
+  "s|const saved = try self\\.shrink(arena, transcript, stasher, 0, keep);|const saved = try self.shrink(arena, transcript, stasher, 1 << 40, keep);|"
+
+mutate "compact: a too-long shrink lets the normal jump work again" "$CP" \
+  "s|if \\(saved > 0\\) self\\.next_at = 0;||"
 
 mutate "compact: the last steps' results stay whole" "$CP" \
   "s|if \\(self\\.batches\\.items\\.len > keep\\) self\\.batches\\.items\\.len - keep else 0|self.batches.items.len|"

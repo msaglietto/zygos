@@ -713,11 +713,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // nothing to save and stops the turn. Not a step, not a ladder
                 // escalation: a smaller request is the cure, not another model.
                 if (std.mem.eql(u8, stop_reason, context_limit.stop_reason)) {
-                    const saved = if (!compress_history) 0 else try history.shrink(
+                    const saved = if (!compress_history) 0 else try history.shrinkTooLong(
                         arena,
                         &transcript,
                         stasher,
-                        0,
                         @min(cfg.keep_steps, compact_mod.hard_keep_steps),
                     );
                     if (saved == 0) {
