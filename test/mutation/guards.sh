@@ -875,7 +875,7 @@ mutate "file tools: a dangling symlink is not written through" "$OPS" \
   "s|    if \(readlink\(first_z, &link_buf, link_buf\.len\) >= 0\) return error\.OutsideWorkspace;\n||"
 
 mutate "file tools: a read of a FIFO or directory is refused" "$OPS" \
-  "s|    if \(!isRegular\(st\)\) return error\.NotRegular;\n||"
+  "s|\n    if \(!fdstat\.isRegular\(mode\)\) return error\.NotRegular;\n|\n|"
 
 mutate "file tools: a write to a FIFO or directory is refused" "$OPS" \
   "s|\} else if \(errnoIs\(\.NXIO\) or errnoIs\(\.ISDIR\)\) \{|} else if (false) {|"

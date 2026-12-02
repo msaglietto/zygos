@@ -165,7 +165,7 @@ pub fn writeFile(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8, co
     while (std.mem.indexOfScalarPos(u8, abs, end, '/')) |slash| : (end = slash + 1) {
         const dir_z = gpa.dupeZ(u8, abs[0..slash]) catch return error.OutOfMemory;
         defer gpa.free(dir_z);
-        _ = c.mkdir(dir_z, 0o755); // EEXIST is fine
+        if (c.mkdir(dir_z, 0o755) != 0 and !errnoIs(.EXIST)) return failedOpen();
     }
 
     const abs_z = gpa.dupeZ(u8, abs) catch return error.OutOfMemory;
@@ -192,8 +192,8 @@ pub const write_contained_function = "zygos::files::write_file";
 pub const edit_function = "zygos::files::edit_file";
 
 /// Lines `readNumbered` returns when the caller names no `limit`. Chosen so a
-/// default read plus its note stays inside the mission's trim budget (400
-/// lines): a default read is never elided by the output trim.
+/// default read plus its note fits the mission trim's line budget (400 lines).
+/// The trim also caps bytes (64 KiB), so very long lines can still be cut.
 pub const read_default_limit: usize = 300;
 /// Bytes of one line `readNumbered` keeps before it cuts the rest.
 pub const read_line_cap: usize = 2000;
@@ -389,7 +389,7 @@ pub fn writeFileContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []con
     while (std.mem.indexOfScalarPos(u8, target.path, end, '/')) |slash| : (end = slash + 1) {
         const dir_z = gpa.dupeZ(u8, target.path[0..slash]) catch return error.OutOfMemory;
         defer gpa.free(dir_z);
-        _ = c.mkdir(dir_z, 0o755); // EEXIST is fine
+        if (c.mkdir(dir_z, 0o755) != 0 and !errnoIs(.EXIST)) return failedOpen();
     }
 
     const path_z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
@@ -547,7 +547,7 @@ fn replaceAtomically(gpa: std.mem.Allocator, real: []const u8, mode: u32, conten
     const slash = std.mem.lastIndexOfScalar(u8, real, '/').?;
     var tries: u32 = 0;
     while (tries < 8) : (tries += 1) {
-        const tmp = std.fmt.allocPrintSentinel(gpa, "{s}/.{s}.zygos-edit-{d}", .{ real[0..slash], real[slash + 1 ..], temp_counter.fetchAdd(1, .monotonic) }, 0) catch return error.OutOfMemory;
+        const tmp = std.fmt.allocPrintSentinel(gpa, "{s}/.zygos-edit-{d}", .{ real[0..slash], temp_counter.fetchAdd(1, .monotonic) }, 0) catch return error.OutOfMemory;
         defer gpa.free(tmp);
         const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
         if (fd < 0) {
@@ -1079,7 +1079,10 @@ test "editFile: the file mode is kept" {
     defer testing.allocator.free(abs_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(abs_z, 0o750));
     _ = try editFile(testing.allocator, ws, "run.sh", "echo old", "echo new", false);
-    const mode = fdstat.modeOfPath(abs_z) orelse return error.TestUnexpectedResult;
+    const fd = c.open(abs_z, .{ .ACCMODE = .RDONLY });
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    const mode = fdstat.modeOfFd(fd) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0o750), mode & 0o777);
 }
 
@@ -1320,6 +1323,42 @@ test "editFile: a failed write leaves the original intact and no temp file behin
         if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) entries += 1;
     }
     try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "editFile: a file with a 250-byte name can be edited (the temp name does not echo it)" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const name = "n" ** 246 ++ ".txt";
+    try writeFile(testing.allocator, ws, name, "old\n");
+    const out = try editFile(testing.allocator, ws, name, "old", "new", false);
+    try testing.expectEqual(@as(usize, 1), out.replaced);
+    const got = try editBytes(ws, name);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("new\n", got);
+}
+
+test "writeFileContained: a parent that is a regular file is NotFound, not swallowed" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x");
+    try testing.expectError(error.NotFound, writeFileContained(testing.allocator, ws, "a.txt/child.txt", "y"));
+}
+
+test "writeFileContained: an unwritable parent directory is AccessDenied" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "ro/a.txt", "x");
+    const dir = try ws.resolve(testing.allocator, "ro");
+    defer testing.allocator.free(dir);
+    const dir_z = try testing.allocator.dupeZ(u8, dir);
+    defer testing.allocator.free(dir_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(dir_z, 0o555));
+    defer _ = c.chmod(dir_z, 0o755);
+    try testing.expectError(error.AccessDenied, writeFileContained(testing.allocator, ws, "ro/sub/b.txt", "y"));
 }
 
 test "editFile: a successful edit leaves no temp file and the mode of the original" {

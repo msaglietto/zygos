@@ -23,8 +23,7 @@ pub const Offered = struct {
 };
 
 /// The built-in tools every mission step can be offered. Also the head of
-/// the absent-config seed, so the two cannot drift. `output_recall` stays
-/// last: `recallAllowed` reads it from the end. `read_file` is the mission
+/// the absent-config seed, so the two cannot drift. `read_file` is the mission
 /// variant (numbered, paged) of the bench tool of the same name.
 pub const base_offered = [_]Offered{
     .{ .name = "bash", .function_id = "zygos::tools::bash" },

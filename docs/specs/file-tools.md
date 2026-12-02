@@ -47,8 +47,9 @@ functions then check what `resolve` cannot (the bench functions do not):
 
 Input `{path, offset?, limit?}`. `offset` is the first line, 1-based (default
 1; 0 or a non-integer means the default). `limit` is the most lines (default
-300, chosen so a default read plus its note stays inside the mission trim
-budget of 400 lines and is never elided; same fallback). Reply
+300, chosen so a default read plus its note fits the mission trim's line
+budget of 400 lines; very long lines can still exceed its 64 KiB byte cap and
+be cut; same fallback). Reply
 `{"content": TEXT}`.
 
 - Each line is `{number right-aligned in 6 columns}\t{text}\n`, like `cat -n`.
@@ -101,10 +102,13 @@ replaces them all. An empty `new` deletes the text.
   before matching and writing (a `\r\n` sent for an LF file loses its `\r`). A
   mixed file, or one without newlines, is matched literally.
 - Atomic: the new content is built in memory, written to a temp file in the
-  same directory (`.<name>.zygos-edit-N`, mode 0600), `fchmod`ed to the
+  same directory (`.zygos-edit-N`, mode 0600, a name independent of the target's so a long
+  file name cannot overflow `NAME_MAX`), `fchmod`ed to the
   original's mode, and `rename`d over the resolved target. Any failure removes
   the temp file and leaves the original untouched (a read-only directory is
-  `permission denied`). Owner and hard links are not preserved.
+  `permission denied`). Owner and hard links are not preserved. A read-only file
+  (e.g. mode 0444) in a writable directory is edited and keeps its mode, since
+  a new file is renamed over the old one; `write_file` on it is refused.
 - `edit_file` counts as a mutating tool for the trim dedup cache. A call with
   `"raw":true` skips the seam, so it does not clear the cache, as for
   `write_file`.

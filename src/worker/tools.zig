@@ -173,11 +173,17 @@ fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool
     return switch (err) {
         error.NotFound => if (std.mem.eql(u8, tool, "read_file"))
             errorMessage(arena, "{s} does not exist.", .{path})
+        else if (std.mem.eql(u8, tool, "write_file"))
+            errorMessage(arena, "{s}: a parent directory could not be created or is not a directory.", .{path})
         else
             errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
         error.OutsideWorkspace => errorMessage(arena, "{s}: path resolves outside the workspace (through a symbolic link).", .{path}),
         error.NotRegular => errorMessage(arena, "{s} is not a regular file.", .{path}),
-        error.AccessDenied => errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path}),
+        // write_file truncates before it writes; only edit_file is atomic.
+        error.AccessDenied => if (std.mem.eql(u8, tool, "edit_file"))
+            errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path})
+        else
+            errorMessage(arena, "{s}: permission denied or the write failed.", .{path}),
         error.OpenFailed => errorMessage(arena, "{s} could not be opened.", .{path}),
         else => opError(arena, err),
     };
@@ -461,4 +467,33 @@ test "mission file tools over the bus: a FIFO is a message, not a hang" {
     var missing = try callParsed(h, ops.read_numbered_function, "{\"path\":\"nope.txt\"}");
     defer missing.deinit();
     try testing.expectEqualStrings("nope.txt does not exist.", missing.value.object.get("error").?.string);
+}
+
+test "mission write_file: a parent that is a file is not told to use write_file" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    var made = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt\",\"content\":\"x\"}");
+    defer made.deinit();
+    var r = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt/child.txt\",\"content\":\"y\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings(
+        "a.txt/child.txt: a parent directory could not be created or is not a directory.",
+        r.value.object.get("error").?.string,
+    );
+}
+
+test "mission file tools: only edit_file claims the file was not changed on a denied write" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    var made = try callParsed(h, ops.write_contained_function, "{\"path\":\"ro.txt\",\"content\":\"x\"}");
+    defer made.deinit();
+    const abs = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/ro.txt", .{h.tools.root}, 0);
+    defer testing.allocator.free(abs);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(abs, 0o444));
+    defer _ = std.c.chmod(abs, 0o644);
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\"ro.txt\",\"content\":\"y\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings("ro.txt: permission denied or the write failed.", w.value.object.get("error").?.string);
 }
