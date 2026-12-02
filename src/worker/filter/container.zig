@@ -114,7 +114,8 @@ fn needsAttention(status: []const u8) bool {
     if (!std.mem.startsWith(u8, status, "Up") and !std.mem.startsWith(u8, status, "running")) return true;
     return std.ascii.indexOfIgnoreCase(status, "unhealthy") != null or
         std.ascii.indexOfIgnoreCase(status, "paused") != null or
-        std.ascii.indexOfIgnoreCase(status, "restarting") != null;
+        std.ascii.indexOfIgnoreCase(status, "restarting") != null or
+        std.ascii.indexOfIgnoreCase(status, "health: starting") != null;
 }
 
 const Entry = struct { line: []const u8, attention: bool };
@@ -253,6 +254,9 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     var it = guard.lines(text);
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
+        // BuildKit plain progress hides a failure behind `#8 0.518 `.
+        const body = stepBody(line);
+        if (body.ptr != line.ptr and stepBodyFailed(body)) return null;
         if (std.mem.indexOf(u8, line, "Building") != null) {
             if (first_building == null) first_building = line;
             if (summary == null and std.mem.indexOf(u8, line, "FINISHED") != null) summary = line;
@@ -293,6 +297,38 @@ pub fn composeBuild(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     try out.appendSlice(arena, try guard.marker(arena, "docker compose build: {d} lines in, {d} out", .{ guard.countLines(text), guard.countLines(out.items) }));
     try out.append(arena, '\n');
     return guard.keepIfSmaller(text, out.items);
+}
+
+/// A step body that reads like a failure, in any tool's wording (`npm error
+/// code ERESOLVE`, `npm ERR!`, `/bin/sh: curl: not found`). A step run with
+/// `|| true` exits 0 while its output says otherwise: wide on purpose, a
+/// build wrongly left alone is shown whole.
+fn stepBodyFailed(body: []const u8) bool {
+    inline for (.{ "error", "fail", "fatal", "panic", "not found", "denied", "cannot", "unable to", "ERR!" }) |w| {
+        if (std.ascii.indexOfIgnoreCase(body, w) != null) return true;
+    }
+    return false;
+}
+
+/// A BuildKit plain-progress line without its `#8 ` step id and `0.518 `
+/// elapsed time; any other line comes back as it is.
+fn stepBody(line: []const u8) []const u8 {
+    if (line.len < 2 or line[0] != '#' or !std.ascii.isDigit(line[1])) return line;
+    var i: usize = 1;
+    while (i < line.len and std.ascii.isDigit(line[i])) i += 1;
+    if (i >= line.len or line[i] != ' ') return line;
+    while (i < line.len and line[i] == ' ') i += 1;
+    var j = i;
+    while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
+    if (j > i and j < line.len and line[j] == '.') {
+        var k = j + 1;
+        while (k < line.len and std.ascii.isDigit(line[k])) k += 1;
+        if (k > j + 1 and k < line.len and line[k] == ' ') {
+            i = k;
+            while (i < line.len and line[i] == ' ') i += 1;
+        }
+    }
+    return line[i..];
 }
 
 /// The service in a `[web 3/4]` or `[web internal]` step tag, e.g. in
@@ -474,6 +510,33 @@ test "S8.8 docker ps: beyond the cap only healthy rows are counted away" {
     try testing.expect(std.mem.indexOf(u8, got, "[docker] 30 containers:") != null);
 }
 
+test "S8.8 docker ps: a container still starting its health check is shown past the cap" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const w = [_]usize{ 12, 14, 5, 11, 32, 5, 5 };
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ "CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES" }));
+    var i: usize = 0;
+    while (i < 25) : (i += 1) {
+        const id = try std.fmt.allocPrint(a.allocator(), "{x:0>12}", .{i + 1000});
+        const name = try std.fmt.allocPrint(a.allocator(), "svc{d}", .{i});
+        const status = if (i == 24) "Up 10 seconds (health: starting)" else "Up 3 hours";
+        try b.appendSlice(a.allocator(), try padRow(a.allocator(), &w, &.{ id, "repo/img:1", "\"run\"", "3 hours ago", status, "", name }));
+    }
+    const got = (try dockerPs(a.allocator(), b.items)).?;
+    try testing.expect(std.mem.indexOf(u8, got, "svc24 (img:1) Up 10 seconds (health: starting)") != null);
+}
+
+test "S8.8 docker images: Docker 29's tree view is not the classic table and is left alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const tree =
+        "IMAGE                ID             DISK USAGE   CONTENT SIZE   EXTRA\n" ++
+        "alpine:latest        4bcff63911fc       12.8MB         3.99MB    U\n" ++
+        "nginx:1.27           124b44bfc9cc        279MB         72.2MB\n";
+    try testing.expect((try dockerImages(a.allocator(), tree)) == null);
+}
+
 test "S8.8 docker ps: a misaligned row or an unknown table is left alone" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
@@ -543,6 +606,30 @@ test "S8.8 docker compose build: plain progress output and kept warnings" {
     const got = (try composeBuild(a.allocator(), plain)).?;
     try testing.expect(std.mem.indexOf(u8, got, "  Services: web\n  Steps: 4\n") != null);
     try testing.expect(std.mem.indexOf(u8, got, "npm warn deprecated inflight@1.0.6") != null);
+}
+
+test "S8.8 docker compose build: an error behind a BuildKit step prefix leaves it alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const plain =
+        "#1 [web internal] load build definition from Dockerfile\n#1 DONE 0.0s\n\n" ++
+        "#3 [web 2/3] RUN npm ci || true\n#3 8.518 npm ERR! code ERESOLVE\n#3 DONE 9.8s\n\n" ++
+        "#4 exporting to image\n#4 DONE 1.2s\n";
+    try testing.expect((try composeBuild(a.allocator(), plain)) == null);
+    const err_line = plain ++ "#5 ERROR: process \"/bin/sh -c x\" did not complete successfully\n";
+    try testing.expect((try composeBuild(a.allocator(), err_line)) == null);
+}
+
+test "S8.8 docker compose build: a modern npm error or a shell diagnostic in a step body leaves it alone" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "#3 8.518 npm error code ERESOLVE", "#3 0.518 /bin/sh: curl: not found", "#3 0.5 npm ERR! x", "#3 permission denied" }) |body| {
+        const plain =
+            "#1 [web internal] load build definition from Dockerfile\n#1 DONE 0.0s\n\n" ++
+            "#3 [web 2/3] RUN npm ci || true\n" ++ body ++ "\n#3 DONE 9.8s\n\n" ++
+            "#4 exporting to image\n#4 DONE 1.2s\n";
+        try testing.expect((try composeBuild(a.allocator(), plain)) == null);
+    }
 }
 
 test "S8.8 docker compose build: an error line in the output leaves it alone" {

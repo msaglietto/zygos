@@ -231,8 +231,11 @@ the last `keep_steps` steps, whose preview is shorter than the original by
 more than a marker's worth. Everything else is not a part at all or is
 skipped: the system prompt, the first user message and any seed message,
 assistant messages and `tool_use` blocks, `is_error` results (denials,
-approval denials, tool failures, "unknown tool"), steering text, and a result
-under 2 KiB. Only a result's `content` is replaced; no message or block is
+approval denials, tool failures, "unknown tool"), steering text, a result
+under 2 KiB, a result the output trim changed but could not give a recall id
+(recall would not return what the tool printed), `output_recall` replies (the recalled text is what the model asked
+for), and structured JSON results with no text field (`{"results":[...]}`),
+which are left whole rather than cut by byte offset. Only a result's `content` is replaced; no message or block is
 added, removed or reordered, so a call and its result stay together.
 
 **Read results.** `read_file` and every other tool are treated alike: the full
@@ -283,7 +286,8 @@ pointing at a tool the model does not have would be worse than the bytes.
 
 **Too long.** A provider that sees its endpoint refuse the request as too long
 (HTTP 413; or 400 whose body says `prompt is too long`, `request_too_large`,
-`context_length_exceeded`, `maximum context length` or `context window`,
+`context_length_exceeded`, `maximum context length`, `exceed context limit` or
+`context window`,
 case-insensitive; only the first 4 KiB of the decoded body are read; the clients decode gzip and
 deflate error bodies) replies with an
 ok message whose `stop_reason` is `context_too_long`

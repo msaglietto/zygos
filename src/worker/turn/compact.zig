@@ -124,6 +124,22 @@ pub const History = struct {
         return saved;
     }
 
+    /// The endpoint refused the request as too long: shorten every eligible
+    /// old result outside the last `keep` steps, whatever the marks say.
+    pub fn shrinkTooLong(
+        self: *History,
+        arena: std.mem.Allocator,
+        transcript: *std.ArrayList([]const u8),
+        stasher: Stasher,
+        keep: usize,
+    ) error{OutOfMemory}!usize {
+        const saved = try self.shrink(arena, transcript, stasher, 0, keep);
+        // The transcript is far under any earlier jump's wait point now; the
+        // normal high-water mark governs again.
+        if (saved > 0) self.next_at = 0;
+        return saved;
+    }
+
     /// Compress eligible results, oldest first, outside the last `keep`
     /// steps, until the transcript is at most `target` bytes. Returns the
     /// bytes saved (0 when nothing could be shortened). Never called to
@@ -148,6 +164,13 @@ pub const History = struct {
                 // shape: only the text inside is cut, and that text (decoded,
                 // so recall numbers real lines) is what the store keeps.
                 const env = envelope(arena, p.content);
+                // A structured reply with no text payload (a search's
+                // `{"results":[...]}`) is never cut by byte offset: that would
+                // hand the model unparseable JSON. It stays whole.
+                if (env == null and isStructured(arena, p.content)) {
+                    p.state = .skipped;
+                    continue;
+                }
                 const text = if (env) |e| e.text else p.content;
                 const reused = p.recall_id;
                 const full = if (p.full_bytes > 0) p.full_bytes else text.len;
@@ -205,7 +228,8 @@ const payload_keys = [_][]const u8{ "output", "text", "content" };
 fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
     const t = std.mem.trim(u8, content, " \t\r\n");
     if (t.len == 0 or t[0] != '{') return null;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{}) catch return null;
+    // Numbers stay `.number_string` so sibling fields are written back verbatim.
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{ .parse_numbers = false }) catch return null;
     if (root != .object) return null;
     const key = blk: {
         for (payload_keys) |k| {
@@ -222,6 +246,15 @@ fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
         prefix.print(arena, "{f}:{s},", .{ std.json.fmt(e.key_ptr.*, .{}), rendered }) catch return null;
     }
     return .{ .prefix = prefix.items, .key = key, .text = root.object.get(key).?.string };
+}
+
+/// Whether `content` is a JSON object or array (an envelope is checked first
+/// by the caller).
+fn isStructured(arena: std.mem.Allocator, content: []const u8) bool {
+    const t = std.mem.trim(u8, content, " \t\r\n");
+    if (t.len == 0 or (t[0] != '{' and t[0] != '[')) return false;
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{}) catch return false;
+    return true;
 }
 
 /// The preview of `text`, re-wrapped in `env` when the result was one.
@@ -475,6 +508,54 @@ test "shrink: an envelope keeps its shape and the store gets the decoded text" {
     try testing.expect(std.mem.indexOf(u8, inner.object.get("output").?.string, "output_recall id=r1") != null);
 }
 
+test "shrink: an envelope's sibling numbers are written back byte for byte" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    const text = try bigText(arena, "a", 100);
+    const env = try std.fmt.allocPrint(
+        arena,
+        "{{\"amount\":0.123456789012345678901234567890,\"big\":123456789012345678901234567890,\"output\":{f}}}",
+        .{std.json.fmt(text, .{})},
+    );
+    try addStep(arena, &h, &t, "a", env, false);
+    try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
+    var fs: FakeStash = .{};
+    _ = try h.shrink(arena, &t, fs.stasher(), 0, 1);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "0.123456789012345678901234567890") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "123456789012345678901234567890") != null);
+    try testing.expect(std.mem.indexOf(u8, t.items[0], "output_recall id=r1") != null);
+}
+
+test "shrink: a structured JSON result with no text payload is left whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(arena, "{\"results\":[");
+    for (0..40) |i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"title\":\"result {d}\",\"url\":\"https://example.com/{d}\",\"snippet\":\"some padding to give the entry weight, enough to pass a few KiB in all\"}}", .{ i, i });
+    }
+    try b.appendSlice(arena, "]}");
+    try testing.expect(b.items.len > 4096);
+    try addStep(arena, &h, &t, "a", b.items, false);
+    try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
+    var fs: FakeStash = .{};
+    const first = t.items[0];
+    const saved = try h.shrink(arena, &t, fs.stasher(), 0, 1);
+    try testing.expectEqual(@as(usize, 0), saved);
+    try testing.expectEqual(@as(usize, 0), fs.calls);
+    try testing.expectEqualStrings(first, t.items[0]);
+    const msg = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.items[0], .{});
+    const content = msg.object.get("content").?.array.items[0].object.get("content").?.string;
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, content, .{});
+}
+
 test "shrink: an error result is never compressed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -579,6 +660,29 @@ test "maybeShrink: a jump that cannot reach the low mark does not repeat on ever
     // 8 steps over the mark, yet far fewer rewrites than steps.
     try testing.expect(rewrites >= 1);
     try testing.expect(rewrites <= 3);
+}
+
+test "shrinkTooLong: the normal jump works again once the transcript is back under the mark" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    var fs: FakeStash = .{};
+    const cfg: Config = .{ .high_water = 30_000, .low_water = 15_000, .keep_steps = 1 };
+    for (0..2) |i| try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "e{d}", .{i}), try bigText(arena, "e", 100), true);
+    for (0..6) |i| try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "r{d}", .{i}), try bigText(arena, "r", 70), false);
+    // An earlier jump could not reach the low mark and set the next one far out.
+    h.next_at = 1 << 30;
+    try testing.expect((try h.shrinkTooLong(arena, &t, fs.stasher(), 1)) > 0);
+    try testing.expect(History.size(t.items) <= cfg.high_water);
+
+    var fired = false;
+    for (0..4) |i| {
+        try addStep(arena, &h, &t, try std.fmt.allocPrint(arena, "n{d}", .{i}), try bigText(arena, "n", 70), false);
+        if ((try h.maybeShrink(arena, &t, fs.stasher(), cfg)) > 0) fired = true;
+    }
+    try testing.expect(fired);
 }
 
 test "shrink: small results are left whole" {
