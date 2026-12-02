@@ -783,7 +783,7 @@ fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_bo
     const arena = arena_state.allocator();
     if (transcript) |id| {
         // No events.jsonl needed: a planning folder holds the transcripts.
-        const dir = if (std.mem.endsWith(u8, target, ".jsonl")) (std.fs.path.dirname(target) orelse ".") else std.mem.trimEnd(u8, target, "/");
+        const dir = zygos.transcript.planningDirOf(target);
         const body = zygos.transcript.readScrubbed(arena, dir, id) catch |err| {
             switch (err) {
                 error.OutOfMemory => return oom(),

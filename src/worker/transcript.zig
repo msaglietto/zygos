@@ -242,20 +242,19 @@ pub const Writer = struct {
 /// when something changed, so an untouched line stays byte-identical.
 fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
     var v = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch return agui.redact(arena, line);
-    const changed = redactValue(arena, &v, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.TooDeep => return agui.redact(arena, line),
-    };
+    const changed = try redactValue(arena, &v, 0);
     if (!changed) return line;
     return jsonx.rawJson(arena, v);
 }
 
 /// Nesting levels redaction follows, counting a string that holds JSON as one
-/// more level. Deeper input is redacted as flat text: no stack to overflow,
-/// and a value `rawJson` can still write (it stops at 256).
+/// more level. A subtree nested deeper is replaced by `too_deep`: no stack to
+/// overflow, and a value `rawJson` can still write (it stops at 256).
 const max_depth = 64;
 
-const RedactError = error{ OutOfMemory, TooDeep };
+const too_deep = "[nested too deep to record]";
+
+const RedactError = error{OutOfMemory};
 
 /// Whether `v` nests no deeper than `max_depth`; the walk stops there.
 fn nestsWithin(v: json.Value, depth: usize) bool {
@@ -282,7 +281,10 @@ fn redactValue(arena: std.mem.Allocator, v: *json.Value, depth: usize) RedactErr
             changed = true;
         },
         .array => |*arr| {
-            if (depth >= max_depth) return error.TooDeep;
+            if (depth >= max_depth) {
+                v.* = .{ .string = too_deep };
+                return true;
+            }
             // A non-UTF-8 string is written as an array of byte numbers.
             if (try redactBytes(arena, arr.items, depth)) |clean| {
                 v.* = .{ .string = clean };
@@ -293,7 +295,10 @@ fn redactValue(arena: std.mem.Allocator, v: *json.Value, depth: usize) RedactErr
             }
         },
         .object => |*obj| {
-            if (depth >= max_depth) return error.TooDeep;
+            if (depth >= max_depth) {
+                v.* = .{ .string = too_deep };
+                return true;
+            }
             var it = obj.iterator();
             var key_changed = false;
             while (it.next()) |e| {
@@ -308,14 +313,20 @@ fn redactValue(arena: std.mem.Allocator, v: *json.Value, depth: usize) RedactErr
             if (key_changed) {
                 // A secret used as a key: rebuild the map with redacted keys.
                 // Two keys that redact alike both stay, the later suffixed.
+                // `next` holds, per redacted name, the suffix to try next.
                 var out: @TypeOf(obj.*) = .empty;
+                var next: std.StringHashMapUnmanaged(usize) = .empty;
                 var it2 = obj.iterator();
                 while (it2.next()) |e| {
-                    var key = (try redactString(arena, e.key_ptr.*, depth + 1)) orelse e.key_ptr.*;
-                    var n: usize = 1;
-                    while (out.contains(key)) {
-                        n += 1;
-                        key = try std.fmt.allocPrint(arena, "{s}#{d}", .{ (try redactString(arena, e.key_ptr.*, depth + 1)) orelse e.key_ptr.*, n });
+                    const base = (try redactString(arena, e.key_ptr.*, depth + 1)) orelse e.key_ptr.*;
+                    var key = base;
+                    if (out.contains(base)) {
+                        const slot = try next.getOrPutValue(arena, base, 2);
+                        while (true) {
+                            key = try std.fmt.allocPrint(arena, "{s}#{d}", .{ base, slot.value_ptr.* });
+                            slot.value_ptr.* += 1;
+                            if (!out.contains(key)) break;
+                        }
                     }
                     try out.put(arena, key, e.value_ptr.*);
                 }
@@ -362,12 +373,7 @@ fn redactString(arena: std.mem.Allocator, s: []const u8, depth: usize) RedactErr
     const lead = std.mem.trimStart(u8, s, " \t\r\n");
     if (lead.len > 0 and (lead[0] == '{' or lead[0] == '[')) nested: {
         var inner = json.parseFromSliceLeaky(json.Value, arena, s, .{}) catch break :nested;
-        // Too deep to follow: the flat text is all that is redacted.
-        const changed = redactValue(arena, &inner, depth + 1) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooDeep => break :nested,
-        };
-        if (changed) text = try jsonx.rawJson(arena, inner);
+        if (try redactValue(arena, &inner, depth + 1)) text = try jsonx.rawJson(arena, inner);
     }
     const clean = try agui.redact(arena, text);
     return if (std.mem.eql(u8, clean, s)) null else clean;
@@ -420,6 +426,25 @@ fn appendLine(path: []const u8, line: []const u8) void {
         if (n <= 0) return;
         rest = rest[@intCast(n)..];
     }
+}
+
+/// The planning folder a `trace` target names: the target itself when it is a
+/// directory (a folder may be called `review.jsonl`), else the parent of an
+/// events file.
+pub fn planningDirOf(target: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, target, "/");
+    if (!std.mem.endsWith(u8, trimmed, ".jsonl") or isDirectory(trimmed)) return trimmed;
+    return std.fs.path.dirname(trimmed) orelse ".";
+}
+
+fn isDirectory(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return false;
+    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return false;
+    defer _ = c.close(fd);
+    const mode = fdstat.modeOfFd(fd) orelse return false;
+    return (mode & 0o170000) == 0o040000;
 }
 
 pub const ReadError = error{ BadId, NotFound, NotAFile, OutOfMemory };
@@ -702,7 +727,7 @@ test "roleTurnId: a long step id is cut so the file stays readable" {
     try testing.expect(validId(id));
 }
 
-test "redaction: input nested past the depth limit is redacted flat, never followed" {
+test "redaction: a subtree past the depth limit is replaced by a placeholder, never followed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -712,17 +737,38 @@ test "redaction: input nested past the depth limit is redacted flat, never follo
     const msg = try std.fmt.allocPrint(arena, "{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":{f}}}]}}", .{json.fmt(deep, .{})});
     const out = try redactLine(arena, try std.fmt.allocPrint(arena, "{{\"message\":{s}}}", .{msg}));
     try testing.expect(std.mem.indexOf(u8, out, "sample-secret-123") == null);
+    try testing.expect(std.mem.indexOf(u8, out, too_deep) != null);
     _ = try json.parseFromSliceLeaky(json.Value, arena, out, .{});
 
-    // The line itself too deep: the whole line is redacted flat.
+    // The line itself too deep: the subtree goes, the line stays JSON.
     const line = try std.fmt.allocPrint(arena, "{s}{{\"token\":\"sk-abcdefghijklmnopqrstuvwxyz0123\"}}{s}", .{ "[" ** 300, "]" ** 300 });
-    const flat = try redactLine(arena, line);
-    try testing.expect(std.mem.indexOf(u8, flat, "sk-abcdefghijklmnopqrstuvwxyz0123") == null);
+    const cut = try redactLine(arena, line);
+    try testing.expect(std.mem.indexOf(u8, cut, "sk-abcdefghijklmnopqrstuvwxyz0123") == null);
+    try testing.expect(std.mem.indexOf(u8, cut, too_deep) != null);
+    _ = try json.parseFromSliceLeaky(json.Value, arena, cut, .{});
 
     // A very deep tool output does not overflow the stack.
     const huge = "[" ** 100_000 ++ "]" ** 100_000;
     const big = try std.fmt.allocPrint(arena, "{{\"output\":{f}}}", .{json.fmt(huge, .{})});
     _ = try redactLine(arena, big);
+}
+
+test "redaction: siblings of a too-deep subtree are still redacted, and the line stays JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const line = try std.fmt.allocPrint(
+        arena,
+        "{{\"deep\":{s}1{s},\"token_counts\":[12345678,1],\"out\":{f}}}",
+        .{ "[" ** 300, "]" ** 300, json.fmt("{\"o\":\"API_KEY=\\\"fixture-secret-12345\\\"\"}", .{}) },
+    );
+    const out = try redactLine(arena, line);
+    const v = try json.parseFromSliceLeaky(json.Value, arena, out, .{});
+    try testing.expect(std.mem.indexOf(u8, out, "fixture-secret-12345") == null);
+    try testing.expect(std.mem.indexOf(u8, out, too_deep) != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"token_counts\":[12345678,1]") != null);
+    try testing.expect(v.object.get("out") != null);
 }
 
 test "redaction: a non-UTF-8 tool output, written as byte numbers, is redacted" {
@@ -816,4 +862,40 @@ test "redaction: a secret used as an object key is hidden and no value is lost" 
     try testing.expect(input.get("[REDACTED]").?.bool);
     try testing.expectEqual(@as(i64, 2), input.get("[REDACTED]#2").?.integer);
     try testing.expectEqual(@as(i64, 1), input.get("plain").?.integer);
+}
+
+test "redaction: many keys that redact alike all survive, and a literal suffixed key is skipped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var line: std.ArrayList(u8) = .empty;
+    try line.appendSlice(arena, "{\"input\":{\"[REDACTED]#2\":-1");
+    for (0..2000) |i| try line.print(arena, ",\"sk-abcdefghijklmnopqrstuv{d:0>6}\":{d}", .{ i, i });
+    try line.appendSlice(arena, "}}");
+    const out = try redactLine(arena, line.items);
+    const v = try json.parseFromSliceLeaky(json.Value, arena, out, .{});
+    const input = v.object.get("input").?.object;
+    try testing.expectEqual(@as(usize, 2001), input.count());
+    try testing.expectEqual(@as(i64, -1), input.get("[REDACTED]#2").?.integer);
+}
+
+test "planningDirOf: a directory named like an events file is the planning folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const review = try std.fmt.allocPrint(arena, "{s}/review.jsonl", .{dir});
+    _ = c.mkdir(try arena.dupeZ(u8, review), 0o700);
+    try testing.expectEqualStrings(review, planningDirOf(review));
+    try testing.expectEqualStrings(review, planningDirOf(try std.fmt.allocPrint(arena, "{s}/", .{review})));
+    // A file (or a path that is not there) resolves to its parent.
+    const events = try std.fmt.allocPrint(arena, "{s}/events.jsonl", .{dir});
+    try testing.expectEqualStrings(dir, planningDirOf(events));
+    try testing.expectEqualStrings(".", planningDirOf("events.jsonl"));
+    try testing.expectEqualStrings("plan", planningDirOf("plan/"));
 }

@@ -739,7 +739,7 @@ mutate "transcript: every string of a line is redacted on its decoded text" "$X"
   "s#const clean = try agui\\.redact\\(arena, text\\);#const clean = text;#"
 
 mutate "transcript: a string holding JSON is redacted level by level" "$X" \
-  "s#if \\(changed\\) text = try jsonx\\.rawJson\\(arena, inner\\);#if (changed) text = s;#"
+  "s#(if \\(try redactValue\\(arena, &inner, depth \\+ 1\\)\\)) text = try jsonx\\.rawJson\\(arena, inner\\);#\$1 text = s;#"
 
 mutate "transcript: a secret-named field loses its value whole" "$X" \
   "s#if \\(e\\.value_ptr\\.\\* == \\.string and secretKey#if (false and e.value_ptr.* == .string and secretKey#"
@@ -747,8 +747,14 @@ mutate "transcript: a secret-named field loses its value whole" "$X" \
 mutate "transcript: the size cap counts what an earlier run wrote" "$X" \
   "s#self\\.written = fileSize\\(path\\);#self.written = 0;#"
 
-mutate "transcript: nesting past the depth limit is redacted flat, not followed" "$X" \
-  "s#const max_depth = 64;#const max_depth = 1 << 30;#"
+mutate "transcript: a subtree past the depth limit is replaced, siblings still redacted" "$X" \
+  "s#v\\.\\* = \\.\\{ \\.string = too_deep \\};#v.* = .null;#"
+
+mutate "transcript: a suffixed key never overwrites an existing key" "$X" \
+  "s#if \\(!out\\.contains\\(key\\)\\) break;#break;#"
+
+mutate "transcript: a directory named like an events file is the planning folder" "$X" \
+  "s# or isDirectory\\(trimmed\\)##"
 
 mutate "transcript: a non-UTF-8 output written as byte numbers is redacted" "$X" \
   "s#if \\(try redactBytes\\(arena, arr\\.items, depth\\)\\) \\|clean\\|#if (\\@as(?[]const u8, null)) |clean|#"

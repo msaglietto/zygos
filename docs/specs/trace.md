@@ -208,7 +208,8 @@ first reply?").
   string that is itself JSON (a tool result holds the tool's JSON reply) is
   parsed and scrubbed level by level, so quotes escaped any number of times
   are seen as quotes. Nesting is followed 64 levels (a string holding JSON
-  counts as one); beyond that the text is scrubbed flat. Tool output that is
+  counts as one); a subtree nested deeper is replaced by the string
+  `[nested too deep to record]` and its siblings are scrubbed as usual. Tool output that is
   not UTF-8 reaches the line as an array of byte numbers; such an array is
   decoded and scrubbed, and when the scrub changed something written back
   as a string with the bad bytes replaced by U+FFFD (otherwise it stays as
