@@ -747,6 +747,18 @@ mutate "transcript: a secret-named field loses its value whole" "$X" \
 mutate "transcript: the size cap counts what an earlier run wrote" "$X" \
   "s#self\\.written = fileSize\\(path\\);#self.written = 0;#"
 
+mutate "transcript: nesting past the depth limit is redacted flat, not followed" "$X" \
+  "s#const max_depth = 64;#const max_depth = 1 << 30;#"
+
+mutate "transcript: a non-UTF-8 output written as byte numbers is redacted" "$X" \
+  "s#if \\(try redactBytes\\(arena, arr\\.items, depth\\)\\) \\|clean\\|#if (\\@as(?[]const u8, null)) |clean|#"
+
+mutate "transcript: a resumed writer on a full file writes no second marker" "$X" \
+  "s#            if \\(self\\.written >= self\\.cap\\) self\\.truncated = true;\n##"
+
+mutate "transcript: the truncated marker counts toward the size" "$X" \
+  "s#            self\\.written \\+= marker\\.len;\n##"
+
 mutate "transcript: the file is private to the operator" "$X" \
   "s#\@as\\(c\\.mode_t, 0o600\\)#\@as(c.mode_t, 0o644)#"
 
@@ -811,7 +823,7 @@ mutate "turn: the transcript ends with an end line" "$U" \
   "s#    try tx\\.end\\(arena, stop, steps, null\\);\n##"
 
 mutate "mission: a role turn is given a transcript path" "src/worker/mission.zig" \
-  "s#\\.transcript_path = if \\(cfg\\.trace_path\\) \\|tp\\|#.transcript_path = if (\\@as(?[]const u8, null)) |tp|#"
+  "s#\\.transcript_path = if \\(cfg\\.trace_path != null\\) try#.transcript_path = if (\\@as(?[]const u8, null)) try#"
 
 mutate "mission_boot: --transcript and --format together are usage" "src/worker/mission_boot.zig" \
   "s#    if \\(out\\.transcript != null and format_set\\) return error\\.Usage;\n##"

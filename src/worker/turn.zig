@@ -692,17 +692,16 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
 
         switch (res) {
             .err => |code| {
+                defer self.gpa.free(code);
                 // With a router, a failed provider escalates to the next
                 // ladder attempt instead of failing the turn; the failed
                 // call does not count as a step.
                 if (router_fn != null) {
                     try tx.failure(arena, steps + 1, code);
-                    self.gpa.free(code);
                     attempt += 1;
                     state = try Fsm.apply(state, .provider_retry); // → provisioning
                     continue :turn;
                 }
-                defer self.gpa.free(code);
                 state = try Fsm.apply(state, .provider_error); // → failed
                 try trace_mod.emit(arena, trace_path, .{ .turn_end = .{
                     .turn_id = turn_id orelse "",

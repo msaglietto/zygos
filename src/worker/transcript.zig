@@ -203,18 +203,21 @@ pub const Writer = struct {
     /// `body` is the JSON fields of one object, no braces.
     fn put(self: *Writer, arena: std.mem.Allocator, closing: bool, body: []const u8) error{OutOfMemory}!void {
         const path = self.path orelse return;
-        if (self.truncated and !closing) return;
         if (!self.ready) {
-            // A resume appends to the same file: the cap counts what is there.
+            // A resume appends to the same file: the cap counts what is there,
+            // and a file already at the cap keeps its one marker.
             makeDir(path);
             self.written = fileSize(path);
             self.ready = true;
+            if (self.written >= self.cap) self.truncated = true;
         }
+        if (self.truncated and !closing) return;
         const line = try std.fmt.allocPrint(arena, "{s}\n", .{try redactLine(arena, try std.fmt.allocPrint(arena, "{{{s}}}", .{body}))});
         if (!closing and self.written + line.len > self.cap) {
             self.truncated = true;
             const marker = try std.fmt.allocPrint(arena, "{{\"kind\":\"truncated\",\"cap_bytes\":{d}}}\n", .{self.cap});
             appendLine(path, marker);
+            self.written += marker.len;
             return;
         }
         appendLine(path, line);
@@ -234,21 +237,41 @@ pub const Writer = struct {
 /// when something changed, so an untouched line stays byte-identical.
 fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
     var v = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch return agui.redact(arena, line);
-    if (!try redactValue(arena, &v)) return line;
+    const changed = redactValue(arena, &v, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return agui.redact(arena, line),
+    };
+    if (!changed) return line;
     return jsonx.rawJson(arena, v);
 }
 
-fn redactValue(arena: std.mem.Allocator, v: *json.Value) error{OutOfMemory}!bool {
+/// Nesting levels redaction follows, counting a string that holds JSON as one
+/// more level. Deeper input is redacted as flat text: no stack to overflow,
+/// and a value `rawJson` can still write (it stops at 256).
+const max_depth = 64;
+
+const RedactError = error{ OutOfMemory, TooDeep };
+
+fn redactValue(arena: std.mem.Allocator, v: *json.Value, depth: usize) RedactError!bool {
     var changed = false;
     switch (v.*) {
-        .string => |str| if (try redactString(arena, str)) |clean| {
+        .string => |str| if (try redactString(arena, str, depth)) |clean| {
             v.* = .{ .string = clean };
             changed = true;
         },
-        .array => |*arr| for (arr.items) |*item| {
-            if (try redactValue(arena, item)) changed = true;
+        .array => |*arr| {
+            if (depth >= max_depth) return error.TooDeep;
+            // A non-UTF-8 string is written as an array of byte numbers.
+            if (try redactBytes(arena, arr.items, depth)) |clean| {
+                v.* = .{ .string = clean };
+                return true;
+            }
+            for (arr.items) |*item| {
+                if (try redactValue(arena, item, depth + 1)) changed = true;
+            }
         },
         .object => |*obj| {
+            if (depth >= max_depth) return error.TooDeep;
             var it = obj.iterator();
             while (it.next()) |e| {
                 // A secret-named field loses its string value whole: the
@@ -256,7 +279,7 @@ fn redactValue(arena: std.mem.Allocator, v: *json.Value) error{OutOfMemory}!bool
                 if (e.value_ptr.* == .string and secretKey(e.key_ptr.*) and secretValue(e.value_ptr.string)) {
                     e.value_ptr.* = .{ .string = agui_redacted };
                     changed = true;
-                } else if (try redactValue(arena, e.value_ptr)) changed = true;
+                } else if (try redactValue(arena, e.value_ptr, depth + 1)) changed = true;
             }
         },
         else => {},
@@ -264,15 +287,46 @@ fn redactValue(arena: std.mem.Allocator, v: *json.Value) error{OutOfMemory}!bool
     return changed;
 }
 
+/// An array of integers in 0..255 is the bytes of a string that is not UTF-8
+/// (`std.json` writes such a string that way). The redacted text as a valid
+/// UTF-8 string, or null when the bytes are not that or hold nothing to hide.
+fn redactBytes(arena: std.mem.Allocator, items: []const json.Value, depth: usize) RedactError!?[]const u8 {
+    if (items.len == 0) return null;
+    const bytes = try arena.alloc(u8, items.len);
+    for (items, bytes) |item, *b| {
+        if (item != .integer or item.integer < 0 or item.integer > 255) return null;
+        b.* = @intCast(item.integer);
+    }
+    const clean = (try redactString(arena, bytes, depth)) orelse return null;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < clean.len) {
+        const n = std.unicode.utf8ByteSequenceLength(clean[i]) catch 1;
+        if (n > 1 and i + n <= clean.len and std.unicode.utf8ValidateSlice(clean[i..][0..n])) {
+            try out.appendSlice(arena, clean[i..][0..n]);
+            i += n;
+        } else {
+            if (clean[i] < 0x80) try out.append(arena, clean[i]) else try out.appendSlice(arena, "\u{FFFD}");
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
 const agui_redacted = "[REDACTED]";
 
 /// The redacted text of `s`, or null when `s` holds nothing to hide.
-fn redactString(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}!?[]const u8 {
+fn redactString(arena: std.mem.Allocator, s: []const u8, depth: usize) RedactError!?[]const u8 {
     var text = s;
     const lead = std.mem.trimStart(u8, s, " \t\r\n");
     if (lead.len > 0 and (lead[0] == '{' or lead[0] == '[')) nested: {
         var inner = json.parseFromSliceLeaky(json.Value, arena, s, .{}) catch break :nested;
-        if (try redactValue(arena, &inner)) text = try jsonx.rawJson(arena, inner);
+        // Too deep to follow: the flat text is all that is redacted.
+        const changed = redactValue(arena, &inner, depth + 1) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => break :nested,
+        };
+        if (changed) text = try jsonx.rawJson(arena, inner);
     }
     const clean = try agui.redact(arena, text);
     return if (std.mem.eql(u8, clean, s)) null else clean;
@@ -605,4 +659,75 @@ test "roleTurnId: a long step id is cut so the file stays readable" {
     const id = try roleTurnId(arena, 7, "s" ** 300);
     try testing.expectEqual(max_id_bytes, id.len);
     try testing.expect(validId(id));
+}
+
+test "redaction: input nested past the depth limit is redacted flat, never followed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A tool result whose text is 300 arrays deep around a secret.
+    const deep = "[" ** 300 ++ "{\"password\":\"sample-secret-123\"}" ++ "]" ** 300;
+    const msg = try std.fmt.allocPrint(arena, "{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":{f}}}]}}", .{json.fmt(deep, .{})});
+    const out = try redactLine(arena, try std.fmt.allocPrint(arena, "{{\"message\":{s}}}", .{msg}));
+    try testing.expect(std.mem.indexOf(u8, out, "sample-secret-123") == null);
+    _ = try json.parseFromSliceLeaky(json.Value, arena, out, .{});
+
+    // The line itself too deep: the whole line is redacted flat.
+    const line = try std.fmt.allocPrint(arena, "{s}{{\"token\":\"sk-abcdefghijklmnopqrstuvwxyz0123\"}}{s}", .{ "[" ** 300, "]" ** 300 });
+    const flat = try redactLine(arena, line);
+    try testing.expect(std.mem.indexOf(u8, flat, "sk-abcdefghijklmnopqrstuvwxyz0123") == null);
+
+    // A very deep tool output does not overflow the stack.
+    const huge = "[" ** 100_000 ++ "]" ** 100_000;
+    const big = try std.fmt.allocPrint(arena, "{{\"output\":{f}}}", .{json.fmt(huge, .{})});
+    _ = try redactLine(arena, big);
+}
+
+test "redaction: a non-UTF-8 tool output, written as byte numbers, is redacted" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const output = "API_KEY=\"abcdefgh12345678\"\n{\"password\": \"hunter2hunter2xx\"}\nbin:\xff\xfe";
+    const reply = try std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(output, .{})});
+    const msg = try std.fmt.allocPrint(arena, "{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":{f},\"is_error\":false}}]}}", .{json.fmt(reply, .{})});
+    var w: Writer = .{ .path = try pathFor(arena, dir, "bytes") };
+    try w.results(arena, 1, msg, &.{});
+
+    const text = try read(testing.allocator, dir, "bytes");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "abcdefgh12345678") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "hunter2hunter2xx") == null);
+    // Redacted text, not byte numbers.
+    try testing.expect(std.mem.indexOf(u8, text, "[REDACTED]") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "65,80,73") == null);
+}
+
+test "writer: a resumed writer on a full file adds no second marker and no content" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try pathFor(arena, dir, "full");
+
+    var first: Writer = .{ .path = path, .cap = 200 };
+    try first.note(arena, 1, "a" ** 140);
+    try first.note(arena, 2, "b" ** 300); // past the cap; the marker fills the rest
+    var second: Writer = .{ .path = path, .cap = 200 };
+    try second.note(arena, 3, "later-note");
+    try second.end(arena, "end_turn", 3, null);
+
+    const text = try read(testing.allocator, dir, "full");
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"kind\":\"truncated\""));
+    try testing.expect(std.mem.indexOf(u8, text, "later-note") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\"") != null);
 }

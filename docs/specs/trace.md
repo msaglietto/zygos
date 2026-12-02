@@ -207,14 +207,20 @@ first reply?").
   rule and shape rule as the AG-UI projection, see "Redaction" above). A
   string that is itself JSON (a tool result holds the tool's JSON reply) is
   parsed and scrubbed level by level, so quotes escaped any number of times
-  are seen as quotes. A string field whose key names a secret (`api_key`,
+  are seen as quotes. Nesting is followed 64 levels (a string holding JSON
+  counts as one); beyond that the text is scrubbed flat. Tool output that is
+  not UTF-8 reaches the line as an array of byte numbers; such an array is
+  decoded, scrubbed, and written back as a string with the bad bytes
+  replaced by U+FFFD. A string field whose key names a secret (`api_key`,
   `password`, ...) is replaced whole. A line with nothing to hide is written
   byte for byte. The scrub is best effort: it does not know a secret that
   has no key-like name or prefix. The system prompt and tool-call inputs are
   scrubbed like the rest.
 - **Size.** At most 8 MiB per file (`transcript.max_bytes`); a writer that
-  opens a file a resumed turn already wrote counts those bytes. The line that
-  would cross it is dropped, one `truncated` line is written in its place,
-  and from then on only the `end` line is written. No other limit.
+  opens a file a resumed turn already wrote counts those bytes, and one that
+  opens a file already at the cap writes nothing but the `end` line. The line
+  that would cross the cap is dropped, one `truncated` line is written in its
+  place (it counts toward the size), and from then on only the `end` line is
+  written. No other limit.
 - **Reading.** `zygos mission trace <planning-dir> --transcript <turn_id>`
   prints the file with terminal controls removed (see `mission-cli.md`).
