@@ -11,6 +11,7 @@ const assembler_mod = @import("../worker/anthropic.zig");
 const channel_mod = @import("../kernel/channel.zig");
 const stream_guard = @import("stream_guard.zig");
 const context_limit = @import("../worker/context_limit.zig");
+const retry = @import("retry.zig");
 
 const log = std.log.scoped(.anthropic);
 
@@ -30,9 +31,14 @@ pub const StreamOptions = struct {
     /// Mirrors the openai client: a silent-but-open connection must not
     /// park the worker thread forever.
     idle_timeout_ms: u64 = stream_guard.default_idle_ms,
+    /// Remaining wall clock of the caller, in ms: a retry whose wait would
+    /// run past it is not made (docs/specs/retry.md). Null = no deadline.
+    retry_budget_ms: ?u64 = null,
+    /// Sleep and clocks for the retry waits; null = the real ones. Tests inject.
+    retry_env: ?retry.Env = null,
 };
 
-pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, BadStream };
+pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream };
 
 /// Blocking call: POST /v1/messages with stream:true, push text deltas into
 /// `sender` (closed on return), return the assembled terminal message as
@@ -73,90 +79,167 @@ pub fn streamMessages(
         return error.HttpInvalidUrl;
     };
 
-    var client: std.http.Client = .{ .allocator = gpa, .io = io };
-    defer client.deinit();
-
-    var req = client.request(.POST, uri, .{
-        .extra_headers = &.{
-            .{ .name = "x-api-key", .value = opts.api_key },
-            .{ .name = "anthropic-version", .value = opts.anthropic_version },
-            .{ .name = "content-type", .value = "application/json" },
-            .{ .name = "accept", .value = "text/event-stream" },
+    var attempt: Attempt = .{
+        .gpa = gpa,
+        .io = io,
+        .opts = opts,
+        .uri = uri,
+        .body = body,
+        .sender = sender,
+    };
+    var io_env: retry.IoEnv = .{ .io = io };
+    const env = opts.retry_env orelse io_env.env();
+    attempt.env = env;
+    var trail: retry.Trail = .{};
+    const out = retry.run([]u8, AttemptError, env, opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
+        error.Retryable => {
+            log.warn("anthropic model {s}: still failing after {d} retries", .{ opts.model, trail.len });
+            return error.RetriesExhausted;
         },
-    }) catch |err| {
-        log.warn("request setup failed: {t}", .{err});
-        return error.HttpRequestFailed;
+        else => |e| return e,
     };
-    defer req.deinit();
-
-    // Declared after req so its deinit (stop + join) runs BEFORE req.deinit:
-    // the guard must never shut down a socket that has been freed.
-    var shutdown_ctx: ShutdownCtx = undefined;
-    var guard: ?stream_guard.StreamGuard = null;
-    defer if (guard) |*g| g.deinit();
-    if (opts.idle_timeout_ms > 0) {
-        if (req.connection) |conn| {
-            shutdown_ctx = .{ .stream = conn.stream_reader.stream, .io = io };
-            guard = stream_guard.StreamGuard.init(
-                opts.idle_timeout_ms,
-                @ptrCast(&shutdown_ctx),
-                &ShutdownCtx.fire,
-            );
-            // A guard that fails to spawn degrades to the old unguarded
-            // behavior rather than failing the request.
-            guard.?.start() catch {
-                guard.?.deinit();
-                guard = null;
-            };
-        }
-    }
-
-    req.transfer_encoding = .{ .content_length = body.len };
-    req.sendBodyComplete(body) catch |err| {
-        log.warn("request send failed: {t}", .{err});
-        return error.HttpSendFailed;
-    };
-
-    var redirect_buf: [1024]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch |err| {
-        log.warn("response head failed: {t}", .{err});
-        return error.HttpReceiveFailed;
-    };
-    if (guard) |*g| g.poke();
-    if (response.head.status != .ok) {
-        log.warn("anthropic answered {d}", .{@intFromEnum(response.head.status)});
-        // Decide on the status first, so a body is touched only when its
-        // wording can matter: a 413 is too long outright, and only a 400
-        // gets its body read. (The `content_encoding != .compress` check below
-        // is defensive only: std.http.Client.receiveHead already rejects
-        // encodings outside gzip, deflate and identity.)
-        const status = @intFromEnum(response.head.status);
-        if (status == 413) return error.ContextTooLong;
-        // std.http.Client asks for gzip/deflate and `reader()` would hand back
-        // the compressed bytes, hiding the provider's wording.
-        if (status == 400 and response.head.content_encoding != .compress) {
-            var err_buf: [16 * 1024]u8 = undefined;
-            var err_decompress: std.http.Decompress = undefined;
-            var err_window: [std.compress.flate.max_window_len]u8 = undefined;
-            const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
-            if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
-        }
-        return error.ApiError;
-    }
-
-    var transfer_buf: [16 * 1024]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    return processSse(gpa, reader, sender, if (guard) |*g| g else null);
+    defer gpa.free(out);
+    return retry.withTrail(gpa, out, &trail);
 }
+
+const AttemptError = StreamError || error{Retryable};
+
+/// One request/response cycle. A fresh client and connection per try; the
+/// stream's sender is owned by `streamMessages` and outlives every try.
+const Attempt = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: StreamOptions,
+    uri: std.Uri,
+    body: []u8,
+    sender: ?*channel_mod.Sender,
+    /// The retry clocks, for a `Retry-After` HTTP-date.
+    env: retry.Env = undefined,
+
+    /// `error.Retryable` (with `hint` filled) when the provider said "try
+    /// again" or the connection dropped before any output; see retry.zig.
+    fn once(self: *Attempt, hint: *retry.Hint) AttemptError![]u8 {
+        const gpa = self.gpa;
+        const io = self.io;
+        const opts = self.opts;
+        const uri = self.uri;
+        const body = self.body;
+
+        var client: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer client.deinit();
+
+        var req = client.request(.POST, uri, .{
+            .extra_headers = &.{
+                .{ .name = "x-api-key", .value = opts.api_key },
+                .{ .name = "anthropic-version", .value = opts.anthropic_version },
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "accept", .value = "text/event-stream" },
+            },
+        }) catch |err| {
+            log.warn("request setup failed: {t}", .{err});
+            return error.HttpRequestFailed;
+        };
+        defer req.deinit();
+
+        // Declared after req so its deinit (stop + join) runs BEFORE req.deinit:
+        // the guard must never shut down a socket that has been freed.
+        var shutdown_ctx: ShutdownCtx = undefined;
+        var guard: ?stream_guard.StreamGuard = null;
+        defer if (guard) |*g| g.deinit();
+        if (opts.idle_timeout_ms > 0) {
+            if (req.connection) |conn| {
+                shutdown_ctx = .{ .stream = conn.stream_reader.stream, .io = io };
+                guard = stream_guard.StreamGuard.init(
+                    opts.idle_timeout_ms,
+                    @ptrCast(&shutdown_ctx),
+                    &ShutdownCtx.fire,
+                );
+                // A guard that fails to spawn degrades to the old unguarded
+                // behavior rather than failing the request.
+                guard.?.start() catch {
+                    guard.?.deinit();
+                    guard = null;
+                };
+            }
+        }
+
+        req.transfer_encoding = .{ .content_length = body.len };
+        req.sendBodyComplete(body) catch |err| {
+            log.warn("request send failed: {t}", .{err});
+            // A silent provider the idle guard cut off is not asked again.
+            if (guard != null and shutdown_ctx.fired.load(.acquire)) return error.HttpSendFailed;
+            return error.Retryable;
+        };
+
+        var redirect_buf: [1024]u8 = undefined;
+        var response = req.receiveHead(&redirect_buf) catch |err| {
+            log.warn("response head failed: {t}", .{err});
+            // Only a connection that died is asked again; a redirect, a bad
+            // head or an unsupported encoding fails the same way every time.
+            const dropped = switch (err) {
+                error.ReadFailed, error.WriteFailed, error.HttpConnectionClosing, error.HttpRequestTruncated => true,
+                else => false,
+            };
+            if (!dropped or (guard != null and shutdown_ctx.fired.load(.acquire))) return error.HttpReceiveFailed;
+            return error.Retryable;
+        };
+        if (guard) |*g| g.poke();
+        if (response.head.status != .ok) {
+            const status: u16 = @intFromEnum(response.head.status);
+            log.warn("anthropic answered {d}", .{status});
+            if (retry.retryableStatus(status)) {
+                var it = response.head.iterateHeaders();
+                hint.* = .{ .status = status, .retry_after_ms = retry.retryAfterFromHeaders(&it, self.env.wallMs()) };
+                return error.Retryable;
+            }
+            // Decide on the status first, so a body is touched only when its
+            // wording can matter: a 413 is too long outright, and only a 400
+            // gets its body read. (The `content_encoding != .compress` check below
+            // is defensive only: std.http.Client.receiveHead already rejects
+            // encodings outside gzip, deflate and identity.)
+            if (status == 413) return error.ContextTooLong;
+            // std.http.Client asks for gzip/deflate and `reader()` would hand back
+            // the compressed bytes, hiding the provider's wording.
+            if (status == 400 and response.head.content_encoding != .compress) {
+                var err_buf: [16 * 1024]u8 = undefined;
+                var err_decompress: std.http.Decompress = undefined;
+                var err_window: [std.compress.flate.max_window_len]u8 = undefined;
+                const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
+                if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+            }
+            return error.ApiError;
+        }
+
+        var head_it = response.head.iterateHeaders();
+        if (!retry.isEventStream(&head_it)) {
+            // A 200 that is not a stream is the provider's answer, not a drop.
+            log.warn("200 without an event stream; not asked again", .{});
+            return error.ApiError;
+        }
+
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        var progress: retry.Progress = .{};
+        return pump(gpa, reader, self.sender, if (guard) |*g| g else null, &progress) catch |err| {
+            const idle_cut = guard != null and shutdown_ctx.fired.load(.acquire);
+            if (err == error.BadStream and progress.retryable() and !idle_cut) return error.Retryable;
+            return err;
+        };
+    }
+};
 
 /// Fire target for the idle guard: erroring the blocked socket read is the
 /// only way to unpark a silent-but-open provider connection.
 const ShutdownCtx = struct {
     stream: std.Io.net.Stream,
     io: std.Io,
+    /// Set when the guard cut the connection: that failure is the provider's
+    /// silence, not a drop, and is not asked again.
+    fired: std.atomic.Value(bool) = .init(false),
 
     fn fire(ctx: *anyopaque) void {
         const self: *ShutdownCtx = @ptrCast(@alignCast(ctx));
+        self.fired.store(true, .release);
         log.warn("stream idle timeout: shutting down provider socket", .{});
         self.stream.shutdown(self.io, .both) catch {};
     }
@@ -170,6 +253,19 @@ pub fn processSse(
     reader: *std.Io.Reader,
     sender: ?*channel_mod.Sender,
     guard: ?*stream_guard.StreamGuard,
+) StreamError![]u8 {
+    var progress: retry.Progress = .{};
+    return pump(gpa, reader, sender, guard, &progress);
+}
+
+/// `processSse` that also reports how far the stream got (`progress`), so the
+/// caller can tell a drop before any output (asked again) from one after.
+fn pump(
+    gpa: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    sender: ?*channel_mod.Sender,
+    guard: ?*stream_guard.StreamGuard,
+    progress: *retry.Progress,
 ) StreamError![]u8 {
     var decoder = sse.Decoder.init(gpa);
     defer decoder.deinit();
@@ -191,6 +287,8 @@ pub fn processSse(
             break :read reader.readVec(&buffers) catch |err| switch (err) {
                 error.EndOfStream => break :stream,
                 error.ReadFailed => {
+                    progress.dropped = true;
+                    progress.output = progress.output or assembler.streamed;
                     log.warn("stream read failed: buffered={d}, activity_updates={d}", .{
                         reader.bufferedLen(), if (guard) |g| g.pokes else 0,
                     });
@@ -217,12 +315,20 @@ pub fn processSse(
                 },
                 error.Incomplete => unreachable,
             };
-            if (delta) |text| pushDelta(sender, text);
+            if (delta) |text| {
+                if (text.len > 0) progress.output = true;
+                pushDelta(sender, text);
+            }
             if (assembler.isDone()) break :stream;
         }
     }
 
-    const msg = assembler.message() catch return error.BadStream;
+    const msg = assembler.message() catch {
+        // The stream ended without a complete message.
+        progress.dropped = true;
+        progress.output = progress.output or assembler.streamed;
+        return error.BadStream;
+    };
     return renderMessage(gpa, msg) catch return error.OutOfMemory;
 }
 
@@ -470,6 +576,231 @@ test "processSse surfaces API error events" {
         "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"later\"}}\n\n";
     var reader: std.Io.Reader = .fixed(fixture);
     try testing.expectError(error.ApiError, processSse(testing.allocator, &reader, null, null));
+}
+
+test "pump: a stream that ends before any text may be asked again, one that ended after text may not" {
+    const head_only =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":3}}}\n\n";
+    var r1: std.Io.Reader = .fixed(head_only);
+    var p1: retry.Progress = .{};
+    try testing.expectError(error.BadStream, pump(testing.allocator, &r1, null, null, &p1));
+    try testing.expect(p1.retryable());
+
+    const after_text = head_only ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+    var r2: std.Io.Reader = .fixed(after_text);
+    var p2: retry.Progress = .{};
+    try testing.expectError(error.BadStream, pump(testing.allocator, &r2, null, null, &p2));
+    try testing.expect(p2.output);
+    try testing.expect(!p2.retryable());
+}
+
+const fake_net = @import("fake_net_io.zig");
+
+const SleepLog = fake_net.SleepLog;
+
+fn callFake(net: *fake_net.FakeNetIo, log_: *SleepLog, budget: ?u64) StreamError![]u8 {
+    net.init();
+    return streamMessages(testing.allocator, net.io, .{
+        .api_key = "offline-fixture",
+        .model = "fixture",
+        .messages_json = "[]",
+        .max_tokens = 64,
+        .base_url = "http://fixture.invalid",
+        .idle_timeout_ms = 0,
+        .retry_env = log_.env(),
+        .retry_budget_ms = budget,
+    }, null);
+}
+
+const reply_429 = fake_net.httpReply("429 Too Many Requests", "", "{\"error\":\"slow down\"}");
+const reply_ok = fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", fixture_text_stream);
+
+test "streamMessages over a scripted network: 429, 429, 200 is one reply that records the retries" {
+    const replies = [_][]const u8{ reply_429, reply_429, reply_ok };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 3), net.connects);
+    try testing.expectEqualSlices(u64, &.{ 2_000, 8_000 }, log_.slept[0..log_.n]);
+    try testing.expect(std.mem.indexOf(u8, out, "\"retries\":[{\"status\":429,\"wait_ms\":2000},{\"status\":429,\"wait_ms\":8000}]") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"stop_reason\":\"end_turn\"") != null);
+}
+
+test "streamMessages over a scripted network: a 400 fails at once, no retry, no sleep" {
+    const replies = [_][]const u8{fake_net.httpReply("400 Bad Request", "", "{\"error\":{\"message\":\"bad\"}}")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ApiError, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamMessages over a scripted network: 401, 403 and a too-long 413 are not retried" {
+    inline for (.{ "401 Unauthorized", "403 Forbidden" }) |line| {
+        const replies = [_][]const u8{fake_net.httpReply(line, "", "{}")};
+        var net: fake_net.FakeNetIo = .{ .replies = &replies };
+        var log_: SleepLog = .{};
+        try testing.expectError(error.ApiError, callFake(&net, &log_, null));
+        try testing.expectEqual(@as(usize, 1), net.connects);
+    }
+    const replies = [_][]const u8{fake_net.httpReply("413 Payload Too Large", "", "")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamMessages over a scripted network: a 400 with the context-too-long wording is ContextTooLong, one connection, no retry" {
+    const replies = [_][]const u8{fake_net.httpReply("400 Bad Request", "", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 215000 tokens > 200000 maximum\"}}")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamMessages over a scripted network: a 429 then a context-too-long 400 is ContextTooLong after one retry" {
+    const replies = [_][]const u8{ reply_429, fake_net.httpReply("400 Bad Request", "", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 215000 tokens > 200000 maximum\"}}") };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 2), net.connects);
+    try testing.expectEqual(@as(usize, 1), log_.n);
+}
+
+test "streamMessages over a scripted network: Retry-After 5 is slept as 5000 ms, 600 is capped at 60000" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("429 Too Many Requests", "Retry-After: 5\r\n", ""),
+        fake_net.httpReply("503 Service Unavailable", "retry-after: 600\r\n", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u64, &.{ 5_000, 60_000 }, log_.slept[0..log_.n]);
+}
+
+test "streamMessages over a scripted network: three 503s then a fourth give up (the ladder moves on)" {
+    const replies = [_][]const u8{fake_net.httpReply("503 Service Unavailable", "", "")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.RetriesExhausted, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 4), net.connects);
+    try testing.expectEqualSlices(u64, &.{ 2_000, 8_000, 30_000 }, log_.slept[0..log_.n]);
+}
+
+test "streamMessages over a scripted network: 500, 502 and 529 are retried too" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("500 Internal Server Error", "", ""),
+        fake_net.httpReply("502 Bad Gateway", "", ""),
+        fake_net.httpReply("529 Overloaded", "", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 4), net.connects);
+}
+
+test "streamMessages over a scripted network: a wait past the wall clock fails now" {
+    const replies = [_][]const u8{reply_429};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.RetriesExhausted, callFake(&net, &log_, 1_500));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamMessages over a scripted network: a connection that closes before any reply is retried" {
+    const replies = [_][]const u8{ "", reply_ok };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 2), net.connects);
+    try testing.expect(std.mem.indexOf(u8, out, "\"retries\":[{\"status\":0,\"wait_ms\":2000}]") != null);
+}
+
+test "streamMessages over a scripted network: a stream cut after output is not retried" {
+    const cut_body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1}}}\n\n" ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", cut_body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a Retry-After HTTP-date is measured on the injected wall clock" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("429 Too Many Requests", "Retry-After: Thu, 01 Jan 1970 00:00:10 GMT\r\n", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{ .wall_ms = 4_000 };
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u64, &.{6_000}, log_.slept[0..log_.n]);
+}
+
+test "scripted network: a hostile Retry-After date falls back to the 2 s backoff" {
+    const replies = [_][]const u8{
+        fake_net.httpReply("429 Too Many Requests", "Retry-After: Wed, 21 Oct 300000000 07:28:00 GMT\r\n", ""),
+        reply_ok,
+    };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    const out = try callFake(&net, &log_, null);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u64, &.{2_000}, log_.slept[0..log_.n]);
+}
+
+test "scripted network: a redirect fails at once, it is not a dropped connection" {
+    const replies = [_][]const u8{fake_net.httpReply("302 Found", "location: http://elsewhere.invalid/x\r\n", "")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.HttpReceiveFailed, callFake(&net, &log_, null));
+    // The client followed the redirect loop itself (its own cap); no retry wait.
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a 200 that is not an event stream fails at once" {
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/html\r\n", "<html>maintenance</html>")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ApiError, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "scripted network: a stream cut after thinking or a tool call start is not retried" {
+    const msg_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1}}}\n\n";
+    const bodies = [_][]const u8{
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+        msg_start ++ "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"co\"}}\n\n",
+    };
+    inline for (bodies) |body| {
+        const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+        var net: fake_net.FakeNetIo = .{ .replies = &replies };
+        var log_: SleepLog = .{};
+        try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+        try testing.expectEqual(@as(usize, 1), net.connects);
+        try testing.expectEqual(@as(usize, 0), log_.n);
+    }
 }
 
 test "truncated stream (no message_stop) is BadStream, not a crash" {

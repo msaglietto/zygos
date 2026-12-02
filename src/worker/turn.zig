@@ -636,14 +636,21 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
             ch.reader.access_key,
         ) catch return error.Failed;
 
+        // A provider that retries a refused call never waits past the turn's
+        // wall clock: it is told how much is left.
+        const retry_budget_part: []const u8 = if (wall_clock_ms) |wall|
+            try std.fmt.allocPrint(arena, ",\"retry_budget_ms\":{d}", .{wall -| elapsedMs(started_ms)})
+        else
+            "";
         const provider_request = try std.fmt.allocPrint(arena,
-            \\{{"model":{f},"system":{f},"messages":[{s}],"tools":{s},
+            \\{{"model":{f},"system":{f},"messages":[{s}],"tools":{s}{s},
             \\ "stream_channel":{{"channel_id":{f},"access_key":{f},"direction":"write"}}}}
         , .{
             json.fmt(step_model, .{}),
             json.fmt(system, .{}),
             try joinComma(arena, transcript.items),
             tools_json,
+            retry_budget_part,
             json.fmt(ch.writer.channel_id, .{}),
             json.fmt(ch.writer.access_key, .{}),
         });
@@ -706,6 +713,11 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     return error.Failed;
                 if (msg != .object) return error.Failed;
                 const stop_reason = strField(msg.object, "stop_reason") orelse "end_turn";
+
+                // Calls the provider worker asked again before this reply came
+                // (docs/specs/retry.md): one trace line each. `attempt` on the
+                // step stays the router rung.
+                try emitProviderRetries(arena, trace_path, msg.object, turn_id orelse "", steps + 1, step_provider, step_model);
 
                 // The endpoint refused the request as too long. Shorten
                 // harder (every eligible old result, the last few whole) and
@@ -1064,6 +1076,34 @@ fn continueAfterCutoff(
         "{{\"role\":\"user\",\"content\":{f}}}",
         .{json.fmt(note, .{})},
     ));
+}
+
+/// One `provider_retry` trace event per entry of the reply's `retries` array
+/// (`{status, wait_ms}`, in order). The first retry is try 2. Tolerant: a
+/// missing or malformed array is no retries.
+fn emitProviderRetries(
+    arena: std.mem.Allocator,
+    trace_path: ?[]const u8,
+    reply: json.ObjectMap,
+    turn_id: []const u8,
+    step: usize,
+    provider: []const u8,
+    model: []const u8,
+) !void {
+    const v = reply.get("retries") orelse return;
+    if (v != .array) return;
+    for (v.array.items, 0..) |item, i| {
+        if (item != .object) continue;
+        try trace_mod.emit(arena, trace_path, .{ .provider_retry = .{
+            .turn_id = turn_id,
+            .step = @intCast(step),
+            .provider = provider,
+            .model = model,
+            .try_no = @intCast(i + 2),
+            .status = intField(item.object, "status"),
+            .wait_ms = intField(item.object, "wait_ms"),
+        } });
+    }
 }
 
 fn elapsedMs(started_ms: i64) u64 {
@@ -3017,6 +3057,76 @@ test "too long: the resend is marked in the trace" {
     const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
     defer testing.allocator.free(text);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"retry\":\"context_too_long\""));
+}
+
+// -- Provider retries (docs/specs/retry.md) ---------------------------------
+
+const retried_msg =
+    \\{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"retries":[{"status":429,"wait_ms":2000},{"status":429,"wait_ms":8000}]}
+;
+
+/// A trace file in a tmp dir; `path` is the events.jsonl inside it.
+fn traceFixture(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    return std.fmt.bufPrint(buf, "{s}/events.jsonl", .{dir});
+}
+
+test "retries: a reply that took three tries traces the retries and keeps the rung" {
+    const script = [_][]const u8{retried_msg};
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tpath = try traceFixture(&tmp, &buf);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator,
+        \\{"model":"fake-1","system":"s","max_steps":4,"turn_id":"tr","trace_path":TRACEPATH,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],"tools":[]}
+    , "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\"event\":\"provider_retry\""));
+    try testing.expect(std.mem.indexOf(u8, text, "\"try\":2,\"status\":429,\"wait_ms\":2000") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"try\":3,\"status\":429,\"wait_ms\":8000") != null);
+    // The router rung is not a retry count.
+    try testing.expect(std.mem.indexOf(u8, text, "\"attempt\":0") != null);
+}
+
+test "retries: the provider is told how much wall clock is left, and only under a wall clock" {
+    const script = [_][]const u8{end_turn_msg};
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const res = try h.runTurnCall(
+        \\{"model":"fake-1","system":"s","max_steps":4,"wall_clock_ms":60000,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],"tools":[]}
+    );
+    defer res.deinit(testing.allocator);
+    const sent = h.provider.last_request orelse return error.NoRequest;
+    const at = std.mem.indexOf(u8, sent, "\"retry_budget_ms\":") orelse return error.NoBudget;
+    const n = try std.fmt.parseInt(u64, std.mem.sliceTo(sent[at + "\"retry_budget_ms\":".len ..], ','), 10);
+    try testing.expect(n > 0 and n <= 60_000);
+
+    var h2 = try Harness.init(testing.allocator, &script);
+    defer h2.deinit();
+    const res2 = try h2.runTurnCall(
+        \\{"model":"fake-1","system":"s","max_steps":4,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],"tools":[]}
+    );
+    defer res2.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, h2.provider.last_request.?, "retry_budget_ms") == null);
 }
 
 // -- Cut-off replies and bad tool arguments (docs/specs/turn.md) -----------

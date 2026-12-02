@@ -320,6 +320,17 @@ stops, nothing to shorten stops without a retry. `context_limit.zig`: the
 status and wording rules. The HTTP read of the error body is covered by the
 manual provider smoke only.
 
+## Provider retries
+
+The provider clients ask the provider again on 429, 500, 502, 503, 529 and on a
+connection that drops before any output (docs/specs/retry.md), so a provider
+failure the turn sees is one that outlasted three retries or was never
+retryable. The turn adds `"retry_budget_ms"` (the wall clock left) to the
+provider request when it has `wall_clock_ms`, so a retry wait never runs past
+the turn's deadline, and writes a `provider_retry` trace event for each retry the
+reply reports in its `retries` array. It does not count them as steps or as
+router attempts, and `context_too_long` replies are not retries.
+
 ## Cut-off replies and bad tool arguments
 
 **Cut off.** A reply that ends `max_tokens` (Anthropic `stop_reason`, chat

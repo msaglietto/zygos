@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [6.1.0] - 2026-12-02
+
+### Added
+
+- A provider that says "try again" is asked again before the run moves on. HTTP 429, 500, 502, 503 and 529, and a connection that drops before any output, are retried on the same model up to 3 times, after 2 s, 8 s and 30 s. A `Retry-After` header (seconds or an HTTP date) replaces the wait and is capped at 60 s. Only when the retries are used up does the router move to the next model, and without a router the turn fails as before. Never retried: 400, 401, 403 and every other status; the too-long refusal, which keeps its own single shrink-and-resend; a stream that already showed anything live; a provider that went silent and was cut off by the idle timeout. A retry is started only when its wait plus 5 s still fits the turn's wall clock (`--timeout-ms` of `zygos task run`); otherwise the call fails at once. A drop is only a real connection failure (not a redirect or a bad head), and a 200 that is not an event stream is not retried. Anything already shown live (text, thinking, a tool call) ends the retries. An abort is not seen until the retries end: up to three waits of at most 60 s each, plus the attempts. See `docs/specs/retry.md`.
+- New trace event `provider_retry` (`turn_id`, `step`, `provider`, `model`, `try`, `status`, `wait_ms`), one per retry, written when the call returns; `zygos mission trace`, the TUI log and the AG-UI projection (`zygos.provider_retry`) show it. `attempt` on the `step` event is still the router rung. A call that ran out of retries writes none; the log has `[retry] (warn)` lines.
+- The provider reply on the bus gains an optional `retries` array (`{status, wait_ms}`), and the turn's provider request an optional `retry_budget_ms` (the wall clock left). Workers that do not send or read them behave as before.
+
 ## [6.0.0] - 2026-12-02
 
 ### Breaking

@@ -146,6 +146,7 @@ pub const AnthropicProvider = struct {
             .temperature = merged.temperature,
             .base_url = self.base_url,
             .idle_timeout_ms = self.idle_timeout_ms,
+            .retry_budget_ms = if (u32Field(obj, "retry_budget_ms")) |b| @as(u64, b) else null,
         }, if (sender) |*s| s else null) catch |err| {
             if (sender) |*s| s.deinit();
             log.warn("{s} (model {s}): stream failed: {t}", .{ self.name, merged.model, err });

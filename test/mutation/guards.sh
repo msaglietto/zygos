@@ -553,6 +553,96 @@ mutate "providers: the diagnostic names the row" "src/config/providers.zig" \
 mutate "openai translate: text blocks of one user message are separated" "src/worker/openai.zig" \
   "s|if \\(texts\\.items\\.len > 0\\) try texts\\.appendSlice\\(arena, \"\\\\n\\\\n\"\\);\n||"
 
+mutate "retry: a 400 is not a retryable status" "src/net/retry.zig" \
+  "s|429, 500, 502, 503, 529 => true|400, 429, 500, 502, 503, 529 => true|"
+
+mutate "retry: a provider's Retry-After replaces the backoff" "src/net/retry.zig" \
+  "s#    if \\(retry_after_ms\\) \\|ra\\| return \@min\\(ra, retry_after_cap_ms\\);#    if (retry_after_ms) |ra| if (false) return \@min(ra, retry_after_cap_ms);#"
+
+mutate "retry: a provider's Retry-After is capped at 60 s" "src/net/retry.zig" \
+  "s#return \@min\\(ra, retry_after_cap_ms\\);#return ra;#"
+
+mutate "retry: at most three retries" "src/net/retry.zig" \
+  "s|            if \\(retries >= max_retries\\) return err;\n||"
+
+mutate "retry: a wait never runs past the caller's wall clock" "src/net/retry.zig" \
+  "s#if \\(elapsed \\+\\| wait \\+\\| min_attempt_ms > budget\\) return err;#if (false and elapsed +| wait +| min_attempt_ms > budget) return err;#"
+
+mutate "retry: output that already streamed is never asked again" "src/net/retry.zig" \
+  "s|return self\\.dropped and !self\\.output;|return self.dropped;|"
+
+mutate "trace: a provider_retry line keeps its try number" "src/worker/trace_event.zig" \
+  "s|\\.try_no = int\\(obj, \"try\"\\),|.try_no = 0,|"
+
+mutate "turn: the provider's retries are traced" "$U" \
+  "s|    try emitProviderRetries\\([^\n]*\n||"
+
+mutate "turn: the provider is told the wall clock left" "$U" \
+  "s#\\.\\{wall -\\| elapsedMs\\(started_ms\\)\\}#.{\@as(u64, 0) *\\| wall}#"
+
+mutate "net openai: a retryable status is asked again" "src/net/openai.zig" \
+  "s#if \\(retry\\.retryableStatus\\(status\\)\\) \\{#if (false) {#"
+
+mutate "net openai: Retry-After is read from the response" "src/net/openai.zig" \
+  "s#\\.retry_after_ms = retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#.retry_after_ms = null#"
+
+mutate "net openai: a stream cut after output is not asked again" "src/net/openai.zig" \
+  "s#err == error\\.BadStream and progress\\.retryable\\(\\) and !idle_cut#err == error.BadStream and !idle_cut#"
+
+mutate "net anthropic: a retryable status is asked again" "src/net/anthropic.zig" \
+  "s#if \\(retry\\.retryableStatus\\(status\\)\\) \\{#if (false) {#"
+
+mutate "net anthropic: Retry-After is read from the response" "src/net/anthropic.zig" \
+  "s#\\.retry_after_ms = retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#.retry_after_ms = null#"
+
+mutate "net anthropic: a stream cut after output is not asked again" "src/net/anthropic.zig" \
+  "s#err == error\\.BadStream and progress\\.retryable\\(\\) and !idle_cut#err == error.BadStream and !idle_cut#"
+
+mutate "net openai: a connection that closes before any reply is asked again" "src/net/openai.zig" \
+  "s#error\\.ReadFailed, error\\.WriteFailed, error\\.HttpConnectionClosing, error\\.HttpRequestTruncated => true,#error.ReadFailed, error.WriteFailed, error.HttpRequestTruncated => true,#"
+
+mutate "net openai: a head that is not a connection failure is not asked again" "src/net/openai.zig" \
+  "s#(error\\.HttpRequestTruncated => true,\n\\s+)else => false,#\$1else => true,#"
+
+mutate "net openai: a 200 that is not an event stream is not asked again" "src/net/openai.zig" \
+  "s#if \\(!retry\\.isEventStream\\(&head_it\\)\\) \\{#if (false) {#"
+
+mutate "net openai: an HTTP-date Retry-After uses the injected wall clock" "src/net/openai.zig" \
+  "s#retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#retry.retryAfterFromHeaders(&it, 0)#"
+
+mutate "net openai: a drop after thinking or a tool call is not asked again" "src/net/openai.zig" \
+  "s#(progress\\.dropped = true;\n\\s+)progress\\.output = progress\\.output or assembler\\.streamed;(\n\\s+return error\\.BadStream)#\$1\$2#"
+
+mutate "openai assembler: anything shown live counts as streamed output" "src/worker/openai.zig" \
+  "s#        self\\.streamed = true;\n        stream_tap\\.emit#        stream_tap.emit#"
+
+mutate "net anthropic: a connection that closes before any reply is asked again" "src/net/anthropic.zig" \
+  "s#error\\.ReadFailed, error\\.WriteFailed, error\\.HttpConnectionClosing, error\\.HttpRequestTruncated => true,#error.ReadFailed, error.WriteFailed, error.HttpRequestTruncated => true,#"
+
+mutate "net anthropic: a head that is not a connection failure is not asked again" "src/net/anthropic.zig" \
+  "s#(error\\.HttpRequestTruncated => true,\n\\s+)else => false,#\$1else => true,#"
+
+mutate "net anthropic: a 200 that is not an event stream is not asked again" "src/net/anthropic.zig" \
+  "s#if \\(!retry\\.isEventStream\\(&head_it\\)\\) \\{#if (false) {#"
+
+mutate "net anthropic: an HTTP-date Retry-After uses the injected wall clock" "src/net/anthropic.zig" \
+  "s#retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#retry.retryAfterFromHeaders(&it, 0)#"
+
+mutate "net anthropic: a drop after thinking or a tool call is not asked again" "src/net/anthropic.zig" \
+  "s#(progress\\.dropped = true;\n\\s+)progress\\.output = progress\\.output or assembler\\.streamed;(\n\\s+return error\\.BadStream)#\$1\$2#"
+
+mutate "anthropic assembler: anything shown live counts as streamed output" "src/worker/anthropic.zig" \
+  "s#        self\\.streamed = true;\n        stream_tap\\.emit#        stream_tap.emit#"
+
+mutate "retry: a retry needs 5 s left for its attempt" "src/net/retry.zig" \
+  "s#elapsed \\+\\| wait \\+\\| min_attempt_ms > budget#elapsed +| wait > budget#"
+
+mutate "retry: an HTTP-date year out of range is refused" "src/net/retry.zig" \
+  "s#    if \\(year < 1970 or year > 9999\\) return null;\n##"
+
+mutate "retry: a clock far from the date cannot overflow the wait" "src/net/retry.zig" \
+  "s#std\\.math\\.sub\\(i64, at, now_wall_ms\\) catch return null#at - now_wall_ms#"
+
 mutate "logs: an access-log 5xx is an error" "$LG" \
   "s| or isServerErrorAccess\(line\)||"
 
