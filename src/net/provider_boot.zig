@@ -416,9 +416,9 @@ test "merge helper: request model wins; absent model falls to default; neither â
         provider_openai.mergeRequestDefaults(null, 1, 0.5, null, 1, 0.5),
     );
 
-    // max_tokens: neither falls to StreamOptions default 1024
-    const c = try provider_openai.mergeRequestDefaults("m", null, null, "d", null, null);
-    try testing.expectEqual(@as(u32, 1024), c.max_tokens);
+    // max_tokens: neither â‡’ error (no silent default)
+    try testing.expectError(error.Failed, provider_openai.mergeRequestDefaults("m", null, null, "d", null, null));
+    const c = try provider_openai.mergeRequestDefaults("m", 7, null, "d", null, null);
     // temperature: neither stays unset (not emitted)
     try testing.expectEqual(@as(?f64, null), c.temperature);
 }

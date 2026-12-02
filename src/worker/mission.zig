@@ -1757,6 +1757,45 @@ test "executor max_steps retries the task with feedback instead of failing the m
     try testing.expectEqual(@as(usize, 0), m.fail_count); // reset on verify pass
 }
 
+// An executor reply cut off at the output limit, text kept.
+const exec_cut =
+    \\{"stop_reason":"max_tokens","content":[{"type":"text","text":"started the gizmo and ran o"}]}
+;
+
+test "a role turn cut off once continues and the step does not fail" {
+    var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_cut, exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+
+    const req = try h.startReq(testing.allocator, seed_and_gate);
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try expectTerminal(res.ok, "done", "completed");
+
+    // Call 3 is the same executor turn picking up after the cut.
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 5), h.provider.calls);
+    const cont = h.provider.requests.items[3];
+    try testing.expect(std.mem.indexOf(u8, cont, "started the gizmo and ran o") != null);
+    try testing.expect(std.mem.indexOf(u8, cont, "cut off at the output limit") != null);
+}
+
+test "a role turn cut off three times in a row still fails the step" {
+    var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_cut });
+    defer h.deinit();
+    const req = try h.startReq(testing.allocator, seed_and_gate);
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try expectTerminal(res.ok, "failed", "role_failed");
+    try testing.expect(std.mem.indexOf(u8, res.ok, "max_tokens") != null);
+}
+
 test "executor exhausting its step budget fail_threshold times escalates to failed" {
     var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_toolspin });
     defer h.deinit();

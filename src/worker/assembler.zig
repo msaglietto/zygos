@@ -17,8 +17,26 @@ pub const StopReason = enum { end_turn, tool_use, max_tokens, stop_sequence, unk
 
 pub const Block = union(enum) {
     text: []const u8,
-    tool_use: struct { id: []const u8, name: []const u8, input_json: []const u8 },
+    /// `invalid`: the arguments were not a JSON object, and why. `input_json`
+    /// is then "{}" and the turn driver answers the call with an error result
+    /// instead of running it.
+    tool_use: struct { id: []const u8, name: []const u8, input_json: []const u8, invalid: ?InvalidArgs = null },
 };
+
+/// Why a tool call's arguments are unusable. `truncated`: the text ended
+/// inside a string, object or array (the model ran out of room mid-call).
+pub const InvalidArgs = enum { truncated, not_object, not_json };
+
+/// Null when `bytes` (already canonicalised) is a JSON object.
+pub fn classifyArgs(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?InvalidArgs {
+    var value = json.parseFromSlice(json.Value, gpa, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnexpectedEndOfInput => return .truncated,
+        else => return .not_json,
+    };
+    defer value.deinit();
+    return if (value.value == .object) null else .not_object;
+}
 
 pub const Usage = struct {
     input_tokens: u64 = 0,
@@ -35,7 +53,32 @@ pub const Message = struct {
     stop_reason: StopReason,
     usage: Usage,
     content: []const Block,
+    /// Tool calls removed from `content` because the reply was cut off at the
+    /// output limit (`.max_tokens`): half a call is never dispatched.
+    dropped_tool_calls: usize = 0,
 };
+
+/// The wire fields the neutral message carries beyond `content`, as a
+/// fragment to splice before the closing brace: `,"dropped_tool_calls":N`
+/// and `,"invalid_tool_calls":[{"id":..,"why":..}]`, each only when it applies. Empty
+/// otherwise. Caller owns the result.
+pub fn renderExtras(gpa: std.mem.Allocator, msg: Message) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (msg.dropped_tool_calls > 0)
+        try out.print(gpa, ",\"dropped_tool_calls\":{d}", .{msg.dropped_tool_calls});
+    var first = true;
+    for (msg.content) |b| switch (b) {
+        .tool_use => |tu| if (tu.invalid) |why| {
+            try out.appendSlice(gpa, if (first) ",\"invalid_tool_calls\":[" else ",");
+            first = false;
+            try out.print(gpa, "{{\"id\":{f},\"why\":\"{t}\"}}", .{ json.fmt(tu.id, .{}), why });
+        },
+        .text => {},
+    };
+    if (!first) try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
 
 /// Anthropic messages-API stop_reason strings.
 pub fn parseStopReason(s: []const u8) StopReason {
@@ -167,6 +210,27 @@ test "parseStopReason and parseFinish map both dialects onto one enum" {
     try testing.expectEqual(StopReason.unknown, parseFinish("content_filter"));
 }
 
+test "renderExtras: nothing for a plain reply; dropped count and invalid calls when they apply" {
+    const plain = Message{ .id = "m", .model = "x", .stop_reason = .end_turn, .usage = .{}, .content = &.{.{ .text = "hi" }} };
+    const none = try renderExtras(testing.allocator, plain);
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("", none);
+
+    const cut = Message{ .id = "m", .model = "x", .stop_reason = .max_tokens, .usage = .{}, .content = &.{}, .dropped_tool_calls = 2 };
+    const cut_out = try renderExtras(testing.allocator, cut);
+    defer testing.allocator.free(cut_out);
+    try testing.expectEqualStrings(",\"dropped_tool_calls\":2", cut_out);
+
+    const bad = Message{ .id = "m", .model = "x", .stop_reason = .tool_use, .usage = .{}, .content = &.{
+        .{ .tool_use = .{ .id = "a", .name = "n", .input_json = "{}", .invalid = .truncated } },
+        .{ .tool_use = .{ .id = "b", .name = "n", .input_json = "{}" } },
+        .{ .tool_use = .{ .id = "c", .name = "n", .input_json = "{}", .invalid = .not_object } },
+    } };
+    const bad_out = try renderExtras(testing.allocator, bad);
+    defer testing.allocator.free(bad_out);
+    try testing.expectEqualStrings(",\"invalid_tool_calls\":[{\"id\":\"a\",\"why\":\"truncated\"},{\"id\":\"c\",\"why\":\"not_object\"}]", bad_out);
+}
+
 test "canonicalizeDuplicateKeys: repeated key rewrites last-wins" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
@@ -187,4 +251,13 @@ test "canonicalizeDuplicateKeys: valid JSON and garbage pass through untouched" 
     try bad.appendSlice(testing.allocator, "{not json");
     canonicalizeDuplicateKeys(testing.allocator, &bad);
     try testing.expectEqualStrings("{not json", bad.items);
+}
+
+test "classifyArgs: objects pass; truncation, other JSON and garbage are told apart" {
+    try testing.expectEqual(@as(?InvalidArgs, null), try classifyArgs(testing.allocator, "{\"a\":1}"));
+    try testing.expectEqual(@as(?InvalidArgs, .truncated), try classifyArgs(testing.allocator, "{\"command\":\"touch x"));
+    try testing.expectEqual(@as(?InvalidArgs, .truncated), try classifyArgs(testing.allocator, "{\"a\":[1,"));
+    try testing.expectEqual(@as(?InvalidArgs, .not_object), try classifyArgs(testing.allocator, "[1]"));
+    try testing.expectEqual(@as(?InvalidArgs, .not_object), try classifyArgs(testing.allocator, "42"));
+    try testing.expectEqual(@as(?InvalidArgs, .not_json), try classifyArgs(testing.allocator, "{not json}"));
 }

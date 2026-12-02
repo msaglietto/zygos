@@ -122,7 +122,7 @@ The lint requires `budget`, `gates`, a success-criteria table with a `Verified b
 
 ### Providers
 
-The catalog is TOML. `AI_PROVIDERS_CONFIG` overrides `~/.agents/providers.toml`. Each `[[providers]]` entry becomes a bus function `zygos::providers::<slug>` (`"Example OpenAI"` → `example-openai`). `[[clis]]` entries are ignored. A malformed catalog is an error, and the process exits before a mission starts.
+The catalog is TOML. `AI_PROVIDERS_CONFIG` overrides `~/.agents/providers.toml`. Each `[[providers]]` entry becomes a bus function `zygos::providers::<slug>` (`"Example OpenAI"` → `example-openai`). `[[clis]]` entries are ignored. A malformed catalog is an error, and the process exits before a mission starts. Every `[[providers]]` row needs `max_tokens` (the reply limit for that model): there is no default, and a row without it refuses to start and is named in the error. A reply that still hits the limit is not the end of the run: the model is told it was cut off and continues (three cut-offs in a row stop the turn).
 
 ```toml
 [[providers]]

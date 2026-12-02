@@ -537,6 +537,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         break :blk false;
     };
     var retry_reason: ?[]const u8 = null; // set when the next step event is a resend
+    var cutoffs: usize = 0; // consecutive replies cut off at the output limit
     var cfg: compact_mod.Config = .{};
     if (q.history_high_water) |v| cfg.high_water = v;
     cfg.low_water = @min(q.history_low_water orelse cfg.high_water / 2, cfg.high_water);
@@ -760,6 +761,26 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 };
                 const content = msg.object.get("content") orelse json.Value{ .array = .init(arena) };
 
+                // A reply cut off at the output limit is not the end: keep the
+                // text that arrived, drop the half-written tool call (never
+                // run), say so, and go on. The third cut-off in a row stops
+                // the turn as before; any other reply resets the count.
+                if (std.mem.eql(u8, stop_reason, "max_tokens")) {
+                    cutoffs += 1;
+                    // Another step has to be possible for the note to be read:
+                    // on the last allowed step the turn stops as `max_tokens`
+                    // and leaves the note unsent.
+                    const more_steps = steps < max_steps;
+                    if (cutoffs < max_cutoffs and more_steps) {
+                        try continueAfterCutoff(arena, &transcript, &history, content, intField(msg.object, "dropped_tool_calls"));
+                        retry_reason = "cut_off";
+                        state = try Fsm.apply(state, .provider_retry); // → provisioning
+                        continue :turn;
+                    }
+                } else {
+                    cutoffs = 0;
+                }
+
                 // Assistant message joins the transcript either way.
                 try transcript.append(arena, try std.fmt.allocPrint(
                     arena,
@@ -791,6 +812,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 }
 
                 state = try Fsm.apply(state, .provider_tool_use); // → dispatching
+                const invalid_calls = msg.object.get("invalid_tool_calls");
 
                 // Dispatch every tool_use block over the bus.
                 var results: StepParts = .{};
@@ -820,6 +842,16 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         try results.result(arena, tool_id, "unknown tool", true);
                         continue;
                     };
+
+                    // The provider's arguments were not a JSON object: nothing
+                    // runs, and the model is told why so it can send the call
+                    // again. (An unknown tool is reported as that, above.)
+                    if (invalidWhy(invalid_calls, tool_id)) |why| {
+                        const text = try invalidArgsText(arena, tool_name, why);
+                        try traceToolResult(arena, trace_path, steps, tool_name, text, true);
+                        try results.result(arena, tool_id, text, true);
+                        continue;
+                    }
 
                     // U1 policy gate — only an explicit verdict dispatches.
                     var ask = route.requires_approval;
@@ -914,6 +946,124 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
         "{{\"stop\":{f},\"steps\":{d},\"deltas\":{f},\"transcript\":[{s}]}}",
         .{ json.fmt(stop, .{}), steps, json.fmt(delta_text, .{}), try joinComma(arena, transcript.items) },
     );
+}
+
+/// Consecutive cut-off replies that stop the turn as `max_tokens`.
+const max_cutoffs: usize = 3;
+
+const cutoff_note = "Your last reply was cut off at the output limit.";
+const cutoff_note_tool_one = "Your last reply was cut off at the output limit, so the tool call in it was not run.";
+const cutoff_note_tool_many = "Your last reply was cut off at the output limit, so the tool calls in it were not run.";
+const cutoff_advice = "Continue from where you stopped. If you were writing a large file, write it in smaller pieces.";
+
+/// Why the provider flagged call `id` as unusable (`invalid_tool_calls` in
+/// the reply), matched by id: a provider that reuses an id within one reply
+/// would flag both calls.
+fn invalidWhy(calls: ?json.Value, id: []const u8) ?[]const u8 {
+    const v = calls orelse return null;
+    if (v != .array) return null;
+    for (v.array.items) |item| {
+        if (item != .object) continue;
+        const cid = strField(item.object, "id") orelse continue;
+        if (!std.mem.eql(u8, cid, id)) continue;
+        return strField(item.object, "why") orelse "not_json";
+    }
+    return null;
+}
+
+/// The error result the model sees for a call it garbled.
+fn invalidArgsText(arena: std.mem.Allocator, tool_name: []const u8, why: []const u8) error{OutOfMemory}![]const u8 {
+    const resend = "Send the call again with a JSON object as its arguments.";
+    if (std.mem.eql(u8, why, "not_object")) return std.fmt.allocPrint(
+        arena,
+        "invalid tool arguments: the arguments for \"{s}\" were valid JSON but not a JSON object, so the call was not run. {s}",
+        .{ tool_name, resend },
+    );
+    if (std.mem.eql(u8, why, "truncated")) return std.fmt.allocPrint(
+        arena,
+        "invalid tool arguments: the arguments for \"{s}\" were not valid JSON (they ended in the middle), so the call was not run. If you were writing a large file, write it in smaller pieces. {s}",
+        .{ tool_name, resend },
+    );
+    return std.fmt.allocPrint(
+        arena,
+        "invalid tool arguments: the arguments for \"{s}\" were not valid JSON, so the call was not run. {s}",
+        .{ tool_name, resend },
+    );
+}
+
+/// Appends what the transcript needs after a cut-off reply: an assistant
+/// message holding only the non-empty text blocks (none at all when nothing
+/// arrived: providers reject an empty assistant message), then one user
+/// message saying what happened. `already_dropped` is how many tool calls the
+/// assembler removed before the turn saw the reply. The note joins the last
+/// user message instead of following it when that is where the transcript
+/// stands (a cut reply that kept nothing), so roles always alternate: some
+/// OpenAI-compatible servers refuse two user messages in a row.
+fn continueAfterCutoff(
+    arena: std.mem.Allocator,
+    transcript: *std.ArrayList([]const u8),
+    history: *compact_mod.History,
+    content: json.Value,
+    already_dropped: i64,
+) error{OutOfMemory}!void {
+    var kept: std.ArrayList([]const u8) = .empty;
+    var dropped: usize = if (already_dropped > 0) @intCast(already_dropped) else 0;
+    if (content == .array) for (content.array.items) |block| {
+        if (block != .object) continue;
+        const btype = strField(block.object, "type") orelse continue;
+        if (std.mem.eql(u8, btype, "tool_use")) {
+            dropped += 1;
+            continue;
+        }
+        if (!std.mem.eql(u8, btype, "text")) continue;
+        const text = strField(block.object, "text") orelse continue;
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) continue;
+        try kept.append(arena, try std.fmt.allocPrint(
+            arena,
+            "{{\"type\":\"text\",\"text\":{f}}}",
+            .{json.fmt(text, .{})},
+        ));
+    };
+    if (kept.items.len > 0) {
+        try transcript.append(arena, try std.fmt.allocPrint(
+            arena,
+            "{{\"role\":\"assistant\",\"content\":[{s}]}}",
+            .{try joinComma(arena, kept.items)},
+        ));
+    }
+    const lead = if (dropped == 0) cutoff_note else if (dropped == 1) cutoff_note_tool_one else cutoff_note_tool_many;
+    const note = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ lead, cutoff_advice });
+    const note_block = try std.fmt.allocPrint(arena, "{{\"type\":\"text\",\"text\":{f}}}", .{json.fmt(note, .{})});
+    if (transcript.items.len > 0) merge: {
+        const last = transcript.items.len - 1;
+        const msg = json.parseFromSliceLeaky(json.Value, arena, transcript.items[last], .{}) catch break :merge;
+        if (msg != .object) break :merge;
+        const role = strField(msg.object, "role") orelse break :merge;
+        if (!std.mem.eql(u8, role, "user")) break :merge;
+        if (try history.appendText(arena, last, note_block)) |rendered| {
+            transcript.items[last] = rendered;
+            return;
+        }
+        const old = msg.object.get("content") orelse break :merge;
+        var blocks: std.ArrayList([]const u8) = .empty;
+        switch (old) {
+            .string => |str| try blocks.append(arena, try std.fmt.allocPrint(arena, "{{\"type\":\"text\",\"text\":{f}}}", .{json.fmt(str, .{})})),
+            .array => |arr| for (arr.items) |item| try blocks.append(arena, try rawJson(arena, item)),
+            else => break :merge,
+        }
+        try blocks.append(arena, note_block);
+        transcript.items[last] = try std.fmt.allocPrint(
+            arena,
+            "{{\"role\":\"user\",\"content\":[{s}]}}",
+            .{try joinComma(arena, blocks.items)},
+        );
+        return;
+    }
+    try transcript.append(arena, try std.fmt.allocPrint(
+        arena,
+        "{{\"role\":\"user\",\"content\":{f}}}",
+        .{json.fmt(note, .{})},
+    ));
 }
 
 fn elapsedMs(started_ms: i64) u64 {
@@ -2867,4 +3017,353 @@ test "too long: the resend is marked in the trace" {
     const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
     defer testing.allocator.free(text);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"retry\":\"context_too_long\""));
+}
+
+// -- Cut-off replies and bad tool arguments (docs/specs/turn.md) -----------
+
+const cutoff_request =
+    \\{"model":"fake-1","system":"s","max_steps":10,
+    \\ "provider_function":"zygos::provider::fake::messages",
+    \\ "messages":[{"role":"user","content":"go"}],
+    \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+;
+const cut_text_msg =
+    \\{"stop_reason":"max_tokens","content":[{"type":"text","text":"part one of the answer"}]}
+;
+const cut_tool_msg =
+    \\{"stop_reason":"max_tokens","dropped_tool_calls":1,"content":[{"type":"text","text":"writing the file"}]}
+;
+const cut_empty_msg =
+    \\{"stop_reason":"max_tokens","dropped_tool_calls":1,"content":[]}
+;
+const cut_note_plain = "Your last reply was cut off at the output limit.\\nContinue from where you stopped.";
+const cut_note_tool = "Your last reply was cut off at the output limit, so the tool call in it was not run.\\nContinue from where you stopped. If you were writing a large file, write it in smaller pieces.";
+
+fn stopOf(res: []const u8) !struct { stop: []const u8, steps: i64 } {
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res, .{});
+    defer p.deinit();
+    const stop = p.value.object.get("stop").?.string;
+    // The slice dies with `p`; the stop names used here are literals.
+    for ([_][]const u8{ "end_turn", "max_tokens", "failed", "max_steps" }) |known| {
+        if (std.mem.eql(u8, stop, known)) return .{ .stop = known, .steps = p.value.object.get("steps").?.integer };
+    }
+    return error.UnexpectedStop;
+}
+
+test "cut-off: one cut reply, then a normal one, ends end_turn; the text is kept and the model is told" {
+    var h = try Harness.init(testing.allocator, &.{ cut_text_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("end_turn", out.stop);
+    try testing.expectEqual(@as(i64, 2), out.steps);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 2), h.provider.all.items.len);
+    const second = h.provider.all.items[1];
+    try testing.expect(std.mem.indexOf(u8, second, "part one of the answer") != null);
+    try testing.expect(std.mem.indexOf(u8, second, cut_note_plain) != null);
+    try testing.expect(std.mem.indexOf(u8, second, "so the tool call in it was not run") == null);
+}
+
+test "cut-off: a dropped tool call is named in the note, and the half call never runs" {
+    var h = try Harness.init(testing.allocator, &.{ cut_tool_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    try testing.expectEqual(@as(usize, 0), h.tool.calls);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const second = h.provider.all.items[1];
+    try testing.expect(std.mem.indexOf(u8, second, cut_note_tool) != null);
+    try testing.expect(std.mem.indexOf(u8, second, "writing the file") != null);
+}
+
+test "cut-off: a tool_use block inside a cut reply is dropped by the driver, not run" {
+    const cut_with_block =
+        \\{"stop_reason":"max_tokens","content":[{"type":"text","text":"x"},
+        \\ {"type":"tool_use","id":"toolu_9","name":"runner","input":{"command":"half"}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ cut_with_block, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    try testing.expectEqual(@as(usize, 0), h.tool.calls);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const second = h.provider.all.items[1];
+    try testing.expect(std.mem.indexOf(u8, second, "toolu_9") == null);
+    try testing.expect(std.mem.indexOf(u8, second, cut_note_tool) != null);
+}
+
+test "cut-off: nothing kept sends no empty assistant message" {
+    var h = try Harness.init(testing.allocator, &.{ cut_empty_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const second = h.provider.all.items[1];
+    try testing.expect(std.mem.indexOf(u8, second, "\"role\":\"assistant\"") == null);
+    try testing.expect(std.mem.indexOf(u8, second, cut_note_tool) != null);
+    // One user message holds the task and the note: roles still alternate.
+    try expectAlternating(second);
+    try testing.expect(std.mem.indexOf(u8, second, "{\"type\":\"text\",\"text\":\"go\"},{\"type\":\"text\",\"text\":\"Your last reply") != null);
+}
+
+test "cut-off: three in a row stop the turn as max_tokens" {
+    var h = try Harness.init(testing.allocator, &.{ cut_text_msg, cut_text_msg, cut_text_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_tokens", out.stop);
+    try testing.expectEqual(@as(i64, 3), out.steps);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 3), h.provider.all.items.len);
+}
+
+test "cut-off: a normal reply resets the count, so two cuts either side of a tool step do not stop the turn" {
+    const script = [_][]const u8{ cut_text_msg, cut_text_msg, tool_use_msg, cut_text_msg, cut_text_msg, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("end_turn", out.stop);
+    try testing.expectEqual(@as(i64, 6), out.steps);
+}
+
+test "bad tool arguments: the model gets an error result naming the tool, the call never runs, the turn goes on" {
+    const bad_args =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_bad","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_bad","name":"runner","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ bad_args, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("end_turn", out.stop);
+    try testing.expectEqual(@as(i64, 2), out.steps);
+    try testing.expectEqual(@as(usize, 0), h.tool.calls);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const second = h.provider.all.items[1];
+    const block = resultBlock(second, "toolu_bad") orelse return error.NoResult;
+    try testing.expect(std.mem.indexOf(u8, block, "runner") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "not valid JSON") != null);
+    try testing.expect(std.mem.indexOf(u8, second, "\"is_error\":true") != null);
+}
+
+test "bad tool arguments count against the step cap" {
+    const bad_args =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_bad","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_bad","name":"runner","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{bad_args});
+    defer h.deinit();
+    const res = try h.runTurnCall(baseRequest("")); // max_steps 4
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 4), out.steps);
+}
+
+test "cut-off: whitespace-only text is not kept either" {
+    const cut_ws =
+        \\{"stop_reason":"max_tokens","content":[{"type":"text","text":"  \n "}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ cut_ws, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, h.provider.all.items[1], "\"role\":\"assistant\"") == null);
+}
+
+test "bad tool arguments: only the flagged call is refused; its sibling runs" {
+    const mixed =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_bad","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_bad","name":"runner","input":{}},
+        \\ {"type":"tool_use","id":"toolu_ok","name":"runner","input":{"command":"echo hi"}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ mixed, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    try testing.expectEqual(@as(usize, 1), h.tool.calls);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const second = h.provider.all.items[1];
+    try testing.expect(std.mem.indexOf(u8, resultBlock(second, "toolu_bad").?, "not valid JSON") != null);
+    try testing.expect(std.mem.indexOf(u8, resultBlock(second, "toolu_ok").?, "not valid JSON") == null);
+}
+
+test "cut-off: the continued step is marked in the trace" {
+    var h = try Harness.init(testing.allocator, &.{ cut_text_msg, end_turn_msg });
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{dir});
+    defer testing.allocator.free(tpath);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator,
+        \\{"model":"fake-1","system":"s","max_steps":10,"turn_id":"tr","trace_path":TRACEPATH,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+    , "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"retry\":\"cut_off\""));
+}
+
+/// No two messages in a provider request share a role.
+fn expectAlternating(req: []const u8) !void {
+    var p = try json.parseFromSlice(json.Value, testing.allocator, req, .{});
+    defer p.deinit();
+    const msgs = p.value.object.get("messages").?.array.items;
+    var prev: []const u8 = "";
+    for (msgs) |m| {
+        const role = m.object.get("role").?.string;
+        try testing.expect(!std.mem.eql(u8, role, prev));
+        prev = role;
+    }
+}
+
+test "cut-off: after tool results with nothing kept, the note rides in that user message and roles alternate" {
+    var h = try Harness.init(testing.allocator, &.{ tool_use_msg, cut_empty_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const third = h.provider.all.items[2];
+    try expectAlternating(third);
+    try testing.expect(std.mem.indexOf(u8, third, cut_note_tool) != null);
+    // The tool result is still in the same message, ahead of the note.
+    try testing.expect(resultBlock(third, "toolu_1") != null);
+    const at_result = std.mem.indexOf(u8, third, "toolu_1").?;
+    try testing.expect(std.mem.indexOf(u8, third, "Your last reply").? > at_result);
+}
+
+test "cut-off: with text kept the note follows the assistant message and roles alternate" {
+    var h = try Harness.init(testing.allocator, &.{ tool_use_msg, cut_text_msg, cut_text_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqualStrings("end_turn", (try stopOf(res.ok)).stop);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    for (h.provider.all.items) |req| try expectAlternating(req);
+}
+
+test "cut-off: a cut on the last allowed step stops as max_tokens and sends no note" {
+    var h = try Harness.init(testing.allocator, &.{ cut_text_msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(
+        \\{"model":"fake-1","system":"s","max_steps":1,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+    );
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_tokens", out.stop);
+    try testing.expectEqual(@as(i64, 1), out.steps);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "cut off at the output limit") == null);
+}
+
+test "bad tool arguments: the text says what was wrong, with the file hint only for a cut-off call" {
+    inline for (.{
+        .{ "truncated", "ended in the middle", true },
+        .{ "not_object", "valid JSON but not a JSON object", false },
+        .{ "not_json", "not valid JSON, so", false },
+    }) |case| {
+        const msg = "{\"stop_reason\":\"tool_use\",\"invalid_tool_calls\":[{\"id\":\"toolu_bad\",\"why\":\"" ++ case[0] ++
+            "\"}],\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"runner\",\"input\":{}}]}";
+        var h = try Harness.init(testing.allocator, &.{ msg, end_turn_msg });
+        defer h.deinit();
+        const res = try h.runTurnCall(cutoff_request);
+        defer res.deinit(testing.allocator);
+        h.provider.mutex.lock();
+        defer h.provider.mutex.unlock();
+        const block = resultBlock(h.provider.all.items[1], "toolu_bad").?;
+        try testing.expect(std.mem.indexOf(u8, block, case[1]) != null);
+        try testing.expectEqual(case[2], std.mem.indexOf(u8, block, "smaller pieces") != null);
+    }
+}
+
+test "bad tool arguments: an unknown tool is reported as unknown, not as bad arguments" {
+    const msg =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_x","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_x","name":"nonesuch","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ msg, end_turn_msg });
+    defer h.deinit();
+    const res = try h.runTurnCall(cutoff_request);
+    defer res.deinit(testing.allocator);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const block = resultBlock(h.provider.all.items[1], "toolu_x").?;
+    try testing.expect(std.mem.indexOf(u8, block, "unknown tool") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "not valid JSON") == null);
+}
+
+test "bad tool arguments: the trace shows the call before its error result" {
+    const bad =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_bad","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_bad","name":"runner","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{ bad, end_turn_msg });
+    defer h.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.mem.span(realpath(rel, &dir_buf) orelse return error.RealpathFailed);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/events.jsonl", .{dir});
+    defer testing.allocator.free(tpath);
+    const path_json = try std.fmt.allocPrint(testing.allocator, "{f}", .{json.fmt(tpath, .{})});
+    defer testing.allocator.free(path_json);
+    const req = try std.mem.replaceOwned(u8, testing.allocator,
+        \\{"model":"fake-1","system":"s","max_steps":10,"turn_id":"tr","trace_path":TRACEPATH,
+        \\ "provider_function":"zygos::provider::fake::messages",
+        \\ "messages":[{"role":"user","content":"go"}],
+        \\ "tools":[{"name":"runner","function_id":"test::tool::run"}]}
+    , "TRACEPATH", path_json);
+    defer testing.allocator.free(req);
+    const res = try h.runTurnCall(req);
+    defer res.deinit(testing.allocator);
+    const text = trace_mod.readFile(testing.allocator, tpath) orelse return error.ReadFailed;
+    defer testing.allocator.free(text);
+    const call_at = std.mem.indexOf(u8, text, "\"event\":\"tool_call\"") orelse return error.NoToolCall;
+    const result_at = std.mem.indexOf(u8, text, "\"event\":\"tool_result\"") orelse return error.NoToolResult;
+    try testing.expect(call_at < result_at);
+    try testing.expect(std.mem.indexOf(u8, text, "not valid JSON") != null);
 }

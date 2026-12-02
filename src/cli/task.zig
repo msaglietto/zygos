@@ -500,9 +500,17 @@ fn runLive(gpa: std.mem.Allocator, parsed: RunArgs) u8 {
         return 2;
     };
     defer gpa.free(toml);
-    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, null) catch {
-        eprint("task: provider catalog refused\n", .{});
-        return 2;
+    var diag: zygos.providers_catalog.Diag = .{};
+    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, &diag) catch |err| switch (err) {
+        error.OutOfMemory => {
+            eprint("task: out of memory\n", .{});
+            return 1;
+        },
+        else => {
+            var msg_buf: [320]u8 = undefined;
+            eprint("task: provider catalog refused: {s}\n", .{diag.describe(&msg_buf)});
+            return 2;
+        },
     };
     defer catalog.deinit();
 
@@ -704,6 +712,7 @@ const fixture_catalog =
     \\name = "Deepseek Flash"
     \\type = "openai_compatible"
     \\model = "deepseek/deepseek-v4.1-flash"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/v1"
     \\key_env = "DEEPSEEK_API_KEY"
     \\
@@ -711,6 +720,7 @@ const fixture_catalog =
     \\name = "GLM Flash"
     \\type = "anthropic_compatible"
     \\model = "glm-5.3-flash"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/anthropic"
     \\key_env = "Z_AI_API_KEY"
     \\
@@ -718,6 +728,7 @@ const fixture_catalog =
     \\name = "Big Model"
     \\type = "openai_compatible"
     \\model = "big-model"
+    \\max_tokens = 4096
     \\endpoint = "https://example.invalid/v1"
     \\key_env = "BIG_API_KEY"
     \\

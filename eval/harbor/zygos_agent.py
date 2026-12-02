@@ -62,6 +62,7 @@ type = "anthropic_compatible"
 model = "glm-5.3-flash"
 endpoint = "https://api.z.ai/api/anthropic"
 key_env = "Z_AI_API_KEY"
+max_tokens = 8192
 """
 
 DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash"

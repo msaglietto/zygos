@@ -476,6 +476,83 @@ mutate "context_limit: only a 400 is read for the provider's wording" "$CL" \
 mutate "context_limit: 413 is always too long" "$CL" \
   "s|    if \\(status == 413\\) return true;\n    if \\(status != 400\\) return false;\n    const needles|    if (status != 400) return false;\n    const needles|"
 
+# --- cut-off replies, bad tool arguments, no silent max_tokens ----------------
+
+mutate "turn: the third cut-off in a row stops the turn" "$U" \
+  "s|if \\(cutoffs < max_cutoffs and more_steps\\) \\{|if (more_steps) {|"
+
+mutate "turn: a normal reply resets the cut-off count" "$U" \
+  "s|\\} else \\{\n                    cutoffs = 0;\n                \\}|} else {\n                }|"
+
+mutate "turn: a cut-off note names the tool call that was not run" "$U" \
+  "s|            dropped \\+= 1;\n            continue;|            continue;|"
+
+mutate "turn: a cut reply that kept nothing sends no assistant message" "$U" \
+  "s|if \\(kept\\.items\\.len > 0\\) \\{|if (true) {|"
+
+mutate "turn: whitespace-only text is not kept from a cut reply" "$U" \
+  "s|        if \\(std\\.mem\\.trim\\(u8, text, \" \\\\t\\\\r\\\\n\"\\)\\.len == 0\\) continue;\n||"
+
+mutate "turn: the continued step is marked in the trace" "$U" \
+  "s|retry_reason = \"cut_off\";|retry_reason = null;|"
+
+mutate "turn: a call with invalid arguments is answered, not run" "$U" \
+  "s#if \\(invalidWhy\\(invalid_calls, tool_id\\)\\) \\|why\\| \\{#if (\@as(?[]const u8, null)) |why| {#"
+
+mutate "turn: only the flagged call is refused" "$U" \
+  "s#        if \\(!std\\.mem\\.eql\\(u8, cid, id\\)\\) continue;\n##"
+
+mutate "anthropic assembler: invalid tool input is flagged" "src/worker/anthropic.zig" \
+  "s|\\.invalid = bad,|.invalid = null,|"
+
+mutate "anthropic assembler: a cut reply counts the tool calls it drops" "src/worker/anthropic.zig" \
+  "s|\\.dropped_tool_calls = self\\.dropped,|.dropped_tool_calls = 0,|"
+
+mutate "openai assembler: invalid tool arguments are flagged" "src/worker/openai.zig" \
+  "s|\\.invalid = bad,|.invalid = null,|"
+
+mutate "openai assembler: a cut reply counts the tool calls it drops" "src/worker/openai.zig" \
+  "s|\\.dropped_tool_calls = self\\.dropped,|.dropped_tool_calls = 0,|"
+
+mutate "net anthropic: the wire message carries the invalid-call flags" "src/net/anthropic.zig" \
+  "s|const extras = try assembler_mod\\.renderExtras\\(gpa, msg\\);|const extras = try gpa.dupe(u8, \"\");|"
+
+mutate "net openai: the wire message carries the invalid-call flags" "src/net/openai.zig" \
+  "s|const extras = try assembler_mod\\.renderExtras\\(gpa, msg\\);|const extras = try gpa.dupe(u8, \"\");|"
+
+mutate "assembler: the invalid-call ids reach the wire" "src/worker/assembler.zig" \
+  "s#\\.tool_use => \\|tu\\| if \\(tu\\.invalid\\) \\|why\\| \\{#.tool_use => |tu| if (\@as(?InvalidArgs, null)) |why| {#"
+
+mutate "providers: a row without max_tokens is refused" "src/config/providers.zig" \
+  "s|const mt = b\\.max_tokens orelse \\{|const mt = b.max_tokens orelse if (true) \@as(i64, 1024) else {|"
+
+mutate "provider merge: no max_tokens on either side is a failure, not 1024" "src/net/provider_openai.zig" \
+  "s|default_max_tokens orelse return error\\.Failed|default_max_tokens orelse 1024|"
+
+mutate "turn: a cut on the last allowed step stops as max_tokens" "$U" \
+  "s|const more_steps = steps < max_steps;|const more_steps = true;|"
+
+mutate "turn: a cut-off note joins only a user message" "$U" \
+  "s#        if \\(!std\\.mem\\.eql\\(u8, role, \"user\"\\)\\) break :merge;\n##"
+
+mutate "turn: a truncated call's error carries the smaller-pieces hint" "$U" \
+  "s|if \\(std\\.mem\\.eql\\(u8, why, \"truncated\"\\)\\) return|if (false) return|"
+
+mutate "turn: valid non-object arguments are named as such" "$U" \
+  "s|if \\(std\\.mem\\.eql\\(u8, why, \"not_object\"\\)\\) return|if (false) return|"
+
+mutate "assembler: truncated arguments are told apart from garbage" "src/worker/assembler.zig" \
+  "s|error\\.UnexpectedEndOfInput => return \\.truncated,|error.UnexpectedEndOfInput => return .not_json,|"
+
+mutate "compact: a note is added to its own step message only" "$CP" \
+  "s|            if \\(b\\.msg_index != msg_index\\) continue;\n||"
+
+mutate "providers: the diagnostic names the row" "src/config/providers.zig" \
+  "s|        return \\(if \\(r\\.len > 0\\)|        return (if (false)|"
+
+mutate "openai translate: text blocks of one user message are separated" "src/worker/openai.zig" \
+  "s|if \\(texts\\.items\\.len > 0\\) try texts\\.appendSlice\\(arena, \"\\\\n\\\\n\"\\);\n||"
+
 mutate "logs: an access-log 5xx is an error" "$LG" \
   "s| or isServerErrorAccess\(line\)||"
 

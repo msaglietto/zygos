@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
 
     const request = try std.fmt.allocPrint(gpa,
         \\{{"model":"{s}","system":"answer in one word",
-        \\ "messages":[{{"role":"user","content":"What planet do humans live on?"}}],"tools":[]}}
+        \\ "messages":[{{"role":"user","content":"What planet do humans live on?"}}],"tools":[],"max_tokens":64}}
     , .{model});
     defer gpa.free(request);
 

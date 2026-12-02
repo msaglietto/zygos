@@ -84,6 +84,21 @@ pub const History = struct {
         try self.batches.append(arena, .{ .msg_index = msg_index, .parts = parts });
     }
 
+    /// Adds a text block to the user message at `msg_index` when this history
+    /// holds its parts, and returns that message re-rendered. Null when the
+    /// message is not one of the step messages tracked here.
+    pub fn appendText(self: *History, arena: std.mem.Allocator, msg_index: usize, raw: []const u8) error{OutOfMemory}!?[]const u8 {
+        for (self.batches.items) |*b| {
+            if (b.msg_index != msg_index) continue;
+            const grown = try arena.alloc(Part, b.parts.len + 1);
+            @memcpy(grown[0..b.parts.len], b.parts);
+            grown[b.parts.len] = .{ .raw = raw };
+            b.parts = grown;
+            return try message(arena, b.parts);
+        }
+        return null;
+    }
+
     /// The bytes the provider request spends on the transcript.
     pub fn size(transcript: []const []const u8) usize {
         var n: usize = 0;
@@ -374,6 +389,24 @@ fn addStepWith(
     };
     try t.append(arena, try message(arena, parts));
     try h.add(arena, t.items.len - 1, parts);
+}
+
+test "appendText adds a block to its own step message only, and later renders keep it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h: History = .{};
+    const p1 = try a.dupe(Part, &.{.{ .raw = "{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"x\"}" }});
+    const p2 = try a.dupe(Part, &.{.{ .raw = "{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"y\"}" }});
+    try h.add(a, 2, p1);
+    try h.add(a, 4, p2);
+    const out = (try h.appendText(a, 4, "{\"type\":\"text\",\"text\":\"note\"}")).?;
+    try testing.expect(std.mem.indexOf(u8, out, "\"tool_use_id\":\"b\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"text\":\"note\"") != null);
+    // The other step's message is untouched, and an unknown index is not ours.
+    try testing.expectEqual(@as(usize, 1), h.batches.items[0].parts.len);
+    try testing.expectEqual(@as(?[]const u8, null), try h.appendText(a, 3, "{}"));
+    try testing.expectEqual(@as(usize, 2), h.batches.items[1].parts.len);
 }
 
 test "preview: head lines, marker with the id, tail lines" {

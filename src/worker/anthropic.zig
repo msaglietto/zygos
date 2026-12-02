@@ -20,6 +20,7 @@ pub const StopReason = core.StopReason;
 pub const Block = core.Block;
 pub const Usage = core.Usage;
 pub const Message = core.Message;
+pub const renderExtras = core.renderExtras;
 
 const BlockAcc = union(enum) {
     text: std.ArrayList(u8),
@@ -45,6 +46,8 @@ pub const Assembler = struct {
     delta_buf: std.ArrayList(u8) = .empty,
     /// message() materializes into this; freed on deinit.
     materialized: ?[]Block = null,
+    /// Tool calls removed because the reply was cut off (see `Message`).
+    dropped: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator) Assembler {
         return .{ .gpa = gpa };
@@ -223,41 +226,46 @@ pub const Assembler = struct {
     pub fn message(self: *Assembler) AssembleError!Message {
         if (!self.done) return error.Incomplete;
         if (self.materialized == null) {
-            // A cut-off reply cannot dispatch partial tool input. The net
-            // renderer embeds input_json raw, so validate before the bus.
-            var keep_tools = self.stop_reason != .max_tokens;
-            if (keep_tools) validate: for (self.blocks.items) |*b| switch (b.*) {
-                .tool_use => |*tu| {
+            // A cut-off reply cannot dispatch partial tool input: its tool
+            // calls are dropped (and counted, so the turn can say so). Any
+            // other call whose input is not a JSON object stays, flagged
+            // invalid with `{}` as its input: the turn driver answers it with
+            // an error result instead of running it. The net renderer embeds
+            // input_json raw, so validate before the bus.
+            const keep_tools = self.stop_reason != .max_tokens;
+            var count: usize = 0;
+            var dropped: usize = 0;
+            for (self.blocks.items) |b| switch (b) {
+                .tool_use => if (keep_tools) {
+                    count += 1;
+                } else {
+                    dropped += 1;
+                },
+                .text => count += 1,
+            };
+            const out = try self.gpa.alloc(Block, count);
+            errdefer self.gpa.free(out);
+            var i: usize = 0;
+            for (self.blocks.items) |*b| switch (b.*) {
+                .text => |t| {
+                    out[i] = .{ .text = t.items };
+                    i += 1;
+                },
+                .tool_use => |*tu| if (keep_tools) {
                     canonicalizeDuplicateKeys(self.gpa, &tu.input);
                     // Empty input renders as {}.
-                    if (tu.input.items.len == 0) continue;
-                    if (!try isJsonObject(self.gpa, tu.input.items)) {
-                        std.log.scoped(.anthropic_assembler).warn("invalid tool input; stopped without dispatch", .{});
-                        self.stop_reason = .unknown;
-                        keep_tools = false;
-                        break :validate;
-                    }
-                },
-                .text => {},
-            };
-            var count: usize = 0;
-            for (self.blocks.items) |b| {
-                if (keep_tools or b == .text) count += 1;
-            }
-            const out = try self.gpa.alloc(Block, count);
-            var i: usize = 0;
-            for (self.blocks.items) |b| {
-                if (!keep_tools and b == .tool_use) continue;
-                out[i] = switch (b) {
-                    .text => |t| .{ .text = t.items },
-                    .tool_use => |tu| .{ .tool_use = .{
+                    const bad: ?core.InvalidArgs = if (tu.input.items.len == 0) null else try core.classifyArgs(self.gpa, tu.input.items);
+                    if (bad != null) std.log.scoped(.anthropic_assembler).warn("invalid tool input; answered with an error, not dispatched", .{});
+                    out[i] = .{ .tool_use = .{
                         .id = tu.id,
                         .name = tu.name,
-                        .input_json = tu.input.items,
-                    } },
-                };
-                i += 1;
-            }
+                        .input_json = if (bad == null) tu.input.items else "{}",
+                        .invalid = bad,
+                    } };
+                    i += 1;
+                },
+            };
+            self.dropped += dropped;
             self.materialized = out;
         }
         return .{
@@ -266,6 +274,7 @@ pub const Assembler = struct {
             .stop_reason = self.stop_reason,
             .usage = self.usage,
             .content = self.materialized.?,
+            .dropped_tool_calls = self.dropped,
         };
     }
 };
@@ -276,15 +285,6 @@ test "anthropic assembler caps accumulated stream bytes across events" {
     a.max_stream_bytes = 2;
     try std.testing.expectEqual(@as(?[]const u8, null), try a.onEvent("ping", "{}"));
     try std.testing.expectError(error.TooLarge, a.onEvent("ping", "{}"));
-}
-
-fn isJsonObject(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
-    var value = json.parseFromSlice(json.Value, gpa, bytes, .{}) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return false;
-    };
-    defer value.deinit();
-    return value.value == .object;
 }
 
 const canonicalizeDuplicateKeys = core.canonicalizeDuplicateKeys;
@@ -458,6 +458,7 @@ test "max_tokens cutoff omits partial tool input and keeps usage" {
     const msg = try a.message();
     try testing.expectEqual(StopReason.max_tokens, msg.stop_reason);
     try expectNoToolBlocks(msg);
+    try testing.expectEqual(@as(usize, 1), msg.dropped_tool_calls);
 }
 
 test "max_tokens drops even a complete tool block: the reply was cut off" {
@@ -469,32 +470,37 @@ test "max_tokens drops even a complete tool block: the reply was cut off" {
     try expectNoToolBlocks(msg);
 }
 
-test "truncated tool input under tool_use stops unknown without a tool block" {
+/// The call stays in the reply, flagged: the turn answers it with an error
+/// result (never runs it) so the model can send it again.
+fn expectInvalidCall(msg: Message) !void {
+    try testing.expectEqual(StopReason.tool_use, msg.stop_reason);
+    try testing.expectEqual(@as(usize, 2), msg.content.len);
+    try testing.expectEqualStrings("running", msg.content[0].text);
+    try testing.expect(msg.content[1].tool_use.invalid != null);
+    try testing.expectEqualStrings("{}", msg.content[1].tool_use.input_json);
+    try testing.expectEqual(@as(usize, 0), msg.dropped_tool_calls);
+}
+
+test "truncated tool input under tool_use is flagged invalid, not dropped" {
     var a = Assembler.init(testing.allocator);
     defer a.deinit();
     try feedToolStream(&a, "{}", &.{"{\"command\":\"touch should-not-exist"}, "tool_use");
-    const msg = try a.message();
-    try testing.expectEqual(StopReason.unknown, msg.stop_reason);
-    try expectNoToolBlocks(msg);
+    try expectInvalidCall(try a.message());
 }
 
 test "a whitespace-only replacement delta cannot dispatch the replaced start input" {
     var a = Assembler.init(testing.allocator);
     defer a.deinit();
     try feedToolStream(&a, "{\"command\":\"seed\"}", &.{ " ", "\n\t" }, "tool_use");
-    const msg = try a.message();
-    try testing.expectEqual(StopReason.unknown, msg.stop_reason);
-    try expectNoToolBlocks(msg);
+    try expectInvalidCall(try a.message());
 }
 
-test "valid non-object tool input stops unknown without a tool block" {
+test "valid non-object tool input is flagged invalid, not dispatched" {
     for ([_][]const u8{ "[]", "\"x\"", "42", "null", "true" }) |value| {
         var a = Assembler.init(testing.allocator);
         defer a.deinit();
         try feedToolStream(&a, "{}", &.{value}, "tool_use");
-        const msg = try a.message();
-        try testing.expectEqual(StopReason.unknown, msg.stop_reason);
-        try expectNoToolBlocks(msg);
+        try expectInvalidCall(try a.message());
     }
 }
 
