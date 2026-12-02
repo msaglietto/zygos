@@ -149,6 +149,13 @@ pub const History = struct {
                 // shape: only the text inside is cut, and that text (decoded,
                 // so recall numbers real lines) is what the store keeps.
                 const env = envelope(arena, p.content);
+                // A structured reply with no text payload (a search's
+                // `{"results":[...]}`) is never cut by byte offset: that would
+                // hand the model unparseable JSON. It stays whole.
+                if (env == null and isStructured(arena, p.content)) {
+                    p.state = .skipped;
+                    continue;
+                }
                 const text = if (env) |e| e.text else p.content;
                 const reused = p.recall_id;
                 const full = if (p.full_bytes > 0) p.full_bytes else text.len;
@@ -223,6 +230,15 @@ fn envelope(arena: std.mem.Allocator, content: []const u8) ?Envelope {
         prefix.print(arena, "{f}:{s},", .{ std.json.fmt(e.key_ptr.*, .{}), rendered }) catch return null;
     }
     return .{ .prefix = prefix.items, .key = key, .text = root.object.get(key).?.string };
+}
+
+/// Whether `content` is a JSON object or array (an envelope is checked first
+/// by the caller).
+fn isStructured(arena: std.mem.Allocator, content: []const u8) bool {
+    const t = std.mem.trim(u8, content, " \t\r\n");
+    if (t.len == 0 or (t[0] != '{' and t[0] != '[')) return false;
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, t, .{}) catch return false;
+    return true;
 }
 
 /// The preview of `text`, re-wrapped in `env` when the result was one.
@@ -456,6 +472,33 @@ test "shrink: an envelope keeps its shape and the store gets the decoded text" {
     const inner = try std.json.parseFromSliceLeaky(std.json.Value, arena, content, .{});
     try testing.expectEqual(@as(i64, 0), inner.object.get("exit_code").?.integer);
     try testing.expect(std.mem.indexOf(u8, inner.object.get("output").?.string, "output_recall id=r1") != null);
+}
+
+test "shrink: a structured JSON result with no text payload is left whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: History = .{};
+    var t: std.ArrayList([]const u8) = .empty;
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(arena, "{\"results\":[");
+    for (0..40) |i| {
+        if (i > 0) try b.append(arena, ',');
+        try b.print(arena, "{{\"title\":\"result {d}\",\"url\":\"https://example.com/{d}\",\"snippet\":\"some padding to give the entry weight, enough to pass a few KiB in all\"}}", .{ i, i });
+    }
+    try b.appendSlice(arena, "]}");
+    try testing.expect(b.items.len > 4096);
+    try addStep(arena, &h, &t, "a", b.items, false);
+    try addStep(arena, &h, &t, "b", try bigText(arena, "b", 100), false);
+    var fs: FakeStash = .{};
+    const first = t.items[0];
+    const saved = try h.shrink(arena, &t, fs.stasher(), 0, 1);
+    try testing.expectEqual(@as(usize, 0), saved);
+    try testing.expectEqual(@as(usize, 0), fs.calls);
+    try testing.expectEqualStrings(first, t.items[0]);
+    const msg = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.items[0], .{});
+    const content = msg.object.get("content").?.array.items[0].object.get("content").?.string;
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, content, .{});
 }
 
 test "shrink: an error result is never compressed" {

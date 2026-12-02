@@ -455,6 +455,9 @@ mutate "compact: a tool envelope keeps its shape" "$CP" \
 mutate "compact: a result the seam already stored reuses its id" "$CP" \
   "s|const reused = p\\.recall_id;|const reused: ?[]const u8 = null;|"
 
+mutate "compact: a structured JSON result with no text payload stays whole" "$CP" \
+  "s|if \\(env == null and isStructured\\(arena, p\\.content\\)\\) \\{|if (false) {|"
+
 mutate "compact: a result that cannot be stored stays whole" "$CP" \
   "s|const id = reused orelse stasher\\.stash\\(arena, text\\) orelse \\{\n                    p\\.state = \\.skipped;\n                    continue;\n                \\};|const id = reused orelse stasher.stash(arena, text) orelse \"r0\";|"
 
