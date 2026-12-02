@@ -726,11 +726,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // nothing to save and stops the turn. Not a step, not a ladder
                 // escalation: a smaller request is the cure, not another model.
                 if (std.mem.eql(u8, stop_reason, context_limit.stop_reason)) {
-                    const saved = if (!compress_history) 0 else try history.shrink(
+                    const saved = if (!compress_history) 0 else try history.shrinkTooLong(
                         arena,
                         &transcript,
                         stasher,
-                        0,
                         @min(cfg.keep_steps, compact_mod.hard_keep_steps),
                     );
                     if (saved == 0) {
@@ -909,6 +908,14 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                             const seamed = try self.compressSeam(arena, out, tool_name, route.function_id, input);
                             try traceToolResult(arena, trace_path, steps, tool_name, seamed.text, false);
                             try results.resultWith(arena, tool_id, seamed.text, seamed.recall_id, seamed.recall_bytes);
+                            // A recall reply is already the stored text, numbered:
+                            // stashing it again would number its lines twice.
+                            if (std.mem.eql(u8, route.function_id, TurnOrchestrator.recall_function))
+                                results.list.items[results.list.items.len - 1].eligible = false;
+                            // A text the seam changed without a recall id cannot be
+                            // recalled as the tool printed it: it stays whole.
+                            if (seamed.recall_id == null and !std.mem.eql(u8, seamed.text, out))
+                                results.list.items[results.list.items.len - 1].eligible = false;
                         },
                         .err => |code| {
                             defer self.gpa.free(code);
@@ -2713,6 +2720,39 @@ test "history compression: the full text is one output_recall away" {
     try testing.expect(std.mem.indexOf(u8, back.ok, "tool-line-058") != null);
 }
 
+fn recallStep(comptime id: []const u8) []const u8 {
+    return "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"" ++ id ++
+        "\",\"name\":\"output_recall\",\"input\":{\"id\":\"r1\",\"offset\":1,\"limit\":60}}]}";
+}
+
+test "history compression: an output_recall reply is never shortened again" {
+    const script = [_][]const u8{
+        toolStep("1"), toolStep("2"), toolStep("3"), toolStep("4"), recallStep("tr"),
+        toolStep("6"), toolStep("7"), toolStep("8"), toolStep("9"), end_turn_msg,
+    };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rig = try CompressRig.start(h, true);
+    defer rig.stop();
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"end_turn\"") != null);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[h.provider.all.items.len - 1];
+    // The recall reply is old, big and over the mark, yet it stays whole.
+    const rb = resultBlock(last, "tr").?;
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-030") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, rb, "older output removed") == null);
+    // Ordinary old results still are shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t6").?, "older output removed") != null);
+}
+
 test "history compression: not offered output_recall, the history is left whole" {
     var h = try Harness.init(testing.allocator, &six_steps);
     defer h.deinit();
@@ -2909,6 +2949,43 @@ fn quotingBash(_: ?*anyopaque, arena: std.mem.Allocator, _: []const u8) error{ F
     try text.appendSlice(arena, "see output_recall id=r12 for the earlier run\n");
     for (0..60) |i| try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
     return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+/// Like `sizedBash`, but `unknown-cmd-1` prints three consecutive blank lines
+/// the trim seam collapses; the reply with a recall id would not be smaller
+/// than the raw, so the seam answers without an id.
+fn blankRunBash(_: ?*anyopaque, arena: std.mem.Allocator, req: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..60) |i| {
+        try text.print(arena, "tool-line-{d:0>3} with some padding to give the line weight\n", .{i});
+        if (i == 20 and std.mem.indexOf(u8, req, "unknown-cmd-1") != null) try text.appendSlice(arena, "\n\n\n");
+    }
+    return std.fmt.allocPrint(arena, "{{\"exit_code\":0,\"output\":{f}}}", .{json.fmt(text.items, .{})});
+}
+
+test "history compression: a result the trim changed without a recall id stays whole" {
+    var h = try Harness.init(testing.allocator, &six_steps);
+    defer h.deinit();
+    const rig = try CompressRig.startWith(h, true, &blankRunBash);
+    defer rig.stop();
+
+    const res = try h.runTurnCall(compress_request_head ++
+        \\ "history_high_water":9000,"history_low_water":5000,"history_keep_steps":2,
+    ++ bash_and_recall_tools ++ "}");
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const last = h.provider.all.items[6];
+    // t1 was trimmed (blank run collapsed) with no id: recall could not return
+    // what the tool printed, so it stays whole across the jump.
+    const first = resultBlock(last, "t1").?;
+    try testing.expect(std.mem.indexOf(u8, first, "tool-line-059") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "older output removed") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "\\n\\n\\n\\n") == null);
+    // A neighbour the seam left unchanged is still shortened.
+    try testing.expect(std.mem.indexOf(u8, resultBlock(last, "t2").?, "older output removed") != null);
 }
 
 test "history compression: a result that quotes a recall id is stored under its own" {
