@@ -1018,7 +1018,7 @@ const GlobWalk = struct {
         const z = self.gpa.dupeZ(u8, full) catch return error.OutOfMemory;
         defer self.gpa.free(z);
         // Never through a link, never waiting on a FIFO.
-        const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true });
+        const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true });
         if (fd < 0) return c.DT.LNK;
         defer _ = c.close(fd);
         const mode = fdstat.modeOfFd(fd) orelse return c.DT.LNK;
@@ -1047,7 +1047,8 @@ const GlobWalk = struct {
             var kind: u8 = entry.type;
             if (kind == c.DT.UNKNOWN) kind = try self.probe(abs, name);
             if (kind != c.DT.REG and kind != c.DT.DIR) continue; // links, FIFOs, devices, sockets
-            if (kind == c.DT.DIR and std.mem.eql(u8, name, ".git")) continue;
+            // `.git` is a directory, or a file in a linked worktree; any letter case.
+            if (std.ascii.eqlIgnoreCase(name, ".git")) continue;
             const child_rel = try self.join(rel, name);
             defer self.gpa.free(child_rel);
             if (kind == c.DT.REG) {
@@ -1081,9 +1082,13 @@ fn insideGit(given: []const u8, real_rel: []const u8) bool {
 fn searchRootIsDir(gpa: std.mem.Allocator, path: []const u8) OpsError!bool {
     const z = gpa.dupeZ(u8, path) catch return error.OutOfMemory;
     defer gpa.free(z);
-    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
     if (fd < 0) {
-        if (errnoIs(.NXIO)) return error.NotRegular; // a socket
+        // A socket: ENXIO on Linux, EOPNOTSUPP on macOS. Zig's Darwin enum
+        // aliases OPNOTSUPP to ENOTSUP (45); the kernel returns 102.
+        const darwin_opnotsupp: c_int = 102;
+        const darwin = builtin.os.tag.isDarwin() and c._errno().* == darwin_opnotsupp;
+        if (errnoIs(.NXIO) or errnoIs(.OPNOTSUPP) or darwin) return error.NotRegular;
         return failedOpen();
     }
     const mode = fdstat.modeOfFd(fd) orelse {
@@ -1258,6 +1263,15 @@ fn errorsNote(gpa: std.mem.Allocator, matches: []const u8, diagnostics: []const 
     return std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: exit status {d} ...]", .{ matches, sep, exit_code }) catch error.OutOfMemory;
 }
 
+/// The reply for a run with no match lines. Any diagnostic grep printed (for
+/// instance a warning about an escape it does not know) follows, so the model
+/// can see why nothing matched. Owned.
+fn noMatchText(gpa: std.mem.Allocator, pattern: []const u8, shown: []const u8, diagnostics: []const u8) OpsError![]u8 {
+    if (diagnostics.len == 0)
+        return std.fmt.allocPrint(gpa, "No matches for \"{s}\" in {s}", .{ pattern, shown }) catch error.OutOfMemory;
+    return std.fmt.allocPrint(gpa, "No matches for \"{s}\" in {s}\n[... grep reported: {s} ...]", .{ pattern, shown, diagnostics }) catch error.OutOfMemory;
+}
+
 /// The system grep, at a fixed absolute path.
 fn grepBinary() ?[*:0]const u8 {
     const candidates = [_][*:0]const u8{ "/usr/bin/grep", "/bin/grep" };
@@ -1266,7 +1280,7 @@ fn grepBinary() ?[*:0]const u8 {
 }
 
 /// Search file contents with the system grep, no shell. The argv is fixed:
-/// `grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH`
+/// `grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
 /// (docs/specs/file-tools.md). `path` is held to the same containment as
 /// `read_file`; the reply's paths are workspace-relative.
 pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!TextOutcome {
@@ -1281,6 +1295,8 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
         return rejectText(gpa, "\"include\" must not contain a NUL byte.", .{});
     if (include) |i| if (std.mem.indexOfScalar(u8, i, '\n') != null)
         return rejectText(gpa, "\"include\" must not contain a newline.", .{});
+    if (include) |i| if (std.mem.indexOfAny(u8, i, "/{") != null)
+        return rejectText(gpa, "\"include\" matches file base names only and takes one glob (no \"/\" or \"{{\"); use \"path\" to pick a directory and call again for another glob.", .{});
     var rel_path: []const u8 = ".";
     if (args.path) |p| if (p.len > 0) {
         rel_path = p;
@@ -1313,7 +1329,10 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
         };
         argv.append(gpa, flag.ptr) catch return error.OutOfMemory;
     }
-    argv.append(gpa, "--exclude-dir=.git") catch return error.OutOfMemory;
+    // Bracket globs make the skip case-insensitive; `--exclude` covers the
+    // `.git` file of a linked worktree.
+    argv.append(gpa, "--exclude-dir=.[gG][iI][tT]") catch return error.OutOfMemory;
+    argv.append(gpa, "--exclude=.[gG][iI][tT]") catch return error.OutOfMemory;
     argv.append(gpa, "-e") catch return error.OutOfMemory;
     const pattern_z = gpa.dupeZ(u8, args.pattern) catch return error.OutOfMemory;
     strings.append(gpa, pattern_z) catch {
@@ -1349,7 +1368,7 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer shape.deinit(gpa);
     if (ran.exit_code == 0 or ran.exit_code == 1) {
         if (shape.matches.len == 0)
-            return .{ .text = std.fmt.allocPrint(gpa, "No matches for \"{s}\" in {s}", .{ args.pattern, shown }) catch return error.OutOfMemory };
+            return .{ .text = try noMatchText(gpa, args.pattern, shown, shape.diagnostics) };
         if (shape.diagnostics.len > 0)
             return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
         return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
@@ -2691,6 +2710,13 @@ test "grep and glob: a path that is neither a regular file nor a directory is re
     try testing.expectError(error.NotRegular, grepIn(ws, .{ .pattern = "x", .path = "pipe" }));
     try testing.expectError(error.NotRegular, glob(testing.allocator, ws, "*", "pipe"));
     try testing.expect(clock.monotonicMs() - started < 2500);
+    // A socket as the path (macOS open() says EOPNOTSUPP, Linux ENXIO).
+    const sock_path = try ws.resolve(testing.allocator, "sock");
+    defer testing.allocator.free(sock_path);
+    const sock = bindUnixSocket(sock_path) orelse return;
+    defer _ = c.close(sock);
+    try testing.expectError(error.NotRegular, grepIn(ws, .{ .pattern = "x", .path = "sock" }));
+    try testing.expectError(error.NotRegular, glob(testing.allocator, ws, "*", "sock"));
 }
 
 test "grep and glob: a path inside .git is refused, in any letter case" {
@@ -2705,6 +2731,40 @@ test "grep and glob: a path inside .git is refused, in any letter case" {
         try expectRejectedText(try glob(testing.allocator, ws, "*", p), "\"path\" must not be inside a .git directory");
     }
     try expectGrepText(ws, .{ .pattern = "needle", .path = "ok.txt" }, "ok.txt:1:needle\n");
+}
+
+test "grep and glob: a .git file (linked worktree) or a .GIT directory in the tree is skipped" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "sub/worktree/.git", "gitdir: /x/needle\n");
+    try writeFile(testing.allocator, ws, "sub/worktree/a.txt", "needle\n");
+    try writeFile(testing.allocator, ws, "up/.GIT/config", "needle\n");
+    try writeFile(testing.allocator, ws, "up/b.txt", "needle\n");
+    try expectGlobText(ws, "**/*", null, "sub/worktree/a.txt\nup/b.txt\n");
+    try expectGrepText(ws, .{ .pattern = "needle" }, "sub/worktree/a.txt:1:needle\nup/b.txt:1:needle\n");
+}
+
+test "grep: an include with a slash or a brace is refused" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "src/a.zig", "x\n");
+    for ([_][]const u8{ "src/*.zig", "*.{zig,rs}" }) |inc|
+        try expectRejectedText(try grepIn(ws, .{ .pattern = "x", .include = inc }), "\"include\" matches file base names only");
+    try expectGrepText(ws, .{ .pattern = "x", .include = "*.zig" }, "src/a.zig:1:x\n");
+}
+
+test "noMatchText: grep's own warning survives a no-match reply" {
+    const s = try shapeGrep(testing.allocator, "grep: warning: stray \\ before d\n", "/r", false);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), s.matches.len);
+    const text = try noMatchText(testing.allocator, "\\d+", "src", s.diagnostics);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("No matches for \"\\d+\" in src\n[... grep reported: grep: warning: stray \\ before d ...]", text);
+    const plain = try noMatchText(testing.allocator, "zz", ".", "");
+    defer testing.allocator.free(plain);
+    try testing.expectEqualStrings("No matches for \"zz\" in .", plain);
 }
 
 test "grep: a newline in the pattern or in include is refused" {

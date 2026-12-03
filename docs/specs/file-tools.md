@@ -213,8 +213,9 @@ The walk is pure Zig (libc `opendir`/`readdir`, no child process):
   not followed and are not listed (neither a link to a directory nor one to a
   file), so there are no escapes and no loops. FIFOs, devices and sockets are
   not listed.
-- A directory named `.git` is skipped wherever it appears. Nothing else is
-  ignored (`.gitignore` is not read).
+- An entry named `.git`, in any letter case, is skipped wherever it appears,
+  whether a directory or a plain file (a linked worktree's `.git` is a file
+  holding `gitdir: ...`). Nothing else is ignored (`.gitignore` is not read).
 - The walk gives up after `glob_visit_cap` (200 000) directory entries or
   depth `glob_depth_cap` (64); the reply then ends `[... the search stopped
   early; narrow "path" ...]`.
@@ -239,8 +240,12 @@ The system grep is spawned directly, with no shell and no expansion. Its path is
 (looked for /usr/bin/grep and /bin/grep).`. The argv is fixed:
 
 ```
-grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH
+grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH
 ```
+
+`--exclude-dir` skips a `.git` directory and `--exclude` the `.git` file of a
+linked worktree; the bracket form makes both skips case-insensitive, like
+glob's, on GNU and BSD grep (both match these as globs).
 
 `-D skip` (GNU and BSD grep both take it) keeps grep from opening a FIFO, socket
 or device met in the tree: BSD grep's default `-D read` would block on a FIFO
@@ -254,8 +259,18 @@ lets the output be shaped (below). `-r` (never `-R`) does not follow symbolic
 links met while walking, in GNU and BSD grep alike, so a link inside the
 workspace cannot lead the search out of it; `REAL_PATH` itself was made real
 and checked first. `-I` skips binary files. An empty pattern, one with a NUL
-byte or a `include` with a NUL byte is refused (`"pattern" must not be empty.`),
-and an empty `include` means none. A newline in `pattern` or `include` is refused
+byte or a `include` with a NUL byte is refused, with one of these messages:
+
+- empty pattern: `"pattern" must not be empty.`
+- NUL in pattern: `"pattern" must not be empty and cannot contain a NUL byte.`
+- NUL in include: `"include" must not contain a NUL byte.`
+
+An empty `include` means none. An `include` containing `/` or `{` is refused
+(`"include" matches file base names only and takes one glob (no "/" or "{");
+use "path" to pick a directory and call again for another glob.`): grep matches
+it against base names, so a path or a brace list would silently match nothing.
+The pattern is a POSIX extended regular expression: `[0-9]` rather than `\d`, no
+lookaround. A newline in `pattern` or `include` is refused
 too (`"pattern" must not contain a newline; ...`): grep splits `-e` on newlines,
 so a trailing one would match every line.
 
@@ -276,7 +291,7 @@ Exit status:
 | grep exit | Reply |
 |---|---|
 | 0 | the matches, shaped as below |
-| 1 | `{"content":"No matches for \"PATTERN\" in PATH"}` (not an error; `PATH` is `.` for the root) |
+| 1 | `{"content":"No matches for \"PATTERN\" in PATH"}` (not an error; `PATH` is `.` for the root); when grep also printed `grep:` diagnostics (for example a warning about `\d`), the text continues on a new line with `[... grep reported: STDERR ...]`. The same holds for exit 0 with no match lines |
 | 2, or a signal | `{"error":"grep failed: STDERR"}`; if matches were also printed (grep exits 2 when it could not read one file) the reply is the matches followed by `[... grep reported errors: STDERR ...]` |
 
 STDERR is the `grep:` lines with the real workspace root removed from paths
@@ -303,6 +318,9 @@ directory order (not sorted).
   directory swapped for a symbolic link between them by a concurrent process
   could be followed. `bash` is not jailed, so these tools add no boundary a shell
   call does not already cross.
+- A socket given as `path` is refused as not a regular file or directory on
+  Linux (`ENXIO`) and macOS (`EOPNOTSUPP`) alike; every probe open sets
+  `O_CLOEXEC`.
 - The grep child's memory is not capped beyond its time limit and the 1 MiB
   output read (follow-up).
 - On a timeout the matches already read are discarded, not returned (follow-up).
