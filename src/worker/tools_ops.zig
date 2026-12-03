@@ -985,9 +985,29 @@ pub fn globMatch(pattern: []const u8, path: []const u8) bool {
     return matchFrom(pcs[0..np], scs[0..ns], 0, 0, &failed);
 }
 
+/// Can a file under the directory `dir` (relative to the search root, `/`-joined,
+/// empty for the root) still match `pattern`? The pattern's leading components
+/// must match the directory's components; once a `**` is reached every deeper
+/// directory may match. Without `**`, a directory deeper than the pattern has
+/// components is never needed. Keeps `*.md` from walking `node_modules`.
+fn dirCanLead(pattern: []const u8, dir: []const u8) bool {
+    var pit = std.mem.splitScalar(u8, pattern, '/');
+    if (dir.len > 0) {
+        var dit = std.mem.splitScalar(u8, dir, '/');
+        while (dit.next()) |d| {
+            const p = pit.next() orelse return false;
+            if (std.mem.eql(u8, p, "**")) return true;
+            if (!matchComponent(p, d)) return false;
+        }
+    }
+    // One more component is needed for the file itself.
+    return pit.next() != null;
+}
+
 const GlobWalk = struct {
     gpa: std.mem.Allocator,
     pattern: []const u8,
+    visit_cap: usize = glob_visit_cap,
     /// Workspace-relative path of the search root; empty at the workspace root.
     prefix: []const u8,
     found: std.ArrayList([]u8) = .empty,
@@ -1040,7 +1060,7 @@ const GlobWalk = struct {
             const name = std.mem.sliceTo(&entry.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             self.visited += 1;
-            if (self.visited > glob_visit_cap) {
+            if (self.visited > self.visit_cap) {
                 self.stopped = true;
                 return;
             }
@@ -1054,6 +1074,7 @@ const GlobWalk = struct {
             if (kind == c.DT.REG) {
                 try self.record(child_rel);
             } else {
+                if (!dirCanLead(self.pattern, child_rel)) continue;
                 const child_abs = try self.join(abs, name);
                 defer self.gpa.free(child_abs);
                 try self.walk(child_abs, child_rel, depth + 1);
@@ -1132,6 +1153,11 @@ pub fn shapeGlob(gpa: std.mem.Allocator, paths: []const []const u8, pattern: []c
 /// to `path` matches `pattern`, as `shapeGlob` text. Symbolic links are not
 /// followed or listed; `.git` directories are skipped.
 pub fn glob(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[]const u8) OpsError!TextOutcome {
+    return globCapped(gpa, ws, pattern, path, glob_visit_cap);
+}
+
+/// `glob` with the directory-entry budget as a parameter (tests shrink it).
+fn globCapped(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[]const u8, visit_cap: usize) OpsError!TextOutcome {
     if (pattern.len == 0 or std.mem.indexOfScalar(u8, pattern, 0) != null)
         return rejectText(gpa, "\"pattern\" must be a non-empty glob such as \"src/**/*.zig\".", .{});
     if (std.mem.count(u8, pattern, "/") >= glob_pattern_components_cap)
@@ -1145,7 +1171,7 @@ pub fn glob(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[
     if (insideGit(rel_path, target.path[target.root_len..])) return rejectText(gpa, git_path_refusal, .{});
     const prefix = std.mem.trim(u8, target.path[target.root_len..], "/");
 
-    var walk: GlobWalk = .{ .gpa = gpa, .pattern = pattern, .prefix = prefix };
+    var walk: GlobWalk = .{ .gpa = gpa, .pattern = pattern, .prefix = prefix, .visit_cap = visit_cap };
     defer walk.deinit();
     const is_dir = try searchRootIsDir(gpa, target.path);
     if (!is_dir) {
@@ -2742,7 +2768,15 @@ test "grep and glob: a .git file (linked worktree) or a .GIT directory in the tr
     try writeFile(testing.allocator, ws, "up/.GIT/config", "needle\n");
     try writeFile(testing.allocator, ws, "up/b.txt", "needle\n");
     try expectGlobText(ws, "**/*", null, "sub/worktree/a.txt\nup/b.txt\n");
-    try expectGrepText(ws, .{ .pattern = "needle" }, "sub/worktree/a.txt:1:needle\nup/b.txt:1:needle\n");
+    // grep -r lists directories in readdir order, so only the set is checked.
+    const text = try grepText(ws, .{ .pattern = "needle" });
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "sub/worktree/a.txt:1:needle\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "up/b.txt:1:needle\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, ".git") == null);
+    try testing.expect(std.mem.indexOf(u8, text, ".GIT") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "gitdir") == null);
 }
 
 test "grep: an include with a slash or a brace is refused" {
@@ -2821,6 +2855,72 @@ test "glob: a pattern with more components than the limit is refused" {
     const many = "a/" ** glob_pattern_components_cap ++ "a";
     try expectRejectedText(try glob(testing.allocator, ws, many, null), "\"pattern\" has more than");
     try expectGlobText(ws, "a.txt", null, "a.txt\n");
+}
+
+test "dirCanLead: only a directory the pattern can still reach is entered" {
+    try testing.expect(dirCanLead("*.md", ""));
+    try testing.expect(!dirCanLead("*.md", "docs"));
+    try testing.expect(dirCanLead("src/*.zig", "src"));
+    try testing.expect(!dirCanLead("src/*.zig", "docs"));
+    try testing.expect(!dirCanLead("src/*.zig", "src/deep"));
+    try testing.expect(dirCanLead("src/*/*.zig", "src/deep"));
+    try testing.expect(!dirCanLead("src/*/*.zig", "src/deep/more"));
+    try testing.expect(dirCanLead("**/*.md", "a/b/c"));
+    try testing.expect(dirCanLead("src/**/*.zig", "src/a/b"));
+    try testing.expect(!dirCanLead("src/**/*.zig", "docs/a"));
+    try testing.expect(dirCanLead("s?c/[a-z]*/x", "src/abc"));
+}
+
+fn writeBulk(ws: Workspace, dirs: usize, files: usize) !void {
+    for (0..dirs) |d| for (0..files) |f| {
+        const p = try std.fmt.allocPrint(testing.allocator, "junk{d:0>2}/f{d}.txt", .{ d, f });
+        defer testing.allocator.free(p);
+        try writeFile(testing.allocator, ws, p, "x\n");
+    };
+}
+
+test "glob: a pattern's own shape bounds the walk, so an irrelevant subtree cannot use up the budget" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeBulk(ws, 30, 10); // 330 entries, far over the test cap of 50
+    try writeFile(testing.allocator, ws, "README.md", "r\n");
+    try writeFile(testing.allocator, ws, "src/a.zig", "a\n");
+    try writeFile(testing.allocator, ws, "src/deep/b.zig", "b\n");
+
+    // Top-level only: the junk directories are never entered.
+    try expectGlobTextCapped(ws, "*.md", 50, "README.md\n");
+    // One component of directory, then files: `deep` is not entered.
+    try expectGlobTextCapped(ws, "src/*.zig", 50, "src/a.zig\n");
+    // Whole tree with ** still walks everything (and the small cap bites there).
+    const wide = try cappedText(ws, "**/*.zig", 50);
+    defer testing.allocator.free(wide);
+    try testing.expect(std.mem.indexOf(u8, wide, "search stopped early") != null);
+}
+
+test "glob: ** finds nested files under the default budget" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "README.md", "r\n");
+    try writeFile(testing.allocator, ws, "docs/a/b/c.md", "c\n");
+    try expectGlobText(ws, "**/*.md", null, "README.md\ndocs/a/b/c.md\n");
+}
+
+fn cappedText(ws: Workspace, pattern: []const u8, cap: usize) ![]u8 {
+    switch (try globCapped(testing.allocator, ws, pattern, null, cap)) {
+        .text => |text| return text,
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectGlobTextCapped(ws: Workspace, pattern: []const u8, cap: usize, want: []const u8) !void {
+    const text = try cappedText(ws, pattern, cap);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(want, text);
 }
 
 test "shapeGrep: strips the root, cuts long lines, caps lines and bytes, splits diagnostics" {

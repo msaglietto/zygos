@@ -221,7 +221,7 @@ pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
         \\   "input_schema":{{"type":"object","properties":{{
         \\    "pattern":{{"type":"string","description":"the extended regular expression to search for"}},
         \\    "path":{{"type":"string","description":"a directory or file, relative to the workspace root (default: the whole workspace)"}},
-        \\    "include":{{"type":"string","description":"only search files whose name matches this glob, such as *.zig"}},
+        \\    "include":{{"type":"string","description":"only search files whose name matches this glob, such as *.zig (a base-name glob; no / or {{)"}},
         \\    "ignore_case":{{"type":"boolean","description":"ignore letter case (default false)"}}}},"required":["pattern"]}}}},
         \\  {{"name":"glob","function_id":"zygos::files::glob",
         \\   "description":"List the files in the workspace whose path matches a glob pattern, sorted, one per line, relative to the workspace root. Use it instead of find or ls through bash. `*` matches any characters but `/`, `**` matches any number of directories, `?` one character, `[abc]` or `[!abc]` one character from a set: `src/**/*.zig` is every .zig file under src, `*.md` only the markdown files directly in the searched directory. `path` is the directory to search (default the whole workspace) and the pattern is relative to it. Only regular files are listed; .git and symbolic links are skipped. A long list is cut with a note.",

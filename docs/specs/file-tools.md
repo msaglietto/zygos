@@ -219,8 +219,19 @@ The walk is pure Zig (libc `opendir`/`readdir`, no child process):
 - The walk gives up after `glob_visit_cap` (200 000) directory entries or
   depth `glob_depth_cap` (64); the reply then ends `[... the search stopped
   early; narrow "path" ...]`.
+- The walk enters a directory only if the pattern can still reach a file under
+  it: the pattern's leading components must match the directory's components,
+  and once a `**` component is reached every subdirectory may match. A pattern
+  with N components and no `**` never goes deeper than N-1 directories, so `*.md`
+  does not walk `node_modules` and `src/*.zig` does not walk `docs/`. This keeps
+  an irrelevant tree from using up the entry budget.
 - If `path` names a regular file, it is the only candidate, matched by its
   base name.
+
+Argument types: a present `pattern`, `path` (both tools) or `include` that is
+not a JSON string, or an `ignore_case` that is not a boolean, is refused with
+`"NAME" must be a string.` (`... must be a boolean.`), not treated as omitted,
+so a malformed call never widens a search. `null` counts as omitted.
 
 Reply caps: at most `glob_entry_cap` (300) paths, under the mission trim's
 400-line limit so the count note below is never cut off. When there are more the

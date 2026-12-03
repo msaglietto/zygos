@@ -223,6 +223,7 @@ pub const ToolsWorker = struct {
     fn globHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
         const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
         const obj = try parseObject(arena, request_json);
+        if (try badType(arena, obj, &.{ "pattern", "path" }, &.{})) |reply| return reply;
         const pattern = strField(obj, "pattern") orelse return error.Failed;
         const path = strField(obj, "path");
         const outcome = ops.glob(self.gpa, self.ws, pattern, path) catch |err|
@@ -234,6 +235,7 @@ pub const ToolsWorker = struct {
     fn grepHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
         const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
         const obj = try parseObject(arena, request_json);
+        if (try badType(arena, obj, &.{ "pattern", "path", "include" }, &.{"ignore_case"})) |reply| return reply;
         const pattern = strField(obj, "pattern") orelse return error.Failed;
         const path = strField(obj, "path");
         const args: ops.GrepArgs = .{
@@ -273,6 +275,21 @@ pub const ToolsWorker = struct {
 fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemory }![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return std.fmt.allocPrint(arena, "{{\"error\":\"{t}\"}}", .{err});
+}
+
+/// The refusal reply for the first of `strings` (or `bools`) that is present, not
+/// null, and of another JSON type; null when every one is fine. A missing key and
+/// null both mean omitted, so a wrong type never silently widens a search.
+fn badType(arena: std.mem.Allocator, obj: json.ObjectMap, strings: []const []const u8, bools: []const []const u8) error{OutOfMemory}!?[]const u8 {
+    for (strings) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v != .string and v != .null) return try errorMessage(arena, "\"{s}\" must be a string.", .{key});
+    }
+    for (bools) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v != .bool and v != .null) return try errorMessage(arena, "\"{s}\" must be a boolean.", .{key});
+    }
+    return null;
 }
 
 /// A glob or grep outcome as the bus reply: `{"content":TEXT}` or `{"error":MESSAGE}`.
@@ -1010,6 +1027,40 @@ test "grep over the bus: matches, no matches, include, ignore_case, a dash patte
     try testing.expect(std.mem.indexOf(u8, text, "src/b.txt:1:NEEDLE\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, ".git") == null);
     try testing.expect(std.mem.indexOf(u8, text, h.tools.ws.root) == null);
+}
+
+test "grep and glob over the bus: a present argument of the wrong type is refused, null is omitted" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "src/a.zig", "needle\n");
+
+    const bad_grep = [_]struct { req: []const u8, want: []const u8 }{
+        .{ .req = "{\"pattern\":\"needle\",\"path\":[\"src\"]}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"path\":1}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"include\":{\"a\":1}}", .want = "\"include\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"include\":true}", .want = "\"include\" must be a string." },
+        .{ .req = "{\"pattern\":7}", .want = "\"pattern\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"ignore_case\":\"yes\"}", .want = "\"ignore_case\" must be a boolean." },
+        .{ .req = "{\"pattern\":\"needle\",\"ignore_case\":1}", .want = "\"ignore_case\" must be a boolean." },
+    };
+    for (bad_grep) |c| {
+        var r = try callParsed(h, ops.grep_function, c.req);
+        defer r.deinit();
+        try testing.expectEqualStrings(c.want, errorOf(r));
+    }
+    const bad_glob = [_]struct { req: []const u8, want: []const u8 }{
+        .{ .req = "{\"pattern\":\"*\",\"path\":[\"src\"]}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"*\",\"path\":false}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":[\"*\"]}", .want = "\"pattern\" must be a string." },
+    };
+    for (bad_glob) |c| {
+        var r = try callParsed(h, ops.glob_function, c.req);
+        defer r.deinit();
+        try testing.expectEqualStrings(c.want, errorOf(r));
+    }
+    // null is the same as omitted.
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"needle\",\"path\":null,\"include\":null,\"ignore_case\":null}", "src/a.zig:1:needle\n");
+    try expectContent(h, ops.glob_function, "{\"pattern\":\"**/*.zig\",\"path\":null}", "src/a.zig\n");
 }
 
 test "grep over the bus: escapes, symlinks out and a bad regex are tool errors" {
