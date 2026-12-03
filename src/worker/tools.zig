@@ -1,7 +1,8 @@
 //! Agent-tools worker (T5) — bus glue over tools_ops.zig's pure operations.
 //! Registers `zygos::tools::{bash,read_file,write_file}` (the bench's) and
-//! `zygos::files::{read_file,write_file,edit_file}` (a mission's: numbered,
-//! paged reads, symlink-contained, regular files only), all confined to the
+//! `zygos::files::{read_file,write_file,edit_file,grep,glob}` (a mission's:
+//! numbered, paged reads, symlink-contained, regular files only; `grep` and
+//! `glob` are read-only searches), all confined to the
 //! workspace root. The two sets share model-facing names, not function ids. Operational failures reply as structured payloads
 //! (`{"error":"PathEscapesWorkspace"}`) so the model sees them as tool
 //! results; only malformed requests fail the bus call.
@@ -49,6 +50,8 @@ pub const ToolsWorker = struct {
         try self.worker.registerFunction("zygos::tools::write_file", self, &writeHandler);
         try self.worker.registerFunction(ops.write_contained_function, self, &writeContainedHandler);
         try self.worker.registerFunction(ops.edit_function, self, &editHandler);
+        try self.worker.registerFunction(ops.glob_function, self, &globHandler);
+        try self.worker.registerFunction(ops.grep_function, self, &grepHandler);
         try self.worker.registerFunction(ops.check_function, self, &checkHandler);
         return self;
     }
@@ -215,6 +218,37 @@ pub const ToolsWorker = struct {
         }
     }
 
+    /// The mission `glob`: workspace files by pattern, read-only. No lock: it
+    /// reads `ws` only, and the protected folders matter to writers.
+    fn globHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        if (try badType(arena, obj, &.{ "pattern", "path" }, &.{})) |reply| return reply;
+        const pattern = strField(obj, "pattern") orelse return error.Failed;
+        const path = strField(obj, "path");
+        const outcome = ops.glob(self.gpa, self.ws, pattern, path) catch |err|
+            return fileError(arena, err, path orelse ".", "glob");
+        return searchReply(arena, self.gpa, outcome);
+    }
+
+    /// The mission `grep`: the system grep over the workspace, read-only.
+    fn grepHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        if (try badType(arena, obj, &.{ "pattern", "path", "include" }, &.{"ignore_case"})) |reply| return reply;
+        const pattern = strField(obj, "pattern") orelse return error.Failed;
+        const path = strField(obj, "path");
+        const args: ops.GrepArgs = .{
+            .pattern = pattern,
+            .path = path,
+            .include = strField(obj, "include"),
+            .ignore_case = if (obj.get("ignore_case")) |v| (v == .bool and v.bool) else false,
+        };
+        const outcome = ops.grep(self.gpa, self.ws, args) catch |err|
+            return fileError(arena, err, path orelse ".", "grep");
+        return searchReply(arena, self.gpa, outcome);
+    }
+
     fn writeContainedHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
         const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
         const obj = try parseObject(arena, request_json);
@@ -241,6 +275,36 @@ pub const ToolsWorker = struct {
 fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemory }![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return std.fmt.allocPrint(arena, "{{\"error\":\"{t}\"}}", .{err});
+}
+
+/// The refusal reply for the first of `strings` (or `bools`) that is present, not
+/// null, and of another JSON type; null when every one is fine. A missing key and
+/// null both mean omitted, so a wrong type never silently widens a search.
+fn badType(arena: std.mem.Allocator, obj: json.ObjectMap, strings: []const []const u8, bools: []const []const u8) error{OutOfMemory}!?[]const u8 {
+    for (strings) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v != .string and v != .null) return try errorMessage(arena, "\"{s}\" must be a string.", .{key});
+    }
+    for (bools) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v != .bool and v != .null) return try errorMessage(arena, "\"{s}\" must be a boolean.", .{key});
+    }
+    return null;
+}
+
+/// A glob or grep outcome as the bus reply: `{"content":TEXT}` or `{"error":MESSAGE}`.
+/// Invalid UTF-8 (a file name or a matched line) is replaced, so the reply stays JSON text.
+fn searchReply(arena: std.mem.Allocator, gpa: std.mem.Allocator, outcome: ops.TextOutcome) error{OutOfMemory}![]const u8 {
+    switch (outcome) {
+        .text => |text| {
+            defer gpa.free(text);
+            return std.fmt.allocPrint(arena, "{{\"content\":{f}}}", .{json.fmt(try lossyUtf8(arena, text), .{})});
+        },
+        .rejected => |msg| {
+            defer gpa.free(msg);
+            return errorMessage(arena, "{s}", .{try lossyUtf8(arena, msg)});
+        },
+    }
 }
 
 /// `s` with every invalid UTF-8 byte replaced by U+FFFD.
@@ -271,7 +335,7 @@ fn errorMessage(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytyp
 /// `PathEscapesWorkspace` keeps its bare name, as for the bench tools.
 fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool: []const u8) error{ Failed, OutOfMemory }![]const u8 {
     return switch (err) {
-        error.NotFound => if (std.mem.eql(u8, tool, "read_file"))
+        error.NotFound => if (std.mem.eql(u8, tool, "read_file") or std.mem.eql(u8, tool, "grep") or std.mem.eql(u8, tool, "glob"))
             errorMessage(arena, "{s} does not exist.", .{path})
         else if (std.mem.eql(u8, tool, "write_file"))
             errorMessage(arena, "{s}: a parent directory could not be created or is not a directory.", .{path})
@@ -283,7 +347,7 @@ fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool
         // write_file truncates before it writes; only edit_file is atomic.
         error.AccessDenied => if (std.mem.eql(u8, tool, "edit_file"))
             errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path})
-        else if (std.mem.eql(u8, tool, "read_file"))
+        else if (std.mem.eql(u8, tool, "read_file") or std.mem.eql(u8, tool, "grep") or std.mem.eql(u8, tool, "glob"))
             errorMessage(arena, "{s}: permission denied.", .{path})
         else
             errorMessage(arena, "{s}: permission denied or the write failed.", .{path}),
@@ -883,4 +947,156 @@ test "protectMission single: only the planning directory itself, never a bare st
     try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan/control.jsonl\",\"content\":\"x\"}", "plan/control.jsonl");
     try expectWriteAllowed(h, "planner.py");
     try expectWriteAllowed(h, "plan-b/x");
+}
+
+fn contentOf(parsed: json.Parsed(json.Value)) []const u8 {
+    return parsed.value.object.get("content").?.string;
+}
+
+fn errorOf(parsed: json.Parsed(json.Value)) []const u8 {
+    return parsed.value.object.get("error").?.string;
+}
+
+fn expectContent(h: *Harness, id: []const u8, request: []const u8, want: []const u8) !void {
+    var r = try callParsed(h, id, request);
+    defer r.deinit();
+    testing.expectEqualStrings(want, contentOf(r)) catch |e| {
+        std.debug.print("reply: {any}\n", .{r.value});
+        return e;
+    };
+}
+
+test "glob over the bus: sorted relative paths, a path, no match, and refusals" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "src/b.zig", "b\n");
+    try writeVia(h, "src/a.zig", "a\n");
+    try writeVia(h, "src/notes.md", "n\n");
+    try writeVia(h, ".git/hooks.zig", "g\n");
+
+    try expectContent(h, ops.glob_function, "{\"pattern\":\"**/*.zig\"}", "src/a.zig\nsrc/b.zig\n");
+    try expectContent(h, ops.glob_function, "{\"pattern\":\"*.md\",\"path\":\"src\"}", "src/notes.md\n");
+    try expectContent(h, ops.glob_function, "{\"pattern\":\"*.rs\"}", "No files match \"*.rs\" under .");
+
+    var esc = try callParsed(h, ops.glob_function, "{\"pattern\":\"*\",\"path\":\"../x\"}");
+    defer esc.deinit();
+    try testing.expectEqualStrings("PathEscapesWorkspace", errorOf(esc));
+    var gone = try callParsed(h, ops.glob_function, "{\"pattern\":\"*\",\"path\":\"nope\"}");
+    defer gone.deinit();
+    try testing.expectEqualStrings("nope does not exist.", errorOf(gone));
+    var empty = try callParsed(h, ops.glob_function, "{\"pattern\":\"\"}");
+    defer empty.deinit();
+    try testing.expect(std.mem.startsWith(u8, errorOf(empty), "\"pattern\" must be a non-empty glob"));
+
+    const bad = try h.caller.call(ops.glob_function, "{\"path\":\"src\"}");
+    defer bad.deinit(testing.allocator);
+    try testing.expect(bad == .err);
+}
+
+test "glob over the bus: a result past the cap is cut and says how many were left" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    for (0..ops.glob_entry_cap + 3) |i| {
+        const p = try std.fmt.allocPrint(testing.allocator, "many/f{d:0>4}.txt", .{i});
+        defer testing.allocator.free(p);
+        try writeVia(h, p, "x\n");
+    }
+    var r = try callParsed(h, ops.glob_function, "{\"pattern\":\"many/*.txt\"}");
+    defer r.deinit();
+    const text = contentOf(r);
+    try testing.expect(std.mem.endsWith(u8, text, "[... 3 more not shown; narrow the pattern or path ...]"));
+    try testing.expectEqual(@as(usize, ops.glob_entry_cap + 1), std.mem.count(u8, text, "\n") + 1);
+}
+
+test "grep over the bus: matches, no matches, include, ignore_case, a dash pattern and .git skipped" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "src/a.zig", "one\nneedle here\n");
+    try writeVia(h, "src/b.txt", "NEEDLE\n-x flag\n");
+    try writeVia(h, ".git/config", "needle\n");
+
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"needle\"}", "src/a.zig:2:needle here\n");
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"needle\",\"ignore_case\":true,\"include\":\"*.txt\"}", "src/b.txt:1:NEEDLE\n");
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"-x flag\",\"path\":\"src\"}", "src/b.txt:2:-x flag\n");
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"absent\"}", "No matches for \"absent\" in .");
+
+    var r = try callParsed(h, ops.grep_function, "{\"pattern\":\"needle\",\"ignore_case\":true}");
+    defer r.deinit();
+    const text = contentOf(r);
+    try testing.expect(std.mem.indexOf(u8, text, "src/a.zig:2:needle here\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "src/b.txt:1:NEEDLE\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, ".git") == null);
+    try testing.expect(std.mem.indexOf(u8, text, h.tools.ws.root) == null);
+}
+
+test "grep and glob over the bus: a present argument of the wrong type is refused, null is omitted" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "src/a.zig", "needle\n");
+
+    const bad_grep = [_]struct { req: []const u8, want: []const u8 }{
+        .{ .req = "{\"pattern\":\"needle\",\"path\":[\"src\"]}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"path\":1}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"include\":{\"a\":1}}", .want = "\"include\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"include\":true}", .want = "\"include\" must be a string." },
+        .{ .req = "{\"pattern\":7}", .want = "\"pattern\" must be a string." },
+        .{ .req = "{\"pattern\":\"needle\",\"ignore_case\":\"yes\"}", .want = "\"ignore_case\" must be a boolean." },
+        .{ .req = "{\"pattern\":\"needle\",\"ignore_case\":1}", .want = "\"ignore_case\" must be a boolean." },
+    };
+    for (bad_grep) |c| {
+        var r = try callParsed(h, ops.grep_function, c.req);
+        defer r.deinit();
+        try testing.expectEqualStrings(c.want, errorOf(r));
+    }
+    const bad_glob = [_]struct { req: []const u8, want: []const u8 }{
+        .{ .req = "{\"pattern\":\"*\",\"path\":[\"src\"]}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":\"*\",\"path\":false}", .want = "\"path\" must be a string." },
+        .{ .req = "{\"pattern\":[\"*\"]}", .want = "\"pattern\" must be a string." },
+    };
+    for (bad_glob) |c| {
+        var r = try callParsed(h, ops.glob_function, c.req);
+        defer r.deinit();
+        try testing.expectEqualStrings(c.want, errorOf(r));
+    }
+    // null is the same as omitted.
+    try expectContent(h, ops.grep_function, "{\"pattern\":\"needle\",\"path\":null,\"include\":null,\"ignore_case\":null}", "src/a.zig:1:needle\n");
+    try expectContent(h, ops.glob_function, "{\"pattern\":\"**/*.zig\",\"path\":null}", "src/a.zig\n");
+}
+
+test "grep over the bus: escapes, symlinks out and a bad regex are tool errors" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "a.txt", "x\n");
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.bufPrintZ(&rel_buf, ".zig-cache/tmp/{s}", .{outside.sub_path});
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_real = realpath(rel, &out_buf) orelse return error.RealpathFailed;
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/escape", .{h.tools.ws.root}, 0);
+    defer testing.allocator.free(link);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(out_real, link));
+
+    var esc = try callParsed(h, ops.grep_function, "{\"pattern\":\"x\",\"path\":\"../x\"}");
+    defer esc.deinit();
+    try testing.expectEqualStrings("PathEscapesWorkspace", errorOf(esc));
+    var through = try callParsed(h, ops.grep_function, "{\"pattern\":\"x\",\"path\":\"escape\"}");
+    defer through.deinit();
+    try testing.expectEqualStrings("escape: path resolves outside the workspace (through a symbolic link).", errorOf(through));
+    var bad = try callParsed(h, ops.grep_function, "{\"pattern\":\"(\"}");
+    defer bad.deinit();
+    try testing.expect(std.mem.startsWith(u8, errorOf(bad), "grep failed: "));
+
+    const malformed = try h.caller.call(ops.grep_function, "{\"path\":\"a.txt\"}");
+    defer malformed.deinit(testing.allocator);
+    try testing.expect(malformed == .err);
+}
+
+test "a refusal whose text has invalid UTF-8 is still valid JSON text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const msg = try testing.allocator.dupe(u8, "grep failed: grep: bad\xff name: Permission denied");
+    const reply = try searchReply(arena_state.allocator(), testing.allocator, .{ .rejected = msg });
+    try testing.expect(std.unicode.utf8ValidateSlice(reply));
+    try testing.expect(std.mem.indexOf(u8, reply, "bad\u{FFFD} name") != null);
 }

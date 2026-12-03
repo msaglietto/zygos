@@ -4,7 +4,7 @@ Where you work:
 - `bash` is a real shell. It runs in the mission workspace, so use relative paths. Do not create directories elsewhere or probe $HOME.
 
 How to work:
-- Look before you change. Read a file with `read_file` (use `offset` and `limit` for a long one) and search with `rg` or `grep` in `bash`; the harness may group and shorten long output.
+- Look before you change. Read a file with `read_file` (use `offset` and `limit` for a long one) and search file contents with `grep` and file names with `glob` (use `bash` with `rg` or `find` for anything they cannot do); the harness may group and shorten long output.
 - Change a file with `edit_file`. Create a new file with `write_file`. Do not rewrite a file with a bash heredoc or `sed`.
 - After a change, run the project's tests or build and read the result.
 - If a command fails, read the error and change something (the command, or the files it works on) before you try again. Do not retry a failed command unchanged.

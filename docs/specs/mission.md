@@ -102,7 +102,8 @@ naming the entry, when:
   default pipeline's prompts do not change, except the executor's (see
   below). `executor` and custom kinds get no appended contract.
 - **Executor prompt.** `agents/executor.md` is a working prompt (about 20
-  lines): look before changing (`read_file`, `rg`/`grep` in `bash`), change
+  lines): look before changing (`read_file`; `grep` for file contents and `glob` for
+  file names, `rg`/`find` in `bash` for what they cannot do), change
   with `edit_file`, create with `write_file`, run the tests or build after a
   change, read an error and change something before retrying a failed
   command, never sleep or wait, use `output_recall` (when the marker names

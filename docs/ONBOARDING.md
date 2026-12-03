@@ -103,7 +103,7 @@ Bus functions a new reader should be able to name:
 | Worker | Registration |
 |---|---|
 | `turn.zig` | `zygos::turns::{run,abort,steer}` |
-| `tools.zig` | `zygos::tools::{bash,read_file,write_file}` (bench) and `zygos::files::{read_file,write_file,edit_file}` (mission) |
+| `tools.zig` | `zygos::tools::{bash,read_file,write_file}` (bench) and `zygos::files::{read_file,write_file,edit_file,grep,glob}` (mission) |
 | `policy.zig` | `zygos::policy::check` |
 | `approval.zig` | `zygos::approvals::{request,resolve,pending,cancel}` |
 | `budget.zig` | `zygos::budget::{configure,record,check}` |
