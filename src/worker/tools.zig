@@ -23,6 +23,9 @@ pub const ToolsWorker = struct {
     /// Guarded: the bus may deliver concurrent reads.
     mutex: sync.Mutex = .{},
     lines_read: u64 = 0,
+    /// Real paths of mission planning folders inside the workspace. Guarded by
+    /// `mutex`; the mission write and edit handlers hold it for the call.
+    protected: std.ArrayList([]const u8) = .empty,
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -52,9 +55,60 @@ pub const ToolsWorker = struct {
     pub fn stop(self: *ToolsWorker) void {
         self.worker.stop();
         self.mutex.deinit();
+        for (self.protected.items) |p| self.gpa.free(p);
+        self.protected.deinit(self.gpa);
         self.gpa.free(self.root);
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// Make the mission file tools refuse to write or edit anything under
+    /// `planning_root` (a mission's planning folder holds the control channel
+    /// the attach commands arrive on). The folder must exist: it is stored as
+    /// its real path (symlinks followed; case, `.`, `//` and a trailing slash
+    /// normalized), so every name for it is refused, and a folder that cannot
+    /// be made real is `NotFound` (the caller refuses to start). A folder
+    /// outside the workspace is not stored: the containment check already
+    /// keeps the tools out of it. Read stays open.
+    pub fn protect(self: *ToolsWorker, planning_root: []const u8) error{ OutOfMemory, NotFound }!void {
+        const root_real = try ops.realPath(self.gpa, self.root);
+        defer self.gpa.free(root_real);
+        const real = try ops.realPath(self.gpa, planning_root);
+        if (!ops.isInside(root_real, real)) {
+            self.gpa.free(real);
+            return;
+        }
+        try self.store(real);
+    }
+
+    /// Protect each of `roots` exactly (see `protect`). Stops at the first error.
+    pub fn protectAll(self: *ToolsWorker, roots: []const []const u8) error{ OutOfMemory, NotFound }!void {
+        for (roots) |r| try self.protect(r);
+    }
+
+    /// What a mission protects, given how it was started. One mission: its
+    /// planning folder, exactly. A queue: every item's folder (`queue_roots`,
+    /// created by the caller before any item runs). A folder outside the
+    /// workspace (a worktree under an item's root) is skipped by `protect`.
+    pub fn protectMission(self: *ToolsWorker, queue_mode: bool, planning: []const u8, queue_roots: []const []const u8) error{ OutOfMemory, NotFound }!void {
+        if (queue_mode) return self.protectAll(queue_roots);
+        return self.protect(planning);
+    }
+
+    /// Take ownership of `real`.
+    fn store(self: *ToolsWorker, real: []u8) error{OutOfMemory}!void {
+        errdefer self.gpa.free(real);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.protected.append(self.gpa, real);
+    }
+
+    /// The workspace as the mission write and edit handlers see it. Caller
+    /// holds `mutex`.
+    fn guardedWs(self: *ToolsWorker) ops.Workspace {
+        var ws = self.ws;
+        ws.protected = self.protected.items;
+        return ws;
     }
 
     /// Lines returned by successful `read_file` calls since start.
@@ -124,7 +178,9 @@ pub const ToolsWorker = struct {
         const new = strField(obj, "new") orelse return error.Failed;
         const replace_all = if (obj.get("replace_all")) |v| (v == .bool and v.bool) else false;
 
-        const outcome = ops.editFile(self.gpa, self.ws, path, old, new, replace_all) catch |err|
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const outcome = ops.editFile(self.gpa, self.guardedWs(), path, old, new, replace_all) catch |err|
             return fileError(arena, err, path, "edit_file");
         switch (outcome) {
             .replaced => |n| return std.fmt.allocPrint(arena, "{{\"ok\":true,\"replacements\":{d}}}", .{n}),
@@ -141,7 +197,9 @@ pub const ToolsWorker = struct {
         const path = strField(obj, "path") orelse return error.Failed;
         const content = strField(obj, "content") orelse return error.Failed;
 
-        ops.writeFileContained(self.gpa, self.ws, path, content) catch |err| return fileError(arena, err, path, "write_file");
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        ops.writeFileContained(self.gpa, self.guardedWs(), path, content) catch |err| return fileError(arena, err, path, "write_file");
         return arena.dupe(u8, "{\"ok\":true}");
     }
 
@@ -173,11 +231,20 @@ fn fileError(arena: std.mem.Allocator, err: ops.OpsError, path: []const u8, tool
     return switch (err) {
         error.NotFound => if (std.mem.eql(u8, tool, "read_file"))
             errorMessage(arena, "{s} does not exist.", .{path})
+        else if (std.mem.eql(u8, tool, "write_file"))
+            errorMessage(arena, "{s}: a parent directory could not be created or is not a directory.", .{path})
         else
             errorMessage(arena, "{s} does not exist. Use write_file to create it.", .{path}),
+        error.ProtectedPath => errorMessage(arena, "{s} is in the mission's planning folder; file tools cannot change it.", .{path}),
         error.OutsideWorkspace => errorMessage(arena, "{s}: path resolves outside the workspace (through a symbolic link).", .{path}),
         error.NotRegular => errorMessage(arena, "{s} is not a regular file.", .{path}),
-        error.AccessDenied => errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path}),
+        // write_file truncates before it writes; only edit_file is atomic.
+        error.AccessDenied => if (std.mem.eql(u8, tool, "edit_file"))
+            errorMessage(arena, "{s}: permission denied or the write failed; the file was not changed.", .{path})
+        else if (std.mem.eql(u8, tool, "read_file"))
+            errorMessage(arena, "{s}: permission denied.", .{path})
+        else
+            errorMessage(arena, "{s}: permission denied or the write failed.", .{path}),
         error.OpenFailed => errorMessage(arena, "{s} could not be opened.", .{path}),
         else => opError(arena, err),
     };
@@ -461,4 +528,281 @@ test "mission file tools over the bus: a FIFO is a message, not a hang" {
     var missing = try callParsed(h, ops.read_numbered_function, "{\"path\":\"nope.txt\"}");
     defer missing.deinit();
     try testing.expectEqualStrings("nope.txt does not exist.", missing.value.object.get("error").?.string);
+}
+
+test "mission write_file: a parent that is a file is not told to use write_file" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    var made = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt\",\"content\":\"x\"}");
+    defer made.deinit();
+    var r = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt/child.txt\",\"content\":\"y\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings(
+        "a.txt/child.txt: a parent directory could not be created or is not a directory.",
+        r.value.object.get("error").?.string,
+    );
+}
+
+test "mission file tools: only edit_file claims the file was not changed on a denied write" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    var made = try callParsed(h, ops.write_contained_function, "{\"path\":\"ro.txt\",\"content\":\"x\"}");
+    defer made.deinit();
+    const abs = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/ro.txt", .{h.tools.root}, 0);
+    defer testing.allocator.free(abs);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(abs, 0o444));
+    defer _ = std.c.chmod(abs, 0o644);
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\"ro.txt\",\"content\":\"y\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings("ro.txt: permission denied or the write failed.", w.value.object.get("error").?.string);
+}
+
+test "mission read_file: a file without read permission says permission denied" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try writeVia(h, "locked.txt", "x");
+    const abs = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/locked.txt", .{h.tools.root}, 0);
+    defer testing.allocator.free(abs);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(abs, 0o000));
+    defer _ = std.c.chmod(abs, 0o644);
+    var r = try callParsed(h, ops.read_numbered_function, "{\"path\":\"locked.txt\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings("locked.txt: permission denied.", r.value.object.get("error").?.string);
+}
+
+test "mission file tools: a path with a NUL byte is refused, not cut at the NUL" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    inline for (.{
+        .{ ops.read_numbered_function, "{\"path\":\"evil\\u0000x\"}" },
+        .{ ops.write_contained_function, "{\"path\":\"evil\\u0000x\",\"content\":\"y\"}" },
+        .{ ops.edit_function, "{\"path\":\"evil\\u0000x\",\"old\":\"a\",\"new\":\"b\"}" },
+    }) |call| {
+        var r = try callParsed(h, call[0], call[1]);
+        defer r.deinit();
+        try testing.expectEqualStrings("PathEscapesWorkspace", r.value.object.get("error").?.string);
+    }
+    var seen = try callParsed(h, "zygos::tools::read_file", "{\"path\":\"evil\"}");
+    defer seen.deinit();
+    try testing.expectEqualStrings("NotFound", seen.value.object.get("error").?.string);
+}
+
+const planning_refusal = ".planning/control.jsonl is in the mission's planning folder; file tools cannot change it.";
+
+fn protectPlanning(h: *Harness) !void {
+    try writeVia(h, ".planning/control.jsonl", "orig\n");
+    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
+    defer testing.allocator.free(plan);
+    try h.tools.protect(plan);
+}
+
+fn expectControlUnchanged(h: *Harness) !void {
+    var r = try callParsed(h, "zygos::tools::read_file", "{\"path\":\".planning/control.jsonl\"}");
+    defer r.deinit();
+    try testing.expectEqualStrings("orig\n", r.value.object.get("content").?.string);
+}
+
+test "mission write_file and edit_file refuse the planning folder; read_file and other writes work" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try protectPlanning(h);
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings(planning_refusal, w.value.object.get("error").?.string);
+    var e = try callParsed(h, ops.edit_function, "{\"path\":\".planning/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}");
+    defer e.deinit();
+    try testing.expectEqualStrings(planning_refusal, e.value.object.get("error").?.string);
+    var fresh = try callParsed(h, ops.write_contained_function, "{\"path\":\".planning/new/f.json\",\"content\":\"x\"}");
+    defer fresh.deinit();
+    try testing.expectEqualStrings(
+        ".planning/new/f.json is in the mission's planning folder; file tools cannot change it.",
+        fresh.value.object.get("error").?.string,
+    );
+    try expectControlUnchanged(h);
+
+    var read = try callParsed(h, ops.read_numbered_function, "{\"path\":\".planning/control.jsonl\"}");
+    defer read.deinit();
+    try testing.expectEqualStrings("     1\torig\n", read.value.object.get("content").?.string);
+    var ok = try callParsed(h, ops.write_contained_function, "{\"path\":\"src/a.txt\",\"content\":\"x\"}");
+    defer ok.deinit();
+    try testing.expect(ok.value.object.get("ok").?.bool);
+    var ed = try callParsed(h, ops.edit_function, "{\"path\":\"src/a.txt\",\"old\":\"x\",\"new\":\"y\"}");
+    defer ed.deinit();
+    try testing.expect(ed.value.object.get("ok").?.bool);
+}
+
+test "mission file tools: a symlink in the workspace to the planning folder is refused too" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    try protectPlanning(h);
+    const target = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/.planning", .{h.tools.root}, 0);
+    defer testing.allocator.free(target);
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/alias", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    try testing.expectEqual(@as(c_int, 0), symlink(target, link));
+
+    var w = try callParsed(h, ops.write_contained_function, "{\"path\":\"alias/control.jsonl\",\"content\":\"x\"}");
+    defer w.deinit();
+    try testing.expectEqualStrings(
+        "alias/control.jsonl is in the mission's planning folder; file tools cannot change it.",
+        w.value.object.get("error").?.string,
+    );
+    var e = try callParsed(h, ops.edit_function, "{\"path\":\"alias/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}");
+    defer e.deinit();
+    try testing.expect(e.value.object.get("error") != null);
+    try expectControlUnchanged(h);
+}
+
+test "protect: a planning folder outside the workspace refuses nothing" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    // The workspace's parent holds it (the worktree layout): not inside the workspace.
+    const parent = std.fs.path.dirname(h.tools.root).?;
+    try h.tools.protect(parent);
+    var ok = try callParsed(h, ops.write_contained_function, "{\"path\":\"a.txt\",\"content\":\"x\"}");
+    defer ok.deinit();
+    try testing.expect(ok.value.object.get("ok").?.bool);
+}
+
+fn expectPlanningRefused(h: *Harness, function: []const u8, request: []const u8, shown: []const u8) !void {
+    var r = try callParsed(h, function, request);
+    defer r.deinit();
+    const want = try std.fmt.allocPrint(testing.allocator, "{s} is in the mission's planning folder; file tools cannot change it.", .{shown});
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, (r.value.object.get("error") orelse return error.TestUnexpectedResult).string);
+}
+
+fn expectWriteAllowed(h: *Harness, path: []const u8) !void {
+    const req = try std.fmt.allocPrint(testing.allocator, "{{\"path\":{f},\"content\":\"x\"}}", .{json.fmt(path, .{})});
+    defer testing.allocator.free(req);
+    var r = try callParsed(h, ops.write_contained_function, req);
+    defer r.deinit();
+    try testing.expect(r.value.object.get("ok").?.bool);
+}
+
+extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
+
+/// `<root>/<rel>` as a fresh owned string; creates it as a directory when `make`.
+fn rootPath(h: *Harness, rel: []const u8, make: bool) ![]u8 {
+    const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ h.tools.root, rel });
+    errdefer testing.allocator.free(p);
+    if (make) {
+        const z = try testing.allocator.dupeZ(u8, p);
+        defer testing.allocator.free(z);
+        try testing.expectEqual(@as(c_int, 0), mkdir(z, 0o700));
+    }
+    return p;
+}
+
+test "protectAll: every item folder is refused before its executor runs; look-alikes are not" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const a = try rootPath(h, ".planning-a", true);
+    defer testing.allocator.free(a);
+    const b = try rootPath(h, ".planning-b", true);
+    defer testing.allocator.free(b);
+    try h.tools.protectMission(true, "", &.{ a, b });
+
+    try writeVia(h, ".planning-a/control.jsonl", "orig\n");
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning-b/mission.json\",\"content\":\"{}\"}", ".planning-b/mission.json");
+    try expectPlanningRefused(h, ops.edit_function, "{\"path\":\".planning-a/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}", ".planning-a/control.jsonl");
+    try expectWriteAllowed(h, "planner.py");
+    try expectWriteAllowed(h, ".planning-c/x");
+    try expectWriteAllowed(h, ".planningx/a");
+}
+
+/// Does `<root>/CASE` open when only `<root>/case` was created?
+fn caseInsensitive(h: *Harness) !bool {
+    const lower = try rootPath(h, "cs-probe", true);
+    defer testing.allocator.free(lower);
+    const upper = try rootPath(h, "CS-PROBE", false);
+    defer testing.allocator.free(upper);
+    const z = try testing.allocator.dupeZ(u8, upper);
+    defer testing.allocator.free(z);
+    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return false;
+    _ = std.c.close(fd);
+    return true;
+}
+
+test "protectAll: a differently-cased name for an item folder is refused on a case-insensitive volume" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    if (!try caseInsensitive(h)) return error.SkipZigTest;
+    const b = try rootPath(h, ".planning-b", true);
+    defer testing.allocator.free(b);
+    try h.tools.protectAll(&.{b});
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".PLANNING-B/mission.json\",\"content\":\"{}\"}", ".PLANNING-B/mission.json");
+}
+
+test "protect: a trailing slash and a dotted path name the canonical folder" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const plan = try rootPath(h, ".planning", true);
+    defer testing.allocator.free(plan);
+    const slashed = try std.fmt.allocPrint(testing.allocator, "{s}/", .{plan});
+    defer testing.allocator.free(slashed);
+    try h.tools.protect(slashed);
+    const runs = try rootPath(h, "runs", true);
+    defer testing.allocator.free(runs);
+    const inner = try rootPath(h, "runs/plan", true);
+    defer testing.allocator.free(inner);
+    const dotted = try std.fmt.allocPrint(testing.allocator, "{s}/./plan", .{runs});
+    defer testing.allocator.free(dotted);
+    try h.tools.protect(dotted);
+    const doubled = try std.fmt.allocPrint(testing.allocator, "{s}//plan", .{runs});
+    defer testing.allocator.free(doubled);
+    try h.tools.protect(doubled);
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}", ".planning/control.jsonl");
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"runs/plan/control.jsonl\",\"content\":\"x\"}", "runs/plan/control.jsonl");
+    try expectWriteAllowed(h, "runs/other.txt");
+}
+
+test "protectAll: item roots built from a symlinked base are protected" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const real = try rootPath(h, "real", true);
+    defer testing.allocator.free(real);
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/plan", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    const real_z = try testing.allocator.dupeZ(u8, real);
+    defer testing.allocator.free(real_z);
+    try testing.expectEqual(@as(c_int, 0), symlink(real_z, link));
+    // The roots are named from the typed base `<ws>/plan`, not its target.
+    const item = try rootPath(h, "plan-a", true);
+    defer testing.allocator.free(item);
+    try h.tools.protectAll(&.{item});
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan-a/mission.json\",\"content\":\"{}\"}", "plan-a/mission.json");
+    try expectWriteAllowed(h, "real/x.txt");
+}
+
+test "protect: a folder that does not exist is an error, and nothing is stored" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const missing = try rootPath(h, ".planning-nope", false);
+    defer testing.allocator.free(missing);
+    try testing.expectError(error.NotFound, h.tools.protect(missing));
+    const via_missing = try rootPath(h, "runs/plan", false);
+    defer testing.allocator.free(via_missing);
+    try testing.expectError(error.NotFound, h.tools.protect(via_missing));
+    try testing.expectError(error.NotFound, h.tools.protectAll(&.{missing}));
+    try expectWriteAllowed(h, ".planning-nope/x");
+}
+
+test "protectMission single: only the planning directory itself, never a bare string prefix" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const plan = try rootPath(h, "plan", true);
+    defer testing.allocator.free(plan);
+    try h.tools.protectMission(false, plan, &.{});
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan/control.jsonl\",\"content\":\"x\"}", "plan/control.jsonl");
+    try expectWriteAllowed(h, "planner.py");
+    try expectWriteAllowed(h, "plan-b/x");
 }

@@ -40,8 +40,9 @@ layer because only it knows whether output has started streaming.
   itself) still fits in the budget; otherwise the call fails now, without
   sleeping. A turn with
   no wall clock has no limit.
-- **Abort is not observed during a wait.** `pollAborted` runs between steps, so
-  an abort waits out the current sleep: at most 60 s (the `Retry-After` cap).
+- **Abort is not observed during the retries.** `pollAborted` runs between
+  steps, so an abort waits out the whole retry sequence: up to three waits of
+  at most 60 s each (the `Retry-After` cap), plus the attempts.
 - After the last retry, or when a wait is refused or cancelled, the call fails
   as before (`error.Failed` from the provider worker) and the router moves to
   the next rung (`docs/specs/router.md`); without a router the turn fails.
