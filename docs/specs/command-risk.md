@@ -239,8 +239,10 @@ Not caught, by choice or for lack of a parser:
   comment; a shell that does not treat `\r` as blank reads it differently.
 - A repeated `git -C` (`git -C a -C b ...`) is judged option by option; the
   directories are not composed.
-- Writers on a device path other than `/dev/null`, `/dev/stdout` and
-  `/dev/stderr` (`/dev/tty`, `/dev/fd/N`) are outside and ask.
+- Writers given `/dev/null`, `/dev/stdout` or `/dev/stderr` as an operand
+  (`chmod 000 /dev/null`) are not flagged: the redirect exception covers
+  them too. Writers on any other device path (`/dev/tty`, `/dev/fd/N`) are
+  outside and ask.
 - `scp`, `tar -C` and `tar -x` are not modelled.
 - `time -o FILE` and `sort -o FILE` outputs are not judged as writes.
 - A repeated `cp -t` and `--suffix` are read once.
