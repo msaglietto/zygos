@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const json = std.json;
+const nesting = @import("../kernel/nesting.zig");
 
 pub fn strField(obj: json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
@@ -40,8 +41,15 @@ pub fn uintFieldOr(obj: json.ObjectMap, key: []const u8, default: usize) usize {
     return @intCast(v.integer);
 }
 
+/// Why a JSON value could not be written out.
+pub const RawJsonError = error{ OutOfMemory, NestingTooDeep };
+
 /// Minified serialization of a JSON value. Caller owns the returned bytes.
-pub fn rawJson(alloc: std.mem.Allocator, value: json.Value) error{OutOfMemory}![]u8 {
+/// A value nested past `nesting.max_nesting` is refused: std.json's writer
+/// panics past 256 levels, and the parser that produced the value does not
+/// limit depth.
+pub fn rawJson(alloc: std.mem.Allocator, value: json.Value) RawJsonError![]u8 {
+    if (nesting.valueDepthExceeds(value, nesting.max_nesting)) return error.NestingTooDeep;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var ws: json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .minified } };
@@ -138,6 +146,16 @@ test "rawJson: minified round-trip, caller owns bytes" {
     const out = try rawJson(testing.allocator, root);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("{\"a\":[1,2]}", out);
+}
+
+test "rawJson: a value nested past the depth limit is refused, not written" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json.parseFromSliceLeaky(json.Value, arena, try nesting.testNested(arena, 300), .{});
+    try testing.expectError(error.NestingTooDeep, rawJson(arena, deep));
+    const edge = try json.parseFromSliceLeaky(json.Value, arena, try nesting.testNested(arena, nesting.max_nesting), .{});
+    try testing.expect((try rawJson(arena, edge)).len == nesting.max_nesting * 2);
 }
 
 test "topStrField: reads a top-level string; malformed and non-object inputs yield null" {

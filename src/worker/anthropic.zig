@@ -12,6 +12,7 @@ const std = @import("std");
 const json = std.json;
 const stream_tap = @import("stream_tap.zig");
 const core = @import("assembler.zig");
+const nesting = @import("../kernel/nesting.zig");
 
 // Both SSE dialects share one terminal shape and the drift-prone helpers
 // (worker/assembler.zig) — a compat-endpoint quirk gets fixed once.
@@ -156,7 +157,10 @@ pub const Assembler = struct {
                     // start event. An empty object remains a delta placeholder.
                     if (cb.get("input")) |value| {
                         if (value == .object and value.object.count() > 0)
-                            try input.appendSlice(self.gpa, try core.rawJson(arena.allocator(), value));
+                            try input.appendSlice(self.gpa, core.rawJson(arena.allocator(), value) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.NestingTooDeep => return error.MalformedEvent,
+                            });
                     }
                     try self.blocks.append(self.gpa, .{ .tool_use = .{ .id = id, .name = name, .input = input } });
                     self.tapEmit(.tool_name, name);
@@ -511,6 +515,45 @@ test "valid non-object tool input is flagged invalid, not dispatched" {
         try feedToolStream(&a, "{}", &.{value}, "tool_use");
         try expectInvalidCall(try a.message());
     }
+}
+
+test "a tool_use start event nested past the depth limit is a malformed event, not a crash" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    _ = try a.onEvent("message_start", start_ev);
+    const deep = try nesting.testNested(testing.allocator, 300);
+    defer testing.allocator.free(deep);
+    const ev = try std.fmt.allocPrint(testing.allocator,
+        \\{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"t1","name":"bash","input":{{"k":{s}}}}}}}
+    , .{deep});
+    defer testing.allocator.free(ev);
+    try testing.expectError(error.MalformedEvent, a.onEvent("content_block_start", ev));
+}
+
+test "streamed tool input nested past the depth limit with a repeated key is flagged invalid" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    const args = try core.testDeepDupArgs(testing.allocator);
+    defer testing.allocator.free(args);
+    var esc: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer esc.deinit();
+    try json.Stringify.value(args, .{}, &esc.writer);
+    const delta = try std.fmt.allocPrint(testing.allocator,
+        \\{{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":{s}}}}}
+    , .{esc.written()});
+    defer testing.allocator.free(delta);
+    _ = try a.onEvent("message_start", start_ev);
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}}
+    );
+    _ = try a.onEvent("content_block_delta", delta);
+    _ = try a.onEvent("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+    _ = try a.onEvent("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}");
+    _ = try a.onEvent("message_stop", "{\"type\":\"message_stop\"}");
+    const msg = try a.message();
+    try testing.expectEqual(@as(usize, 1), msg.content.len);
+    try testing.expect(msg.content[0].tool_use.invalid != null);
+    try testing.expectEqualStrings("{}", msg.content[0].tool_use.input_json);
 }
 
 test "duplicate keys in streamed tool input canonicalize last-wins" {

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const json = std.json;
+const nesting = @import("../../kernel/nesting.zig");
 
 pub const CallError = error{ OutOfMemory, Shutdown };
 
@@ -49,6 +50,10 @@ const known_versions = [_][]const u8{ "2024-11-05", "2025-03-26", protocol_versi
 /// failure other than OOM becomes a JSON-RPC error reply — the loop never
 /// crashes on input.
 pub fn handle(arena: std.mem.Allocator, caller: Caller, line: []const u8) error{OutOfMemory}!?[]const u8 {
+    // The id and the tool arguments are written back out below, and std.json's
+    // writer panics past 256 levels while its parser takes any depth.
+    if (nesting.nestsPast(line, nesting.max_nesting))
+        return try errorReply(arena, .null, -32700, "parse error");
     const root = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch
         return try errorReply(arena, .null, -32700, "parse error");
     if (root != .object) return try errorReply(arena, .null, -32600, "invalid request");
@@ -194,6 +199,24 @@ const TestCtx = struct {
         return json.parseFromSliceLeaky(json.Value, self.arena_state.allocator(), reply, .{});
     }
 };
+
+test "a line nested past the depth limit is a parse error with a null id, in id and arguments alike" {
+    var t = TestCtx.init();
+    defer t.deinit();
+    const arena = t.arena_state.allocator();
+    const deep = try nesting.testNested(arena, 300);
+    const lines = [_][]const u8{
+        try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"tools/list\"}}", .{deep}),
+        try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"tessera_reflect\",\"arguments\":{{\"a\":{s}}}}}}}", .{deep}),
+    };
+    for (lines) |line| {
+        const reply = (try t.run(line)).?;
+        const v = try t.parsed(reply);
+        try testing.expect(v.object.get("id").? == .null);
+        try testing.expectEqual(@as(i64, -32700), v.object.get("error").?.object.get("code").?.integer);
+    }
+    try testing.expectEqual(@as(usize, 0), t.fake.calls);
+}
 
 test "initialize replies with tools capability and echoes a known protocolVersion" {
     var t = TestCtx.init();

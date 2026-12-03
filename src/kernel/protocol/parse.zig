@@ -13,40 +13,9 @@ const HttpInvocationRef = types.HttpInvocationRef;
 const StreamChannelRef = types.StreamChannelRef;
 const Message = types.Message;
 
-/// Deepest `[`/`{` nesting a frame may carry. Well under the 256 levels
-/// std.json's writer can emit, leaving room for the frame and message wrappers
-/// that callers add around a forwarded value.
-pub const max_nesting: usize = 128;
-
-/// True when `bytes` opens more than `limit` nested arrays or objects at once.
-/// A lexical scan that skips string contents; it does not validate the JSON.
-fn nestsPast(bytes: []const u8, limit: usize) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var escaped = false;
-    for (bytes) |c| {
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '[', '{' => {
-                depth += 1;
-                if (depth > limit) return true;
-            },
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
-    }
-    return false;
-}
+const nesting = @import("../nesting.zig");
+pub const max_nesting = nesting.max_nesting;
+const nestsPast = nesting.nestsPast;
 
 /// Parse one JSON text frame into a `Message`.
 ///

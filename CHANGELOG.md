@@ -10,7 +10,7 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Fixed
 
-- A worker frame whose JSON nests deeper than 128 levels is now refused as malformed. Before, a provider reply (or any result) nested past 256 levels parsed fine and then crashed the whole process when the kernel forwarded it. A provider call that returns such a reply now fails like any other invalid result, and the turn ends `failed`.
+- JSON nested deeper than 128 levels is now refused cleanly instead of crashing the process. Before, such a value parsed fine and then crashed the writer when it was sent back out (std.json writes at most 256 levels). A worker frame, a provider reply or stream event, an MCP server reply or client line, and JSON carried inside a tool result now fail like any other invalid input: the provider call fails and the turn ends `failed`, a streamed tool call is flagged invalid and not run, the MCP gateway answers a parse error, and output trimming leaves the text as it was.
 
 ## [8.1.1] - 2026-12-03
 

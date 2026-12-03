@@ -131,7 +131,10 @@ pub const ApprovalWorker = struct {
             if (root == .object) {
                 tool = strField(root.object, "tool") orelse "";
                 reason = strField(root.object, "reason") orelse "";
-                if (root.object.get("input")) |v| input = try jsonx.rawJson(arena, v);
+                if (root.object.get("input")) |v| input = jsonx.rawJson(arena, v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => return error.Failed,
+                };
                 if (strField(root.object, "step_id")) |s| {
                     if (s.len > 0) step_id = s;
                 }

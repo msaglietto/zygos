@@ -101,7 +101,11 @@ pub const Client = struct {
             errdefer self.gpa.free(desc_owned);
             const schema_owned = blk: {
                 const s = tv.object.get("inputSchema") orelse break :blk try self.gpa.dupe(u8, "{}");
-                break :blk try rawJsonGpa(self.gpa, s);
+                // A schema nested past the writer's limit is a server fault.
+                break :blk rawJsonGpa(self.gpa, s) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => return error.Protocol,
+                };
             };
             errdefer self.gpa.free(schema_owned);
             try defs.append(self.gpa, .{
@@ -506,6 +510,24 @@ test "listTools parses names; notifications interleaved before the reply are ski
     try testing.expectEqualStrings("fetch", defs[1].name);
     try testing.expectEqualStrings("", defs[1].description);
     try testing.expectEqualStrings("{}", defs[1].schema_json);
+}
+
+test "listTools refuses a tool schema nested past the depth limit instead of crashing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try @import("../../kernel/nesting.zig").testNested(arena, 300);
+    const reply = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[{{\"name\":\"ok\",\"inputSchema\":{{}}}},{{\"name\":\"deep\",\"inputSchema\":{{\"x\":{s}}}}}]}}}}",
+        .{deep},
+    );
+    var ft: FakeTransport = .{ .gpa = testing.allocator, .script = &.{ init_reply, reply } };
+    defer ft.deinit();
+    var client = Client.init(testing.allocator, ft.transport());
+    defer client.deinit();
+    try client.initialize(arena);
+    try testing.expectError(error.Protocol, client.listTools(arena));
 }
 
 test "callTool concatenates text content and carries isError through" {

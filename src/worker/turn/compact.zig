@@ -16,6 +16,7 @@
 const std = @import("std");
 const req_mod = @import("req.zig");
 const jsonx = @import("../jsonx.zig");
+const nesting = @import("../../kernel/nesting.zig");
 
 /// Defaults: 400 KiB is about 100k tokens; the jump lands at 200 KiB.
 pub const Config = struct {
@@ -407,6 +408,15 @@ test "appendText adds a block to its own step message only, and later renders ke
     try testing.expectEqual(@as(usize, 1), h.batches.items[0].parts.len);
     try testing.expectEqual(@as(?[]const u8, null), try h.appendText(a, 3, "{}"));
     try testing.expectEqual(@as(usize, 2), h.batches.items[1].parts.len);
+}
+
+test "envelope: a sibling field nested past the depth limit is no envelope, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try nesting.testNested(arena, 300);
+    const content = try std.fmt.allocPrint(arena, "{{\"output\":\"hello\",\"extra\":{s}}}", .{deep});
+    try testing.expect(envelope(arena, content) == null);
 }
 
 test "preview: head lines, marker with the id, tail lines" {
