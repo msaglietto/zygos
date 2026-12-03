@@ -50,7 +50,7 @@ The SSE clients preserve reported cache counts in their terminal usage payload f
 
 ## Bench policy
 
-Deny by default. Allowed tool names: `bash`, `read_file`, `write_file`, inside the workspace. An unknown tool name, a path that escapes the workspace, and a policy worker that is missing or returns a failure all deny. The turn result carries `unknown tool`, `PathEscapesWorkspace`, or `policy_denied`. The process still exits 0. Mission policy is unchanged. See `docs/adr/001-bench-allowlist.md`.
+Deny by default. Allowed tool names: `bash`, `read_file`, `write_file`, inside the workspace. An unknown tool name, a path that escapes the workspace, and a policy worker that is missing or returns a failure all deny. The turn result carries `unknown tool`, `PathEscapesWorkspace`, or `policy_denied`. The process still exits 0. Mission policy is unchanged. The bench `read_file` replies with the file's raw text (`{"content":...}`), whatever extra fields the model sends; the numbered, paged mission variant is a different bus function (`docs/specs/file-tools.md`). See `docs/adr/001-bench-allowlist.md`.
 
 ## Scorer
 

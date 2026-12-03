@@ -18,7 +18,7 @@ Actors: **operator** (the OS user), **kernel** (bus), **model** (a provider work
   1. Parse argv (`mission_boot.parseArgs`). Usage errors exit 2.
   2. Load provider catalog. Unknown route slug refuses boot before the kernel runs (X2).
   3. W1 brief lint (`worker/brief.zig`). A failing lint returns a structured refusal and does not start the FSM.
-  4. Boot workers: tools, policy (rules from `.policy` in `zygos.zon` when present, else `policySeed`: bash / web_fetch / web_search / output_recall / MCP names = allow), web tools, approvals, router, budget, trim, orchestrator. Optional MCP children; spawn or handshake failure exits 2. A malformed `.policy` exits 2 before the kernel boots; a rule naming a tool no step is offered exits 2 after the MCP handshake.
+  4. Boot workers: tools, policy (rules from `.policy` in `zygos.zon` when present, else `policySeed`: bash / read_file / write_file / edit_file / web_fetch / web_search / output_recall / MCP names = allow), web tools, approvals, router, budget, trim, orchestrator. Optional MCP children; spawn or handshake failure exits 2. A malformed `.policy` exits 2 before the kernel boots; a rule naming a tool no step is offered exits 2 after the MCP handshake.
   5. `budget::configure` with `budgetMaxTokens`: `ZYGOS_BUDGET_MAX_TOKENS` if set, else the brief's `budget.max_tokens`, else 1_000_000.
   6. If `ZYGOS_VAULT_ROOT` is set, `tessera::checkpoint`. Failure exits 2.
   7. `missions::start` runs the pipeline: state `running` while a cursor walks the steps (by default product-owner, planner, executor, verifier), then `gating`, then `done` or `failed`. The first trace line is a `pipeline` event, followed by a `policy` event when `.policy` is present. Each step run is one turn with its own `step_id`.
@@ -40,7 +40,7 @@ Actors: **operator** (the OS user), **kernel** (bus), **model** (a provider work
 
 - **Precondition.** Verifier passed and the mission is in `gating`.
 - **Sequence.** Orchestrator calls the gate through `approvals::request`. Only an explicit approval moves to `done`. Missing gate function, unreachable gate, or malformed reply cannot complete. A deny with `resolved:true` (or no `resolved` field) feeds back into rework (the mission returns to `running` at the last executor step), bounded by `gate_threshold`. A deny with `resolved:false` (manual timeout, including closed stdin) parks in `gating` with `paused:true`. `mission resume` re-asks. When the gate is the approval worker and the run has a trace path, each ask is traced as `approval_asked` (tool `mission::complete`, input `{"summary":…}`) and `approval_decided`, so `mission trace` and `attach` show what was asked and how it was answered.
-- **Authz.** The approver is the operator at the TUI/console, the timeout, or any writer of `<planning>/control.jsonl` (the attach channel, including the executor's shell). EOF does not approve. A line in that file can.
+- **Authz.** The approver is the operator at the TUI/console, the timeout, or any writer of `<planning>/control.jsonl` (the attach channel, including the executor's shell; the mission file tools refuse to change files under the planning root, bash still can). EOF does not approve. A line in that file can.
 - **Side effects.** State file updated. Parked missions do not return to rework and do not mark `done`.
 
 ## 5. Web fetch and search

@@ -111,10 +111,10 @@ mutate "trim: bash cat FILE is a read" "$T" \
   "s|\.read_mode = harness_read or cat,|.read_mode = harness_read,|"
 
 mutate "trim: read_file treatment is gated on the bus function id (select)" "$T" \
-  "s|\(if \(harness_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
+  "s|\(if \(harness_read and !numbered_read\) dispatch\.selectRead\(tool, path\) else null\)|dispatch.selectRead(tool, path)|"
 
 mutate "trim: read_file treatment is gated on the bus function id (elision)" "$T" \
-  "s|const harness_read = std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
+  "s|const harness_read = numbered_read or std\.mem\.eql\(u8, function_id, read_function\);|const harness_read = std.mem.eql(u8, tool, \x22read_file\x22);|"
 
 mutate "turn: seam carries the bus function id" "$U" \
   "s|json\.fmt\(function_id, \.\{\}\), try rawJson\(arena, input\)|json.fmt(\x22\x22, .{}), try rawJson(arena, input)|"
@@ -839,6 +839,127 @@ mutate "mission_boot: --transcript and --format together are usage" "src/worker/
 
 mutate "mission_boot: --transcript belongs to trace only" "src/worker/mission_boot.zig" \
   "s#if \\(out\\.verb != \\.trace or i >= argv\\.len\\) return error\\.Usage;\n            out\\.transcript#if (i >= argv.len) return error.Usage;\n            out.transcript#"
+
+OPS=src/worker/tools_ops.zig
+TL=src/worker/tools.zig
+ST=src/worker/mission/start.zig
+
+mutate "file tools: edit_file refuses an old that matches several times without replace_all" "$OPS" \
+  "s| or \(count > 1 and !replace_all\)||"
+
+mutate "file tools: edit_file refuses an old that matches nowhere" "$OPS" \
+  "s|if \(count == 0 or|if (false or|"
+
+mutate "file tools: edit_file refuses an unchanged text" "$OPS" \
+  "s|    if \(std\.mem\.eql\(u8, old, new\)\) return reject\([^\n]*\n||"
+
+mutate "file tools: edit_file refuses a binary or non-UTF-8 file" "$OPS" \
+  "s|    if \(!isText\(content\)\) \{\n        return reject|    if (false) {\n        return reject|"
+
+mutate "file tools: edit_file matches old in the file's line endings" "$OPS" \
+  "s|const old_eff = try withEol\(gpa, old, eol\);|const old_eff = old;|"
+
+mutate "file tools: edit_file writes new in the file's line endings" "$OPS" \
+  "s|const new_eff = try withEol\(gpa, new, eol\);|const new_eff = new;|"
+
+mutate "file tools: a line-ending-only edit reports no change" "$OPS" \
+  "s|    if \(std\.mem\.eql\(u8, old_eff, new_eff\)\) \{|    if (false) {|"
+
+mutate "file tools: a symlink to a file outside the workspace is refused" "$OPS" \
+  "s|        if \(!isInside\(root_real, real\)\) return error\.OutsideWorkspace;\n||"
+
+mutate "file tools: a new file under a symlinked directory outside is refused" "$OPS" \
+  "s|    if \(!isInside\(root_real, anc\)\) return error\.OutsideWorkspace;\n||"
+
+mutate "file tools: a dangling symlink is not written through" "$OPS" \
+  "s|if \(readlink\(first_z, &link_buf, link_buf\.len\) >= 0\)|if (false and readlink(first_z, \&link_buf, link_buf.len) >= 0)|"
+
+mutate "file tools: a NUL byte in a path is refused" "$OPS" \
+  "s|if \(std\.mem\.indexOfScalar\(u8, rel_path, 0\) != null\) return|if (false and std.mem.indexOfScalar(u8, rel_path, 0) != null) return|"
+
+mutate "file tools: a write or edit under the planning folder is refused" "$OPS" \
+  "s|if \(isInside\(p, real\)\) return error\.ProtectedPath;|if (false and isInside(p, real)) return error.ProtectedPath;|"
+
+mutate "file tools: a queue protects every item's folder" "$TL" \
+  "s|if \(queue_mode\) return self\.protectAll\(queue_roots\);|if (queue_mode) { _ = queue_roots; return; }|"
+
+mutate "file tools: a queue protects all its folders, not only the first" "$TL" \
+  "s#for \(roots\) \|r\| try self\.protect\(r\);#for (roots[0..\@min(roots.len, 1)]) |r| try self.protect(r);#"
+
+mutate "file tools: a single mission protects its planning folder" "$TL" \
+  "s|        return self\.protect\(planning\);|        _ = planning;|"
+
+mutate "file tools: a planning folder that cannot be made real is an error" "$TL" \
+  "s|const real = try ops\.realPath\(self\.gpa, planning_root\);|const real = ops.realPath(self.gpa, planning_root) catch return;|"
+
+mutate "file tools: a read of a FIFO or directory is refused" "$OPS" \
+  "s|\n    if \(!fdstat\.isRegular\(mode\)\) return error\.NotRegular;\n|\n|"
+
+mutate "file tools: a write to a FIFO or directory is refused" "$OPS" \
+  "s|\} else if \(errnoIs\(\.NXIO\) or errnoIs\(\.ISDIR\)\) \{|} else if (false) {|"
+
+mutate "file tools: edit_file renames the temp file over the original" "$OPS" \
+  "s|        if \(c\.rename\(tmp, real_z\) != 0\) return error\.AccessDenied;\n||"
+
+mutate "file tools: edit_file keeps the original's mode" "$OPS" \
+  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) break :blk error\.AccessDenied;\n|            _ = mode;\n|"
+
+mutate "file tools: a failed edit removes its temp file" "$OPS" \
+  "s|_ = c\.unlink\(tmp\);|_ = &tmp;|"
+
+mutate "file tools: the mission read default fits the trim budget" "$OPS" \
+  "s|pub const read_default_limit: usize = 300;|pub const read_default_limit: usize = 2000;|"
+
+mutate "file tools: the mission file tools stay out of zygos::tools::" "$PC" \
+  "s|\.function_id = \x22zygos::files::read_file\x22|.function_id = \x22zygos::tools::read_file\x22|"
+
+mutate "file tools: mission write_file stays out of zygos::tools::" "$PC" \
+  "s|\.function_id = \x22zygos::files::write_file\x22|.function_id = \x22zygos::tools::write_file\x22|"
+
+mutate "file tools: a numbered elision marker names a limit that fits" "src/worker/trim/text.zig" \
+  "s|\.limit = \@min\(last - first \+ 1, \@max\(1, limits\.max_lines / 2\)\)|.limit = last - first + 1|"
+
+mutate "file tools: edit_file refuses a result over the read cap" "$OPS" \
+  "s|    if \(new_len > read_cap\) return error\.TooLarge;\n||"
+
+mutate "file tools: a numbered read says where the next window starts" "$OPS" \
+  "s|    if \(last < total\) \{|    if (false) {|"
+
+mutate "file tools: a numbered read refuses a binary or non-UTF-8 file" "$OPS" \
+  "s|    if \(!isText\(content\)\) return error\.NotText;\n||"
+
+mutate "file tools: a long line is cut on a codepoint boundary" "$OPS" \
+  "s|    while \(end > 0 and \(s\[end\] & 0xc0\) == 0x80\) end -= 1;|    while (false and end > 0 and (s[end] \& 0xc0) == 0x80) end -= 1;|"
+
+mutate "file tools: the bench read_file keeps its raw reply" "$TL" \
+  "s|registerFunction\(\x22zygos::tools::read_file\x22, self, &readHandler\)|registerFunction(\x22zygos::tools::read_file\x22, self, &readNumberedHandler)|"
+
+mutate "file tools: edit_file is registered on the bus" "$TL" \
+  "s|        try self\.worker\.registerFunction\(ops\.edit_function, self, &editHandler\);\n||"
+
+mutate "file tools: the mission write_file is the contained one" "$TL" \
+  "s|registerFunction\(ops\.write_contained_function, self, &writeContainedHandler\)|registerFunction(ops.write_contained_function, self, &writeHandler)|"
+
+mutate "file tools: a mission is offered edit_file" "$ST" \
+  "s|\{\{\x22name\x22:\x22edit_file\x22,|{{\x22name\x22:\x22edit_fil\x22,|"
+
+mutate "file tools: a mission is offered read_file (numbered)" "$ST" \
+  "s|\x22function_id\x22:\x22zygos::files::read_file\x22|\x22function_id\x22:\x22zygos::tools::read_file\x22|"
+
+mutate "file tools: the seed and the offered list name edit_file" "$PC" \
+  "s|    \.\{ \.name = \x22edit_file\x22, \.function_id = \x22zygos::files::edit_file\x22 \},\n||"
+
+mutate "file tools: a numbered read is never collapsed as a lockfile" "$T" \
+  "s| and !numbered_read\) dispatch\.selectRead| ) dispatch.selectRead|"
+
+mutate "file tools: the numbered read function id is a harness read" "$T" \
+  "s|const harness_read = numbered_read or |const harness_read = |"
+
+mutate "file tools: the trim seam knows a numbered read" "$T" \
+  "s|\n                \.numbered_read = numbered_read,||"
+
+mutate "file tools: edit_file invalidates the dedup cache" "$D" \
+  "s| or std\.mem\.eql\(u8, tool, \x22edit_file\x22\)||"
 
 if [ "$fail" -ne 0 ]; then
   echo

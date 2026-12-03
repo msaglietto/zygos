@@ -276,7 +276,7 @@ one full output and two one-liners.
 - TTL by command class: volatile (`git status`, `ls`) 30s; medium (test
   runners, and the `search` and `lockfile` families of S8.6) 120s; slow
   (`git log`) 300s.
-- **Mutating commands invalidate.** `git add`/`commit`/`checkout`, `write_file`
+- **Mutating commands invalidate.** `git add`/`commit`/`checkout`, `write_file`, `edit_file`
   ⇒ clear the whole cache. Correctness over hit rate.
 - Bounded: 64 entries, LRU eviction. Cleared on `TrimWorker.stop`.
 
@@ -317,9 +317,11 @@ BUSL engine code). Two new filters, two new dedup families (`search`,
 
 ### Read safety
 
-There is **no Edit tool**: `write_file` overwrites whole files. A model that
-reads a file, sees a silently altered view, and writes it back destroys the
-file. So read output must never silently change bytes:
+Bench runs have **no Edit tool**: `write_file` overwrites whole files. A model
+that reads a file, sees a silently altered view, and writes it back destroys the
+file. So read output must never silently change bytes. (A mission also has
+`edit_file`, which needs only the text it replaces; its `read_file` reply is
+numbered, see "Numbered mission reads" below.)
 
 - No comment stripping and no `FilterLevel`. Source files are never reshaped.
 - A read gets only (a) the lockfile collapse below and (b) the existing generic
@@ -332,6 +334,20 @@ file. So read output must never silently change bytes:
   slices, so the kept bytes are exact slices of the file and no break appears
   that the file lacks.
 - `head` and `tail` get no filter: the agent picked the window.
+- **Numbered mission reads.** A mission's `read_file` is the bus function
+  `zygos::files::read_file` (docs/specs/file-tools.md): its payload is
+  numbered lines, not the file's text. The seam treats it as a read (exact-slice
+  elision, no ANSI strip, no blank-run collapse) but never as a lockfile: the
+  collapse parses the file's own bytes and would misread the number prefixes,
+  so `selectRead` is not consulted for that id. The elision marker reads
+  the file line numbers off the number prefixes at the cut: `[... zygos elided
+  lines 121-1920 (1800 lines, B bytes); read them with offset=121 limit=200,
+  or "raw":true for the whole reply ...]`, where `limit` is half the line
+  budget at most. Lines without a number prefix get a plain marker (`elided N
+  of M lines ...; read the missing lines with offset and limit ...`). It does
+  not mention `write_file`. A default mission read (300 lines and its note) is
+  inside the 400-line mission budget, so only an explicit large `limit` is
+  elided (or very long lines, which can still pass the 64 KiB byte cap). The bench function id `zygos::tools::read_file` is unchanged.
 - `cat FILE` with exactly one operand and no flags shares the `read_file` path
   (same read table, same read-mode elision and marker). Like `read_file`, the
   read mode is gated on the bus function id (`zygos::tools::bash`), not the tool

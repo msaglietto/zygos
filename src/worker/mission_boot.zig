@@ -254,6 +254,27 @@ pub fn planningRoot(
     return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, stamp });
 }
 
+/// A queue item's planning root: `<base>-<mid>`, plus `-<stamp>` for
+/// `--run-stamp`. The caller passes one stamp for the whole queue.
+pub fn queueItemRoot(
+    gpa: std.mem.Allocator,
+    base: []const u8,
+    mission_id: []const u8,
+    stamp: ?[]const u8,
+) error{OutOfMemory}![]u8 {
+    if (stamp) |st| return std.fmt.allocPrint(gpa, "{s}-{s}-{s}", .{ base, mission_id, st });
+    return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, mission_id });
+}
+
+test "queueItemRoot: <base>-<mid>, with the queue's one stamp appended on --run-stamp" {
+    const a = try queueItemRoot(std.testing.allocator, "/ws/.planning", "a", null);
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqualStrings("/ws/.planning-a", a);
+    const b = try queueItemRoot(std.testing.allocator, "/ws/.planning", "b", "20260101-000000-P1");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("/ws/.planning-b-20260101-000000-P1", b);
+}
+
 // ---------------------------------------------------------------------------
 // planning-root claim (exclusive run)
 // ---------------------------------------------------------------------------
@@ -617,13 +638,16 @@ test "policySeed: base tools + mcp tools all allow" {
     const mcp = [_][]const u8{ "tessera_orient", "tessera_capture" };
     const rules = try policySeed(t.allocator, &mcp);
     defer t.allocator.free(rules);
-    try t.expectEqual(@as(usize, 6), rules.len);
+    try t.expectEqual(@as(usize, 9), rules.len);
     try t.expectEqualStrings("bash", rules[0].tool);
-    try t.expectEqualStrings("web_fetch", rules[1].tool);
-    try t.expectEqualStrings("web_search", rules[2].tool);
-    try t.expectEqualStrings("output_recall", rules[3].tool);
-    try t.expectEqualStrings("tessera_orient", rules[4].tool);
-    try t.expectEqualStrings("tessera_capture", rules[5].tool);
+    try t.expectEqualStrings("read_file", rules[1].tool);
+    try t.expectEqualStrings("write_file", rules[2].tool);
+    try t.expectEqualStrings("edit_file", rules[3].tool);
+    try t.expectEqualStrings("web_fetch", rules[4].tool);
+    try t.expectEqualStrings("web_search", rules[5].tool);
+    try t.expectEqualStrings("output_recall", rules[6].tool);
+    try t.expectEqualStrings("tessera_orient", rules[7].tool);
+    try t.expectEqualStrings("tessera_capture", rules[8].tool);
     for (rules) |r| try t.expectEqual(policy.Verdict.allow, r.verdict);
 }
 

@@ -11,7 +11,7 @@ Workers, models, policy, and tools all sit on one message bus. The same bus spea
 
 - A mission loop with a durable `.planning/` directory. Kill the process and `zygos mission resume` continues from the last saved role.
 - A route table that sends each role to its own provider, and fails over to the next attempt when a provider errors.
-- An executor with bash, web search, and web fetch, plus any MCP servers you list in `zygos.zon`. Those calls pass through policy, approval, budget, and output compression.
+- An executor with bash, file tools (`read_file` with numbered, paged lines; `write_file`; `edit_file` for exact-text edits), web search, and web fetch, plus any MCP servers you list in `zygos.zon`. Those calls pass through policy, approval, budget, and output compression.
 - A live terminal view on a tty: mission state, the current task, the model in use, streamed reasoning, tool calls, and the answer.
 - A second terminal on the same run: steer the next step, pause, resume, or answer an approval.
 - A loopback kernel. Any iii SDK connects and registers functions. Mission mode itself stays in-process and does not publish its tools on that socket.
@@ -174,7 +174,7 @@ To add MCP tools, list servers in the same file. Zygos spawns each one over stdi
 
 ### Policy
 
-Without a `.policy` key, a mission allows `bash`, `web_fetch`, `web_search`, and every MCP tool. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
+Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 7.0.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). A name glob you wrote already allows the new tools when it matches their names (`write_*`, meant for an MCP tool such as `write_log`, now also allows `write_file`), so review your rules. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
 
 ```zon
 .policy = .{

@@ -66,7 +66,7 @@ test "buildStartRequest: valid JSON carrying id, objective, tools and flags" {
     const v = try json.parseFromSliceLeaky(json.Value, arena, body, .{});
     try testing.expectEqualStrings("m-1", v.object.get("mission_id").?.string);
     try testing.expectEqualStrings("Ship it", v.object.get("objective").?.string);
-    try testing.expectEqual(@as(usize, 4), v.object.get("tools").?.array.items.len);
+    try testing.expectEqual(@as(usize, 7), v.object.get("tools").?.array.items.len);
     try testing.expect(v.object.get("resume") == null);
     try testing.expectEqual(@as(i64, 24), v.object.get("role_max_steps").?.integer);
 }
