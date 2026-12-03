@@ -485,7 +485,7 @@ mutate "turn: a normal reply resets the cut-off count" "$U" \
   "s|\\} else \\{\n                    cutoffs = 0;\n                \\}|} else {\n                }|"
 
 mutate "turn: a cut-off note names the tool call that was not run" "$U" \
-  "s|            dropped \\+= 1;\n            continue;|            continue;|"
+  "s|            dropped \\+= 1;\n            continue;|            dropped += 0;\n            continue;|"
 
 mutate "turn: a cut reply that kept nothing sends no assistant message" "$U" \
   "s|if \\(kept\\.items\\.len > 0\\) \\{|if (true) {|"
@@ -533,7 +533,7 @@ mutate "turn: a cut on the last allowed step stops as max_tokens" "$U" \
   "s|const more_steps = steps < max_steps;|const more_steps = true;|"
 
 mutate "turn: a cut-off note joins only a user message" "$U" \
-  "s#        if \\(!std\\.mem\\.eql\\(u8, role, \"user\"\\)\\) break :merge;\n##"
+  "s#        if \\(!std\\.mem\\.eql\\(u8, role, \"user\"\\)\\) break :merge;#        if (role.len == 0) break :merge;#"
 
 mutate "turn: a truncated call's error carries the smaller-pieces hint" "$U" \
   "s|if \\(std\\.mem\\.eql\\(u8, why, \"truncated\"\\)\\) return|if (false) return|"
@@ -1000,7 +1000,7 @@ mutate "turn: each call joins the step's identity" "$U" \
   "s#results\\.sig\\.call\\(tool_name, input_json\\);##"
 
 mutate "turn: six equal steps end the turn" "$U" \
-  "s#if \\(pace_mod\\.Pace\\.shouldStop\\(run\\)\\) repeat_stop = true;##"
+  "s#if \\(pace_mod\\.Pace\\.shouldStop\\(run\\)\\) repeat_stop = true;#if (pace_mod.Pace.shouldStop(run)) repeat_stop = false;#"
 
 mutate "turn: the repeat stop is checked at the top of the loop" "$U" \
   "s#if \\(steps == max_steps or repeat_stop\\)#if (steps == max_steps)#"
@@ -1030,7 +1030,7 @@ mutate "turn: operator steering makes its step incomparable" "$U" \
   "s#results\\.sig\\.broken = true; // the operator[^\\n]*\\n##"
 
 mutate "turn: a repeat stop is marked with its cause" "$U" \
-  "s#if \\(repeat_stop\\) cause = \x22repeat\x22;##"
+  "s#if \\(repeat_stop\\) cause = \x22repeat\x22;#if (repeat_stop) cause = null;#"
 
 mutate "turn: the reply carries the cause" "$U" \
   "s#if \\(cause != null\\) \x22,\\\\\x22cause\\\\\x22:\\\\\x22repeat\\\\\x22\x22 else \x22\x22#\x22\x22#"
