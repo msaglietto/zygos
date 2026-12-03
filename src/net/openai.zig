@@ -154,7 +154,7 @@ pub fn streamChat(
     var trail: retry.Trail = .{};
     const out = retry.run([]u8, AttemptError, env, opts.retry_budget_ms, &trail, &attempt, Attempt.once) catch |err| switch (err) {
         error.Retryable => {
-            log.warn("{s} model {s}: still failing after {d} retries", .{ opts.base_url, opts.model, retry.max_retries });
+            log.warn("{s} model {s}: still failing after {d} retries", .{ opts.base_url, opts.model, trail.len });
             return error.RetriesExhausted;
         },
         else => |e| return e,
@@ -270,13 +270,21 @@ const Attempt = struct {
                 hint.* = .{ .status = status, .retry_after_ms = retry.retryAfterFromHeaders(&it, self.env.wallMs()) };
                 return error.Retryable;
             }
+            // Decide on the status first, so a body is touched only when its
+            // wording can matter: a 413 is too long outright, and only a 400
+            // gets its body read. (The `content_encoding != .compress` check below
+            // is defensive only: std.http.Client.receiveHead already rejects
+            // encodings outside gzip, deflate and identity.)
+            if (status == 413) return error.ContextTooLong;
             // std.http.Client asks for gzip/deflate and `reader()` would hand back
             // the compressed bytes, hiding the provider's wording.
-            var err_buf: [16 * 1024]u8 = undefined;
-            var err_decompress: std.http.Decompress = undefined;
-            var err_window: [std.compress.flate.max_window_len]u8 = undefined;
-            const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
-            if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+            if (status == 400 and response.head.content_encoding != .compress) {
+                var err_buf: [16 * 1024]u8 = undefined;
+                var err_decompress: std.http.Decompress = undefined;
+                var err_window: [std.compress.flate.max_window_len]u8 = undefined;
+                const err_reader = response.readerDecompressing(&err_buf, &err_decompress, &err_window);
+                if (context_limit.rejected(status, err_reader)) return error.ContextTooLong;
+            }
             return error.ApiError;
         }
 
@@ -714,6 +722,24 @@ test "streamChat over a scripted network: 401, 403 and a too-long 413 are not re
     try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
     try testing.expectEqual(@as(usize, 1), net.connects);
     try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamChat over a scripted network: a 400 with the context-too-long wording is ContextTooLong, one connection, no retry" {
+    const replies = [_][]const u8{fake_net.httpReply("400 Bad Request", "", "{\"error\":{\"code\":\"context_length_exceeded\"}}")};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "streamChat over a scripted network: a 429 then a context-too-long 400 is ContextTooLong after one retry" {
+    const replies = [_][]const u8{ reply_429, fake_net.httpReply("400 Bad Request", "", "{\"error\":{\"code\":\"context_length_exceeded\"}}") };
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.ContextTooLong, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 2), net.connects);
+    try testing.expectEqual(@as(usize, 1), log_.n);
 }
 
 test "streamChat over a scripted network: Retry-After 5 is slept as 5000 ms, 600 is capped at 60000" {

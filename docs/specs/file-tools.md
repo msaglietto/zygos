@@ -1,6 +1,6 @@
 # File tools: `read_file`, `write_file`, `edit_file`
 
-Status: implemented (6.3.0). Owner: `src/worker/tools_ops.zig` (pure
+Status: implemented (7.0.0). Owner: `src/worker/tools_ops.zig` (pure
 operations), `src/worker/tools.zig` (bus handlers), `src/worker/mission/start.zig`
 (the tool list a mission step is handed), `src/worker/policy_config.zig`
 (`base_offered`).
@@ -38,6 +38,19 @@ functions then check what `resolve` cannot (the bench functions do not):
   first missing component is refused (writing through it would create its
   target). A link that stays inside works; `edit_file` edits its target and the
   link remains.
+- A path with a NUL byte is `PathEscapesWorkspace` (libc would stop at it).
+- Mission `write_file` and `edit_file` refuse a file whose real path is under
+  the mission's planning folder when that folder is inside the workspace, else
+  `<path> is in the mission's planning folder; file tools cannot change it.`
+  (`ToolsWorker.protect`; the control channel lives there). `read_file` still
+  reads it, and bash can still write it. The folder must exist: `protect` stores
+  its `realpath` (symlinks followed; case, `.`, `//` and a trailing slash
+  normalized) and fails with `NotFound` otherwise, and the CLI then refuses to
+  start (exit 2). A single mission claims (creates) its folder first. In queue
+  mode the CLI creates every item's folder (`<base>-<mission id>`, plus `-<stamp>`
+  with `--run-stamp`, one stamp for the whole queue) before the first item runs
+  and `protectMission` protects each one exactly; there is no prefix match. With `ZYGOS_WORKTREE=1` the folder is
+  outside the workspace and nothing is refused for this rule.
 - Files are opened `O_NONBLOCK` and `fstat`ed: a FIFO, device or directory is
   `<path> is not a regular file.` (an unread FIFO would block the run).
 - Open failures say what happened: a missing path is `does not exist`, a
@@ -47,8 +60,9 @@ functions then check what `resolve` cannot (the bench functions do not):
 
 Input `{path, offset?, limit?}`. `offset` is the first line, 1-based (default
 1; 0 or a non-integer means the default). `limit` is the most lines (default
-300, chosen so a default read plus its note stays inside the mission trim
-budget of 400 lines and is never elided; same fallback). Reply
+300, chosen so a default read plus its note fits the mission trim's line
+budget of 400 lines; very long lines can still exceed its 64 KiB byte cap and
+be cut; same fallback). Reply
 `{"content": TEXT}`.
 
 - Each line is `{number right-aligned in 6 columns}\t{text}\n`, like `cat -n`.
@@ -101,10 +115,13 @@ replaces them all. An empty `new` deletes the text.
   before matching and writing (a `\r\n` sent for an LF file loses its `\r`). A
   mixed file, or one without newlines, is matched literally.
 - Atomic: the new content is built in memory, written to a temp file in the
-  same directory (`.<name>.zygos-edit-N`, mode 0600), `fchmod`ed to the
+  same directory (`.zygos-edit-N`, mode 0600, a name independent of the target's so a long
+  file name cannot overflow `NAME_MAX`), `fchmod`ed to the
   original's mode, and `rename`d over the resolved target. Any failure removes
   the temp file and leaves the original untouched (a read-only directory is
-  `permission denied`). Owner and hard links are not preserved.
+  `permission denied`). Owner and hard links are not preserved. A read-only file
+  (e.g. mode 0444) in a writable directory is edited and keeps its mode, since
+  a new file is renamed over the old one; `write_file` on it is refused.
 - `edit_file` counts as a mutating tool for the trim dedup cache. A call with
   `"raw":true` skips the seam, so it does not clear the cache, as for
   `write_file`.
@@ -115,7 +132,9 @@ The absent-config seed allows all three (they are in `base_offered`, so the
 seed and the offered list cannot drift). An existing `.policy` replaces the
 seed and denies anything it does not list: add a rule for each of `read_file`,
 `write_file` and `edit_file`, or `*`, or `zygos::files::*`; `zygos::tools::*`
-does not match them. This is in the 6.3.0 CHANGELOG entry.
+does not match them. A glob on the model-facing name does: `write_*` (meant for
+an MCP tool `write_log`) also allows `write_file`, so an existing `.policy` is
+to be reviewed. This is in the 7.0.0 CHANGELOG entry.
 
 ## Tests
 

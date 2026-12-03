@@ -19,7 +19,8 @@ pub const body_probe_bytes: usize = 4096;
 /// does. A 400 does when its body carries the provider's wording: Anthropic
 /// `prompt is too long` / `request_too_large`, OpenAI `context_length_exceeded`
 /// / `maximum context length` (also `context window`, used by compatible
-/// servers). Anything else, including a 400 for another reason, is an
+/// servers; Anthropic also `exceed context limit`). Anything else, including a
+/// 400 for another reason, is an
 /// ordinary API error.
 pub fn indicates(status: u16, body: []const u8) bool {
     if (status == 413) return true;
@@ -30,6 +31,7 @@ pub fn indicates(status: u16, body: []const u8) bool {
         "context_length_exceeded",
         "maximum context length",
         "context window",
+        "exceed context limit",
     };
     for (needles) |n| if (std.ascii.indexOfIgnoreCase(body, n) != null) return true;
     return false;
@@ -56,6 +58,9 @@ test "indicates: provider wording on 400, any 413, nothing else" {
         \\{"error":{"message":"This model's maximum context length is 128000 tokens.","code":"context_length_exceeded"}}
     ));
     try testing.expect(indicates(400, "{\"error\":{\"type\":\"request_too_large\"}}"));
+    try testing.expect(indicates(400,
+        \\{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 197000 + 8192 > 200000, decrease input length or `max_tokens` and try again"}}
+    ));
     try testing.expect(indicates(413, ""));
     try testing.expect(!indicates(400, "{\"error\":{\"message\":\"max_tokens must be positive\"}}"));
     try testing.expect(!indicates(429, "prompt is too long"));

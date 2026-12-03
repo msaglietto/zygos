@@ -52,7 +52,7 @@ When the mission reaches a terminal state it writes `LEDGER.md` (tokens used, by
 
 ## Install
 
-Zig 0.16.0, on macOS or Linux with glibc. CI runs on Ubuntu 24.04 and macOS 14.
+Zig 0.16.0, on macOS or Linux with glibc. CI runs on Ubuntu 24.04; macOS is checked locally.
 
 ```bash
 zig build          # zig-out/bin/zygos
@@ -174,7 +174,7 @@ To add MCP tools, list servers in the same file. Zygos spawns each one over stdi
 
 ### Policy
 
-Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 6.3.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
+Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 7.0.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). A name glob you wrote already allows the new tools when it matches their names (`write_*`, meant for an MCP tool such as `write_log`, now also allows `write_file`), so review your rules. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
 
 ```zon
 .policy = .{

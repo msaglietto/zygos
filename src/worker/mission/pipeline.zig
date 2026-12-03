@@ -320,7 +320,6 @@ pub fn parseZon(scratch: std.mem.Allocator, arena: std.mem.Allocator, text: [:0]
 // ===========================================================================
 
 const model = @import("model.zig");
-const policy_config = @import("../policy_config.zig");
 
 pub const Task = model.Task;
 
@@ -1640,6 +1639,7 @@ test "built-in file + appended contract equals the legacy defaultSystem text byt
 }
 
 test "the built-in executor prompt names every built-in tool the executor is offered" {
+    const policy_config = @import("../policy_config.zig");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

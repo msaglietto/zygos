@@ -54,7 +54,7 @@ tuple of rules:
 
 No `.policy` key ⇒ the CLI seeds exactly what it
 seeds today: `policySeed(mcp_names)`, which is `bash`, `read_file`,
-`write_file`, `edit_file` (added in 6.3.0), `web_fetch`,
+`write_file`, `edit_file` (added in 7.0.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written, the start request is unchanged,
 and every existing test stays green. An absent block changes nothing, byte
@@ -141,7 +141,7 @@ Decisions in that table:
   - `read_file`, `write_file` and `edit_file` are offered to mission steps
     (docs/specs/file-tools.md), so a rule naming them, or `zygos::files::*`,
     is accepted. They live in the `zygos::files::` namespace on purpose: a
-    pre-6.3 rule such as `zygos::tools::*` (allow) matches the bash id and
+    pre-7.0 rule such as `zygos::tools::*` (allow) matches the bash id and
     is accepted, but does not match the file tools, which stay denied until a
     rule lists them (or `*`). A rule naming `zygos::tools::read_file` or
     `zygos::tools::write_file` (the bench's ids, not offered in a mission)

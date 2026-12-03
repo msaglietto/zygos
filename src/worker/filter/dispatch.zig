@@ -71,7 +71,7 @@ pub fn run(arena: std.mem.Allocator, sel: Selection, text: []const u8) error{Out
     const cut = sel.cut orelse return filtered;
     const note = try guard.marker(
         arena,
-        "input was cut by `{s} -n {d}` before this filter saw it; its counts describe only those lines",
+        "input may have been cut by `{s} -n {d}` before this filter saw it; its counts describe only the lines it saw",
         .{ if (cut.tail) "tail" else "head", cut.lines },
     );
     const out = try std.fmt.allocPrint(arena, "{s}{s}\n", .{ if (std.mem.endsWith(u8, filtered, "\n")) filtered else try std.fmt.allocPrint(arena, "{s}\n", .{filtered}), note });
@@ -103,10 +103,34 @@ pub fn isMutating(tool: []const u8, command: ?[]const u8) bool {
     if (std.mem.eql(u8, exe, "gh")) return ghMutates(&argv);
     if (std.mem.eql(u8, exe, "docker") or std.mem.eql(u8, exe, "docker-compose")) return dockerMutates(&argv, std.mem.eql(u8, exe, "docker-compose"));
     if (std.mem.eql(u8, exe, "kubectl")) return kubectlMutates(&argv);
+    // `-exec`, `-delete` and `-fprint*` act on the tree; the pipeline's tail
+    // is scanned too, which only over-invalidates.
+    if (std.mem.eql(u8, exe, "find") and findAction(cmd, false)) return true;
     inline for (.{ "rm", "mv", "cp", "touch", "mkdir", "sed", "install" }) |m| {
         if (std.mem.eql(u8, exe, m)) return true;
     }
     return longTailMutates(exe, &argv);
+}
+
+/// Whether a raw word, with its quotes and backslashes dropped, contains the
+/// text of a mutating flag (`--wr\ite` still spells `--write`).
+fn hasMutatingFlagText(raw: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (raw) |c| {
+        if (c == '\\' or c == '\'' or c == '"') continue;
+        if (n == buf.len) return hasFlagSubstring(raw);
+        buf[n] = c;
+        n += 1;
+    }
+    return hasFlagSubstring(buf[0..n]);
+}
+
+fn hasFlagSubstring(raw: []const u8) bool {
+    inline for (.{ "--fix", "--write", "--apply", "--unsafe" }) |f| {
+        if (std.mem.indexOf(u8, raw, f) != null) return true;
+    }
+    return false;
 }
 
 /// State-changing commands the long-tail table covers (S8.7). A mutating
@@ -117,8 +141,18 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     // A flag that rewrites files in place, whatever the tool.
     {
         var scan = argv.*;
-        while (scan.next()) |t| {
-            if (inList(t, &.{ "--fix", "--write", "--apply", "--apply-unsafe", "--unsafe" })) return true;
+        var buf: [256]u8 = undefined;
+        while (scan.next()) |raw| {
+            // The shell hands the program the unquoted word. One that cannot
+            // be decoded (an escape) or may expand (`$`) is mutating only if
+            // its raw text could spell a mutating flag.
+            const decoded = decodeWord(&buf, raw);
+            if (decoded == null or std.mem.indexOfScalar(u8, raw, '$') != null) {
+                if (hasMutatingFlagText(raw)) return true;
+            }
+            const t = decoded orelse continue;
+            if (inList(t, &.{ "--write", "--apply", "--apply-unsafe", "--unsafe" }) or std.mem.startsWith(u8, t, "--fix")) return true;
+            if (std.mem.eql(u8, exe, "markdownlint") and std.mem.eql(u8, t, "-f")) return true;
         }
     }
     // Read-only whatever the arguments.
@@ -158,7 +192,8 @@ fn longTailMutates(exe: []const u8, argv: *Argv) bool {
     }
     if (std.mem.eql(u8, exe, "brew")) {
         const sub = nextWord(argv) orelse return false;
-        return inList(sub, &.{ "install", "upgrade", "reinstall", "uninstall", "remove", "rm", "update", "link", "unlink", "tap", "untap", "services", "cleanup", "autoremove", "pin", "unpin", "bundle", "fetch", "migrate" });
+        // Read-only allow-list: any other verb changes the machine.
+        return !inList(sub, &.{ "list", "ls", "info", "desc", "search", "outdated", "deps", "uses", "leaves", "config", "doctor", "home", "help", "commands", "log", "cat", "formulae", "casks" });
     }
     if (inList(exe, &.{ "pnpm", "npm", "yarn" })) {
         // A bare `yarn` installs.
@@ -322,6 +357,8 @@ fn longTailRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
     // `select` has already required a literal argv[0].
     const head = it.next() orelse return null;
+    // A glob or tilde can resolve to any executable.
+    if (std.mem.indexOfAny(u8, head, "*?[{~") != null) return null;
     // `./run.sh`, `bin/make`, `~/bin/df`: the user's own program, whatever its
     // name. Only an absolute path into a system or package-manager prefix is
     // the tool itself.
@@ -343,22 +380,34 @@ fn userExecutable(head: []const u8) bool {
 }
 
 fn systemExecutable(path: []const u8) bool {
+    // `/usr/../home/u/make` is not under /usr.
+    if (std.mem.indexOf(u8, path, "/../") != null or std.mem.endsWith(u8, path, "/..")) return false;
     inline for (.{ "/bin/", "/sbin/", "/usr/", "/opt/homebrew/", "/opt/local/", "/snap/bin/", "/run/current-system/sw/bin/" }) |p| {
         if (std.mem.startsWith(u8, path, p)) return true;
     }
     return false;
 }
 
-/// True when a `find` carries an action that runs a command, whose output
-/// replaces the listing. A token that cannot be decoded counts as one.
+/// True when a `find` carries an action that runs a command or writes (`-delete`,
+/// `-fprint*`, `-fls`), whose effect or output is not the listing. A token that cannot be decoded counts as one.
 fn findRunsCommands(cmd: []const u8) bool {
+    return findAction(cmd, true);
+}
+
+/// Whether a `find` carries an action (see `findRunsCommands`). A token that
+/// cannot be decoded counts as one only when `undecodable` says so: the filter
+/// choice fails open on it, the mutation check does not treat it as a write.
+fn findAction(cmd: []const u8, undecodable: bool) bool {
     var it = tokenize(cmd);
     _ = it.next();
     var buf: [256]u8 = undefined;
     while (it.next()) |raw| {
         if (std.mem.eql(u8, raw, "\\;")) continue; // the terminator of an -exec, not a flag
-        const t = decodeWord(&buf, raw) orelse return true;
-        if (inList(t, &.{ "-exec", "-execdir", "-ok", "-okdir" })) return true;
+        const t = decodeWord(&buf, raw) orelse {
+            if (undecodable) return true;
+            continue;
+        };
+        if (inList(t, &.{ "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls" })) return true;
     }
     return false;
 }
@@ -870,7 +919,7 @@ fn ghRoute(cmd: []const u8) ?Selection {
             return .{ .family = .gh, .filter = &gh.view };
         }
         if (eq(u8, verb, "diff")) {
-            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "name-only", "color" }), "qtw")) return null;
+            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "name-only", "color", "patch" }), "qtw")) return null;
             return .{ .family = .gh, .filter = &git.diff };
         }
         if (eq(u8, verb, "list")) {
@@ -888,7 +937,7 @@ fn ghRoute(cmd: []const u8) ?Selection {
         }
     } else if (eq(u8, group, "run")) {
         if (eq(u8, verb, "view")) {
-            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "log", "log-failed" }), "qtw")) return null;
+            if (hasBypassFlag(args, &(gh_json_flags ++ .{ "log", "log-failed", "verbose" }), "qtwv")) return null;
             return .{ .family = .gh, .filter = &gh.runView };
         }
         if (eq(u8, verb, "list")) {
@@ -906,23 +955,29 @@ fn dockerRoute(cmd: []const u8, standalone_compose: bool) ?Selection {
     var it = tokenize(cmd);
     _ = it.next();
     var compose = standalone_compose;
+    // Everything after `compose`: a long flag placed before the verb
+    // (`docker compose --progress plain build`) is skipped by `nextPositional`
+    // and would never reach `hasBypassFlag` otherwise. Short flags are read
+    // only after the verb: before it `-f` is the compose file, not `--follow`.
+    var all_args = it;
     var verb = (if (compose) nextPositional(&it, &compose_value_flags) else nextPositional(&it, &docker_value_flags)) orelse return null;
     if (!compose and std.mem.eql(u8, verb, "compose")) {
         compose = true;
+        all_args = it;
         verb = nextPositional(&it, &compose_value_flags) orelse return null;
     }
     const eq = std.mem.eql;
     if (compose) {
         if (eq(u8, verb, "ps")) {
-            if (hasBypassFlag(it, &.{ "format", "quiet", "services", "json" }, "q")) return null;
+            if (hasBypassFlag(all_args, &.{ "format", "quiet", "services", "json", "no-trunc" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
             return .{ .family = .docker, .filter = &container.composePs };
         }
         if (eq(u8, verb, "logs")) {
-            if (hasBypassFlag(it, &.{ "follow", "json" }, "f")) return null;
+            if (hasBypassFlag(all_args, &.{ "follow", "json" }, "") or hasBypassFlag(it, &.{}, "f")) return null;
             return .{ .family = .docker, .filter = &logs.run };
         }
         if (eq(u8, verb, "build")) {
-            if (hasBypassFlag(it, &.{ "quiet", "print", "progress" }, "q")) return null;
+            if (hasBypassFlag(all_args, &.{ "quiet", "print", "progress" }, "") or hasBypassFlag(it, &.{}, "q")) return null;
             return .{ .family = .docker, .filter = &container.composeBuild };
         }
         return null;
@@ -936,11 +991,11 @@ fn dockerRoute(cmd: []const u8, standalone_compose: bool) ?Selection {
     const is_container = group.len == 0 or eq(u8, group, "container");
     const is_image = group.len == 0 or eq(u8, group, "image");
     if (is_container and (eq(u8, verb, "ps") or (group.len > 0 and (eq(u8, verb, "ls") or eq(u8, verb, "list"))))) {
-        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc" }, "q")) return null;
+        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc", "size" }, "qs")) return null;
         return .{ .family = .docker, .filter = &container.dockerPs };
     }
     if ((is_image and group.len == 0 and eq(u8, verb, "images")) or (eq(u8, group, "image") and (eq(u8, verb, "ls") or eq(u8, verb, "list")))) {
-        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc" }, "q")) return null;
+        if (hasBypassFlag(it, &.{ "format", "quiet", "no-trunc", "digests" }, "q")) return null;
         return .{ .family = .docker, .filter = &container.dockerImages };
     }
     if (is_container and eq(u8, verb, "logs")) {
@@ -962,6 +1017,8 @@ const kubectl_value_flags = [_][]const u8{
 fn kubectlRoute(cmd: []const u8) ?Selection {
     var it = tokenize(cmd);
     _ = it.next();
+    // Flags before the verb count too: `kubectl -owide get pods`.
+    const all_args = it;
     const verb = nextPositional(&it, &kubectl_value_flags) orelse return null;
     const eq = std.mem.eql;
     if (eq(u8, verb, "logs")) {
@@ -969,9 +1026,11 @@ fn kubectlRoute(cmd: []const u8) ?Selection {
         return .{ .family = .kubectl, .filter = &logs.run };
     }
     if (!eq(u8, verb, "get")) return null;
+    // `all_args` covers every argument after `kubectl`: `nextPositional` skips
+    // a flag before the verb or the resource, and `-owide` there changes the table.
     const resource = nextPositional(&it, &kubectl_value_flags) orelse return null;
     // `-o` (any format), `-w`/`--watch`, label and kind columns change the table.
-    if (hasBypassFlag(it, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
+    if (hasBypassFlag(all_args, &.{ "output", "watch", "watch-only", "show-labels", "show-kind", "no-headers", "template", "label-columns", "ignore-not-found" }, "owL")) return null;
     if (inList(resource, &.{ "pods", "pod", "po" })) return .{ .family = .kubectl, .filter = &container.kubectlPods };
     if (inList(resource, &.{ "services", "service", "svc" })) return .{ .family = .kubectl, .filter = &container.kubectlServices };
     return null;
@@ -1578,6 +1637,18 @@ test "S8.6: plainCatPath accepts exactly one flagless operand" {
     try testing.expect(plainCatPath(null) == null);
 }
 
+test "find -delete and -fprint change state: no filter, and the command is mutating" {
+    try testing.expect(select("bash", "find . -name '*.tmp' -print -delete") == null);
+    try testing.expect(select("bash", "find . -name x -delete | head -5") == null);
+    try testing.expect(select("bash", "find . -fprint out.txt") == null);
+    try testing.expect(isMutating("bash", "find . -name '*.tmp' -print -delete"));
+    try testing.expect(isMutating("bash", "find . -name x -delete | head -5"));
+    try testing.expect(isMutating("bash", "find . -fprintf out.txt %p"));
+    try testing.expect(isMutating("bash", "find . -exec rm {} +"));
+    try testing.expect(!isMutating("bash", "find . -name x -print"));
+    try testing.expect(select("bash", "find . -name x") != null);
+}
+
 test "find -exec output is not routed to listing" {
     // The command's output is file content, not a listing.
     try testing.expect(select("bash", "find . -name '*.zig' -exec cat {} \\;") == null);
@@ -1650,6 +1721,41 @@ test "S8.7: wrappers and a path-qualified argv[0] still select the table" {
     try testing.expectEqual(Family.long_tail, select("bash", "/bin/df -h").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "cd /app && terraform plan").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "df -h 2>&1").?.family);
+}
+
+test "S8.7: a quoted mutating flag is still mutating" {
+    try testing.expect(isMutating("bash", "biome check --write ."));
+    try testing.expect(isMutating("bash", "biome check '--write' ."));
+    try testing.expect(isMutating("bash", "biome check \"--write\" ."));
+    try testing.expect(isMutating("bash", "biome check --wr\\ite ."));
+}
+
+test "S8.7: an undecodable argument is not a mutating flag by itself" {
+    try testing.expect(!isMutating("bash", "rg \"fn foo\\(\" src"));
+    try testing.expect(!isMutating("bash", "grep -rn \"a\\.b\" src"));
+    try testing.expect(!isMutating("bash", "cat my\\ file.txt"));
+    try testing.expect(!isMutating("bash", "find . -name \\*.zig"));
+    try testing.expect(isMutating("bash", "biome check ${BIOME_FLAGS:---write} ."));
+}
+
+test "S8.7: a long undecodable argument is not mutating by length alone" {
+    try testing.expect(!isMutating("bash", "rg \"" ++ ("a\\\\." ** 150) ++ "\" src"));
+    try testing.expect(isMutating("bash", "biome check \"" ++ ("a\\\\." ** 150) ++ "--write\" ."));
+}
+
+test "S8.7: --fix-* flags and markdownlint -f are mutating" {
+    try testing.expect(isMutating("bash", "oxlint --fix-suggestions src"));
+    try testing.expect(isMutating("bash", "oxlint --fix-dangerously src"));
+    try testing.expect(isMutating("bash", "markdownlint -f ."));
+    try testing.expect(!isMutating("bash", "markdownlint ."));
+}
+
+test "S8.7: a glob in argv[0] never routes to the table" {
+    try testing.expect(select("bash", "/usr/local/*/make all") == null);
+    try testing.expect(select("bash", "/usr/bin/m?ke all") == null);
+    try testing.expect(select("bash", "/usr/bin/[m]ake all") == null);
+    try testing.expect(select("bash", "/usr/bin/{make,x} all") == null);
+    try testing.expect(select("bash", "~/make all") == null);
 }
 
 test "S8.7: existing families keep precedence over the table" {
@@ -1733,6 +1839,9 @@ test "S8.7: state-changing long-tail commands are mutating, read-only ones are n
     try testing.expect(!isMutating("bash", "helm status x"));
     try testing.expect(!isMutating("bash", "systemctl status nginx"));
     try testing.expect(!isMutating("bash", "shellcheck run.sh"));
+    try testing.expect(isMutating("bash", "brew postinstall jq"));
+    try testing.expect(isMutating("bash", "brew edit jq"));
+    try testing.expect(!isMutating("bash", "brew"));
     try testing.expect(!isMutating("bash", "brew list"));
     try testing.expect(!isMutating("bash", "brew info jq"));
     try testing.expect(!isMutating("bash", "pnpm test"));
@@ -1755,6 +1864,9 @@ test "S8.7: scripts named like a table tool, and user-relative executables, neve
     // An absolute path outside the system and package-manager prefixes is not a system tool.
     try testing.expect(select("bash", "/home/me/proj/df -h") == null);
     try testing.expect(select("bash", "/tmp/make all") == null);
+    // A `..` component can leave the system prefix.
+    try testing.expect(select("bash", "/usr/../home/u/make all") == null);
+    try testing.expect(select("bash", "/usr/local/../../../tmp/df -h") == null);
     // Absolute system paths still route.
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/bin/df -h").?.family);
     try testing.expectEqual(Family.long_tail, select("bash", "/usr/local/bin/terraform plan").?.family);
@@ -1847,8 +1959,11 @@ test "S8.8: gh bypass flags and untouched subcommands select nothing" {
         "gh issue view 7 --comments",
         "gh run view 123 --log",
         "gh run view 123 --log-failed",
+        "gh run view 123 --verbose",
+        "gh run view 123 -v",
         "gh run list -q '.[0]'",
         "gh pr diff 42 --name-only",
+        "gh pr diff 42 --patch",
         "gh pr merge 42 --squash",
         "gh pr create --fill",
         "gh pr comment 42 --body hi",
@@ -1882,6 +1997,8 @@ test "S8.8: docker and compose commands route to their filters" {
     try testing.expect(routesTo8("docker compose -f deploy/compose.yml ps", .docker, &container.composePs));
     try testing.expect(routesTo8("docker compose -p shop logs api", .docker, &logs.run));
     try testing.expect(routesTo8("docker compose build", .docker, &container.composeBuild));
+    try testing.expect(routesTo8("docker compose --ansi never build", .docker, &container.composeBuild));
+    try testing.expect(routesTo8("docker compose -f x.yml logs api", .docker, &logs.run));
     try testing.expect(routesTo8("docker-compose ps", .docker, &container.composePs));
     try testing.expect(routesTo8("docker-compose -f x.yml logs web", .docker, &logs.run));
     try testing.expect(routesTo8("docker -H tcp://host:2375 ps", .docker, &container.dockerPs));
@@ -1900,9 +2017,16 @@ test "S8.8: docker bypass flags and untouched subcommands select nothing" {
         "docker logs --follow api",
         "docker compose ps -q",
         "docker compose ps --format json",
+        "docker compose ps --no-trunc",
         "docker compose logs -f",
         "docker compose build --quiet",
         "docker compose build --progress plain",
+        "docker compose --progress plain build",
+        "docker compose --progress=plain build",
+        "docker ps -s",
+        "docker ps --size",
+        "docker ps -as",
+        "docker images --digests",
         "docker build .",
         "docker pull alpine",
         "docker run --rm alpine true",
@@ -1918,6 +2042,7 @@ test "S8.8: docker bypass flags and untouched subcommands select nothing" {
 test "S8.8: kubectl commands route to their filters" {
     try testing.expect(routesTo8("kubectl get pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl get po -A", .kubectl, &container.kubectlPods));
+    try testing.expect(routesTo8("kubectl get -n x pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl -n kube-system get pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl get -n kube-system pods", .kubectl, &container.kubectlPods));
     try testing.expect(routesTo8("kubectl --context prod get pods -l app=web", .kubectl, &container.kubectlPods));
@@ -1939,6 +2064,15 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl get pods --show-kind",
         "kubectl get pods --no-headers",
         "kubectl get pods -L app",
+        "kubectl get -owide pods",
+        "kubectl -owide get pods",
+        "kubectl --output=wide get pods",
+        "kubectl -Lapp get pods",
+        "kubectl --show-labels get pods",
+        "kubectl get --output=wide pods",
+        "kubectl get -L app pods",
+        "kubectl get -w pods",
+        "kubectl get --show-labels pods",
         "kubectl get deployments",
         "kubectl get nodes",
         "kubectl get pods,svc",
@@ -1951,6 +2085,11 @@ test "S8.8: kubectl bypass flags, other resources and verbs select nothing" {
         "kubectl exec web-1 -- ls",
         "kubectl",
     }) |c| try testing.expect(select("bash", c) == null);
+}
+
+test "S8.8: kubectl flags before the verb that are not bypasses still select" {
+    try testing.expect(select("bash", "kubectl -n x get pods") != null);
+    try testing.expect(select("bash", "kubectl --context prod get pods") != null);
 }
 
 test "S8.8: the new families have a 30 second TTL and need a clean whole output" {
@@ -2142,7 +2281,7 @@ test "S8.8: run appends the cut note and never returns something larger" {
     var i: usize = 0;
     while (i < 120) : (i += 1) try b.print(arena, "-rw-r--r--  1 me  staff  {d:>6} Nov 30 10:00 file{d}.zig\n", .{ 1000 + i, i });
     const got = (try run(arena, sel, b.items)).?;
-    try testing.expect(std.mem.indexOf(u8, got, "input was cut by `head -n 300` before this filter saw it") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "input may have been cut by `head -n 300` before this filter saw it") != null);
     try testing.expect(got.len < b.items.len);
     // A cut note that eats the saving means the input is returned as it was.
     const small = "-rw-r--r--  1 me  staff  1000 Nov 30 10:00 file0.zig\n-rw-r--r--  1 me  staff  1001 Nov 30 10:00 file1.zig\n";

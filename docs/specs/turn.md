@@ -232,8 +232,11 @@ the last `keep_steps` steps, whose preview is shorter than the original by
 more than a marker's worth. Everything else is not a part at all or is
 skipped: the system prompt, the first user message and any seed message,
 assistant messages and `tool_use` blocks, `is_error` results (denials,
-approval denials, tool failures, "unknown tool"), steering text, and a result
-under 2 KiB. Only a result's `content` is replaced; no message or block is
+approval denials, tool failures, "unknown tool"), steering text, a result
+under 2 KiB, a result the output trim changed but could not give a recall id
+(recall would not return what the tool printed), `output_recall` replies (the recalled text is what the model asked
+for), and structured JSON results with no text field (`{"results":[...]}`),
+which are left whole rather than cut by byte offset. Only a result's `content` is replaced; no message or block is
 added, removed or reordered, so a call and its result stay together.
 
 **Read results.** `read_file` and every other tool are treated alike: the full
@@ -284,7 +287,8 @@ pointing at a tool the model does not have would be worse than the bytes.
 
 **Too long.** A provider that sees its endpoint refuse the request as too long
 (HTTP 413; or 400 whose body says `prompt is too long`, `request_too_large`,
-`context_length_exceeded`, `maximum context length` or `context window`,
+`context_length_exceeded`, `maximum context length`, `exceed context limit` or
+`context window`,
 case-insensitive; only the first 4 KiB of the decoded body are read; the clients decode gzip and
 deflate error bodies) replies with an
 ok message whose `stop_reason` is `context_too_long`
@@ -400,10 +404,10 @@ history compression rewrites it), the system prompt and tool list, the reply
 of a cut-off step, the cut-off note, compression jumps, and a closing `end`
 line. The format, redaction and size cap are in `trace.md`, "Transcripts".
 Fail-open, and a request without the field writes nothing. The mission driver
-sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` beside
-`events.jsonl`; `zygos task run` does not set it.
+sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` in the
+planning root; `zygos task run` does not set it.
 
-## Pacing (6.5.0)
+## Pacing (7.2.0)
 
 Owner: `src/worker/turn/pace.zig` (pure bookkeeping), wired in `runTurn`.
 The mission default is 60 steps per role turn (`ZYGOS_ROLE_MAX_STEPS`, was
@@ -427,7 +431,7 @@ whole". Earlier messages stay byte-identical.
   with the next results, worded with the number left then (`4 steps left. ...`).
 - **Repeats.** A step's identity is every call in it (tool name and input
   JSON, compared after re-serialization: whitespace is normalized, key order
-  kept) plus every result's raw text, byte for byte (before the output seam, whose recall ids differ on every
+  kept) plus every result's raw text, all compared by a 64-bit hash of their exact bytes (before the output seam, whose recall ids differ on every
   call), in order. A step identical to the step before it extends a run;
   anything else (a different call, a different result, a reply without calls,
   a step with a malformed call whose input is stored as `{}`, a step the
@@ -464,4 +468,4 @@ retry with the repeat feedback.
 
 - Summarising compaction (a model rewriting history), session persistence — M5. The byte-level history compression above involves no model.
 
-Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons. (`max_tokens` is terminal only as the third cut-off in a row; see above.)
+Unsupported provider stop reasons fail the turn after usage accounting and before any tool dispatch; only end_turn, max_tokens, and stop_sequence are normal terminal reasons. (`max_tokens` is terminal only as the third cut-off in a row, or as a cut-off on the last allowed step; see above.)

@@ -25,8 +25,32 @@ pub fn runWithTotal(arena: std.mem.Allocator, text: []const u8) error{OutOfMemor
     return filter(arena, text, true);
 }
 
+/// A diagnostic from the tool itself: `find: ...`, `/usr/bin/find: ...` (GNU
+/// tools print argv[0] as written), `gls: ...`, or tree's inline
+/// `[error opening dir]`.
+fn isToolDiagnostic(line: []const u8) bool {
+    const t = std.mem.trimStart(u8, line, " \t");
+    if (std.mem.indexOf(u8, t, "[error opening dir]") != null) return true;
+    const colon = std.mem.indexOf(u8, t, ": ") orelse return false;
+    const head = t[0..colon];
+    if (std.mem.indexOfScalar(u8, head, ' ') != null) return false;
+    const name = std.fs.path.basename(head);
+    inline for (.{ "find", "ls", "gfind", "gls", "tree" }) |w| {
+        if (std.mem.eql(u8, name, w)) return true;
+    }
+    return false;
+}
+
 fn filter(arena: std.mem.Allocator, text: []const u8, promote_total: bool) error{OutOfMemory}!?[]const u8 {
     if (guard.shouldSkipOrErrored(text)) return null;
+    // `2>&1` mixes the tool's own diagnostics into the entries; one of them
+    // could be counted as a name and dropped past the cap. Show it all.
+    {
+        var d = guard.lines(text);
+        while (d.next()) |line| {
+            if (isToolDiagnostic(line)) return null;
+        }
+    }
 
     var out: std.ArrayList(u8) = .empty;
     var kept: usize = 0;
@@ -311,4 +335,29 @@ test "find path named like a total is not promoted" {
     // The same bytes through the wc/du variant are the command's total.
     const with = (try runWithTotal(arena, buf.items)).?;
     try testing.expect(std.mem.endsWith(u8, with, "123 total\n"));
+}
+
+test "S8.3 listing: a find, ls or tree diagnostic line passes the listing through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "find: /nope: No such file or directory", "ls: cannot access 'x': No such file or directory", "tree: /nope: error opening dir" }) |diag| {
+        var b: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < 300) : (i += 1) try b.print(a.allocator(), "./src/file{d}.zig\n", .{i});
+        try b.appendSlice(a.allocator(), diag ++ "\n");
+        try testing.expect((try run(a.allocator(), b.items)) == null);
+        try testing.expect((try runWithTotal(a.allocator(), b.items)) == null);
+    }
+}
+
+test "S8.3 listing: a path-qualified GNU diagnostic or tree's inline error passes the listing through" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "/usr/bin/find: '/nope': No such file or directory", "gls: cannot access 'x'", "./gfind: 'y': Permission denied", "\u{2514}\u{2500}\u{2500} secret [error opening dir]" }) |diag| {
+        var b: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < 300) : (i += 1) try b.print(a.allocator(), "./src/file{d}.zig\n", .{i});
+        try b.appendSlice(a.allocator(), diag ++ "\n");
+        try testing.expect((try run(a.allocator(), b.items)) == null);
+    }
 }
