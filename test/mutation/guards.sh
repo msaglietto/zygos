@@ -1023,6 +1023,9 @@ mutate "pace: a broken step (malformed call, steering) is never a repeat" "$P" \
 mutate "turn: a malformed call makes its step incomparable" "$U" \
   "s#if \\(invalidWhy\\(invalid_calls, tool_id\\) != null\\) results\\.sig\\.broken = true;##"
 
+mutate "turn: the repeat signature hashes the raw tool output" "$U" \
+  "s#self\\.sig\\.result\\(raw\\);#_ = raw;\\n        self.sig.result(content);#"
+
 mutate "turn: operator steering makes its step incomparable" "$U" \
   "s#results\\.sig\\.broken = true; // the operator[^\\n]*\\n##"
 

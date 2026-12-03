@@ -4130,7 +4130,8 @@ fn freshRecallCompressor(_: ?*anyopaque, arena: std.mem.Allocator, request_json:
     const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch return error.Failed;
     const content = root.object.get("content").?.string;
     recall_counter += 1;
-    return std.fmt.allocPrint(arena, "{{\"content\":{f},\"recall_id\":\"r{d}\",\"recall_bytes\":3}}", .{ json.fmt(content, .{}), recall_counter });
+    const marked = try std.fmt.allocPrint(arena, "{s} [output_recall id=r{d}]", .{ content, recall_counter });
+    return std.fmt.allocPrint(arena, "{{\"content\":{f},\"recall_id\":\"r{d}\",\"recall_bytes\":3}}", .{ json.fmt(marked, .{}), recall_counter });
 }
 
 test "pacing: the repeat signature uses the raw result, not the seamed text with its changing recall id" {
@@ -4146,6 +4147,11 @@ test "pacing: the repeat signature uses the raw result, not the seamed text with
     try testing.expectEqualStrings("max_steps", out.stop);
     try testing.expectEqual(@as(i64, 6), out.steps);
     try testing.expect(std.mem.indexOf(u8, res.ok, "\"cause\":\"repeat\"") != null);
+    // The stub did change the text the model saw, on every step.
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expect(countIn(h.provider.all.items[5], "output_recall id=r1]") == 1);
+    try testing.expect(countIn(h.provider.all.items[5], "output_recall id=r5]") == 1);
 }
 
 test "pacing: operator steering resets the repeat count" {
