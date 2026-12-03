@@ -22,7 +22,15 @@ pub fn classify(arena: std.mem.Allocator, command: []const u8) Risk {
     var st: State = .{};
     for (pieces, 0..) |p, idx| {
         const next_or = idx + 1 < pieces.len and pieces[idx + 1].after_or;
+        if (!p.after_and) st.list_start = st.depth;
         if (pieceDestructive(&st, p, next_or)) return .destructive;
+        // dash reads `&>` as `&` then `>`: it backgrounds the `&&` list it
+        // sits in, so a `cd` earlier in that list never moved this shell.
+        if (p.amp_redir and p.after_and) {
+            st.cond = false;
+            st.uncertain = true;
+            st.depth = @min(st.depth, st.list_start);
+        }
     }
     return .safe;
 }
@@ -338,6 +346,8 @@ const State = struct {
     /// depth, `cond_before`) applies from the next `;`, newline, `||` or `&`.
     cond: bool = false,
     cond_before: i32 = 0,
+    /// The depth when the current `&&` list began.
+    list_start: i32 = 0,
 };
 
 const Walk = struct {
@@ -395,23 +405,40 @@ fn couldBeGit(comp: []const u8) bool {
 /// Whether the glob `pat` (`*`, `?`, `[...]`; a class counts as any one
 /// character) matches `text`, ignoring case.
 fn globMatchesGit(pat: []const u8, text: []const u8) bool {
-    if (pat.len == 0) return text.len == 0;
-    switch (pat[0]) {
-        '*' => {
-            var n: usize = 0;
-            while (n <= text.len) : (n += 1) if (globMatchesGit(pat[1..], text[n..])) return true;
-            return false;
-        },
-        '?' => return text.len > 0 and globMatchesGit(pat[1..], text[1..]),
-        '[' => {
-            if (std.mem.indexOfScalarPos(u8, pat, 2, ']')) |close| {
-                return text.len > 0 and globMatchesGit(pat[close + 1 ..], text[1..]);
+    // Iterative two-pointer match: linear in a run of `*`, no recursion.
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star: ?usize = null;
+    var star_t: usize = 0;
+    while (ti < text.len) {
+        if (pi < pat.len and pat[pi] == '*') {
+            star = pi;
+            star_t = ti;
+            pi += 1;
+            continue;
+        }
+        var step: usize = 0;
+        if (pi < pat.len) {
+            switch (pat[pi]) {
+                '?' => step = 1,
+                '[' => {
+                    if (std.mem.indexOfScalarPos(u8, pat, pi + 2, ']')) |close| step = close + 1 - pi;
+                },
+                else => {},
             }
-        },
-        else => {},
+            if (step == 0 and std.ascii.toLower(pat[pi]) == std.ascii.toLower(text[ti])) step = 1;
+        }
+        if (step > 0) {
+            pi += step;
+            ti += 1;
+        } else if (star) |sp| {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else return false;
     }
-    return text.len > 0 and std.ascii.toLower(pat[0]) == std.ascii.toLower(text[0]) and
-        globMatchesGit(pat[1..], text[1..]);
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
 }
 
 /// `*`, `.*`, `?`, `[a-z]*`: a component made only of glob characters,
@@ -537,6 +564,17 @@ fn operands(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemor
     return out.items;
 }
 
+/// `command`'s leading options hold `v` or `V` (`-v`, `-p -v`, `-pv`): a lookup.
+fn commandLookup(args: []const []const u8) bool {
+    var found = false;
+    for (args) |a| {
+        if (a.len < 2 or a[0] != '-') break;
+        if (std.mem.indexOfNone(u8, a[1..], "pvV") != null) return false;
+        if (std.mem.indexOfAny(u8, a, "vV") != null) found = true;
+    }
+    return found;
+}
+
 fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
     // This piece is not part of the `&&` list a conditional `cd` sits in.
     if (st.cond and !piece.after_and and !piece.after_pipe) {
@@ -548,19 +586,22 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
 
     var ws = piece.words;
     var name_buf: [128]u8 = undefined;
+    // `! cd d`: the negated status is a failure when the `cd` worked, but the
+    // `cd` itself may have failed.
+    var negated = false;
     // Leading assignments, control-flow keywords and wrapper commands do not
     // change what runs; skip them to find the command.
     while (ws.len > 0) {
         const w = ws[0];
         if (isAssignment(w) or in(&prefix_words, w)) {
+            if (std.mem.eql(u8, w, "!")) negated = true;
             ws = ws[1..];
         } else if (lower(&name_buf, basename(w))) |lw| {
             if (!in(&wrappers, lw)) break;
             // `$DIR/env` or `/bin/*/env` is not the wrapper its basename reads as.
             if (std.mem.indexOfScalar(u8, w, '$') != null or patternWord(w)) return true;
             // `command -v NAME` only looks NAME up; its redirects are judged above.
-            if (std.mem.eql(u8, lw, "command") and ws.len > 1 and
-                (std.mem.eql(u8, ws[1], "-v") or std.mem.eql(u8, ws[1], "-V"))) return false;
+            if (std.mem.eql(u8, lw, "command") and commandLookup(ws[1..])) return false;
             ws = afterWrapper(lw, ws[1..]) orelse return true;
         } else break;
     }
@@ -592,7 +633,7 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
         cd(st, ops);
         // A `cd` that is conditional, piped or backgrounded may not move us:
         // it never deepens the tracked directory, and a later `..` is outside.
-        if (next_or or piece.after_or or piece.after_pipe or
+        if (next_or or piece.after_or or piece.after_pipe or negated or
             piece.ends_pipe or piece.ends_bg or piece.amp_redir)
         {
             st.uncertain = true;
@@ -880,6 +921,9 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
     if (std.mem.eql(u8, cmd, "ln") and ops.items.len == 1) {
         const target = std.mem.trimEnd(u8, ops.items[0], "/");
         if (std.mem.indexOfScalar(u8, target, '$') != null) return true;
+        // A target that can expand to several words links each in the cwd and
+        // the second is a destination: judge the whole target, not its basename.
+        if (std.mem.indexOfAny(u8, target, "*?[{") != null) return writeBad(st, target);
         return writeBad(st, basename(target));
     }
     if (!every) return destBad(st, is_rsync, ops.items[ops.items.len - 1]);
@@ -1533,6 +1577,21 @@ const table = [_]Row{
     .{ .cmd = "command rm -rf /", .want = bad },
     .{ .cmd = "command -p sudo ls", .want = bad },
     .{ .cmd = "command -v x > /etc/hosts", .want = bad },
+    // round 4: a multi-word `ln` target is judged whole; `&>` ends an `&&` list; `! cd` may have failed
+    .{ .cmd = "ln -sf ../outside/*", .want = bad },
+    .{ .cmd = "ln -s /tmp/dir/*", .want = bad },
+    .{ .cmd = "ln -s /tmp/foo{1,2}", .want = bad },
+    .{ .cmd = "ln -s /tmp/file?", .want = bad },
+    .{ .cmd = "ln -s /tmp/file[12]", .want = bad },
+    .{ .cmd = "ln -sf ../shared/bin/python*", .want = bad },
+    .{ .cmd = "make && cd dist && npm test &>test.log && rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && make &>log && rm -rf ../x", .want = bad },
+    .{ .cmd = "make && cd dist && cp app ../bin/", .want = ok },
+    .{ .cmd = "npm test &>test.log", .want = ok },
+    .{ .cmd = "! cd sub && rm -rf *", .want = bad },
+    .{ .cmd = "command -p -v sudo", .want = ok },
+    .{ .cmd = "command -pv sudo", .want = ok },
+    .{ .cmd = "command -pv x > /etc/hosts", .want = bad },
     // a shell asked only for its version or help
     .{ .cmd = "bash --version", .want = ok },
     .{ .cmd = "zsh --version", .want = ok },
@@ -1585,3 +1644,21 @@ const table = [_]Row{
     .{ .cmd = "$DIR/env ls", .want = bad },
     .{ .cmd = "/bin/*/env ls", .want = bad },
 };
+
+test "globMatchesGit stays linear on a long run of stars" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stars = try arena.alloc(u8, 4000);
+    @memset(stars, '*');
+    const rm = try std.fmt.allocPrint(arena, "rm -f .{s}x", .{stars});
+    try std.testing.expectEqual(ok, classify(arena, rm));
+    const redirect = try std.fmt.allocPrint(arena, "echo hi > .{s}x", .{stars});
+    try std.testing.expectEqual(ok, classify(arena, redirect));
+    const redirect_git = try std.fmt.allocPrint(arena, "echo hi > .{s}git", .{stars});
+    try std.testing.expectEqual(bad, classify(arena, redirect_git));
+    const git = try std.fmt.allocPrint(arena, "rm -f .{s}git", .{stars});
+    try std.testing.expectEqual(bad, classify(arena, git));
+    const miss = try std.fmt.allocPrint(arena, "touch .{s}zz", .{stars});
+    try std.testing.expectEqual(ok, classify(arena, miss));
+}

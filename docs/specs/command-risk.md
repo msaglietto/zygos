@@ -229,6 +229,14 @@ Not caught, by choice or for lack of a parser:
   `cd` after a `&&` (from the next `;`, newline, `||` or `&`), next to a `||`,
   in a pipeline, before a `&` or in a piece with `&>` is uncertain. A `cd` that fails under `;` (not `||`) is not
   modelled either: `cd missing; rm -rf ../x`.
+- `rsync --list-only REMOTE` asks (false positive), and so does `touch -r
+  ../ref f`.
+- `cp -r ../x/.git .` copies a `.git` into the workspace and is not caught.
+- `chmod -R 777 .?` is not caught: old bash expands `.?` to `..`.
+- A symlink into `.git` or outside (`ln -s .git/hooks`) is not followed by
+  later writes through it.
+- A `cd` after `!` (`! cd d && ...`) is uncertain, and a piece with `&>` ends
+  its `&&` list like a `&`.
 - Parse differentials a crafted line can reach, left alone: `$'...'` heredoc
   nuance beyond the delimiter rule (it is unreadable anyway); a quoted
   all-digit word before a redirect (`timeout '5'>/dev/null ...`); `for x do
