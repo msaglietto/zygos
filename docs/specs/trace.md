@@ -161,7 +161,8 @@ first reply?").
   driver and would need only that one field in its request
   (`src/worker/task.zig`); it is left off on purpose, so bench trials write
   none. The folder is created on the first line (mode 0700), and the file is created 0600: it
-  holds whole tool output.
+  holds whole tool output. Symlinks and non-regular files at the path are
+  refused, and an existing file with a wider mode is tightened to 0600.
 - **When.** One append per line, closed before the turn goes on, so a killed
   run keeps every line written so far. Fail-open like the trace: an
   unwritable file never changes a turn's outcome.

@@ -462,7 +462,8 @@ pub fn planningDirOf(target: []const u8) []const u8 {
 fn isDirectory(path: []const u8) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return false;
-    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY });
+    // NONBLOCK: a FIFO here must not hang the open.
+    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
     if (fd < 0) return false;
     defer _ = c.close(fd);
     const mode = fdstat.modeOfFd(fd) orelse return false;
@@ -477,7 +478,8 @@ pub fn read(gpa: std.mem.Allocator, planning: []const u8, id: []const u8) ReadEr
     const path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}/{s}.jsonl", .{ std.mem.trimEnd(u8, planning, "/"), dir_name, id }, 0);
     defer gpa.free(path_z);
     // NONBLOCK: a FIFO at the path is reported as `NotAFile`, not waited on.
-    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+    // NOFOLLOW: a symlink is not a transcript this writer made.
+    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true });
     if (fd < 0) return error.NotFound;
     defer _ = c.close(fd);
     const mode = fdstat.modeOfFd(fd) orelse return error.NotFound;
@@ -828,6 +830,103 @@ test "writer: a FIFO at the transcript path is refused without blocking and gets
     try w2.note(arena, 1, "planted");
     var chunk: [64]u8 = undefined;
     try testing.expect(c.read(hold, &chunk, chunk.len) <= 0);
+}
+
+/// One call on a thread, so that a call that blocks on a FIFO fails the test
+/// instead of hanging the run: if it is still stuck after a second, a
+/// nonblocking write open of the FIFO gives it a writer, which wakes it.
+const FifoProbe = struct {
+    kind: enum { is_directory, read_refused },
+    path: []const u8,
+    dir: []const u8 = "",
+    id: []const u8 = "",
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    refused: bool = false,
+
+    fn run(self: *FifoProbe) void {
+        switch (self.kind) {
+            .is_directory => self.refused = !isDirectory(self.path),
+            .read_refused => {
+                if (read(testing.allocator, self.dir, self.id)) |text| {
+                    testing.allocator.free(text);
+                } else |_| self.refused = true;
+            },
+        }
+        self.done.store(true, .release);
+    }
+
+    /// True when the call returned in time and refused (or said "not a directory").
+    fn finishes(self: *FifoProbe, fifo_z: [*:0]const u8) !bool {
+        const thread = try std.Thread.spawn(.{}, run, .{self});
+        var waited: usize = 0;
+        while (!self.done.load(.acquire) and waited < 100) : (waited += 1) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        const in_time = self.done.load(.acquire);
+        if (!in_time) {
+            const wake = c.open(fifo_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+            if (wake >= 0) _ = c.close(wake);
+        }
+        thread.join();
+        return in_time and self.refused;
+    }
+};
+
+test "isDirectory: a FIFO with no writer does not block and is not a directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fifo = try std.fmt.allocPrint(arena, "{s}/pipe", .{dir});
+    const fifo_z = try arena.dupeZ(u8, fifo);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
+    var probe: FifoProbe = .{ .kind = .is_directory, .path = fifo };
+    try testing.expect(try probe.finishes(fifo_z));
+}
+
+test "read: a FIFO at the transcript path is refused without blocking" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path = try pathFor(arena, dir, "pipe");
+    makeDir(path);
+    const fifo_z = try arena.dupeZ(u8, path);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
+    try testing.expectError(error.NotAFile, read(testing.allocator, dir, "pipe"));
+    var probe: FifoProbe = .{ .kind = .read_refused, .path = path, .dir = dir, .id = "pipe" };
+    try testing.expect(try probe.finishes(fifo_z));
+}
+
+test "read: a symlink at the transcript path is refused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const target = try std.fmt.allocPrint(arena, "{s}/target.txt", .{dir});
+    const target_z = try arena.dupeZ(u8, target);
+    const tfd = c.open(target_z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
+    try testing.expect(tfd >= 0);
+    try testing.expectEqual(@as(isize, 6), c.write(tfd, "secret", 6));
+    _ = c.close(tfd);
+
+    const path = try pathFor(arena, dir, "viewed");
+    makeDir(path);
+    try testing.expectEqual(@as(c_int, 0), c.symlink(target_z, try arena.dupeZ(u8, path)));
+    try testing.expectError(error.NotFound, read(testing.allocator, dir, "viewed"));
 }
 
 test "writer: a permissive file already at the path is tightened to 0600 and appended to" {
