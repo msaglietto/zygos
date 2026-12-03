@@ -335,6 +335,11 @@ directory order (not sorted).
 - The grep child's memory is not capped beyond its time limit and the 1 MiB
   output read (follow-up).
 - On a timeout the matches already read are discarded, not returned (follow-up).
+- A filename containing a newline is shown split across lines by both tools,
+  since the reply is one path per line.
+- `glob` skips a directory it cannot open or read and says how many in a final
+  `[... N directories could not be read ...]` line; `grep` reports its own
+  `Permission denied` diagnostics.
 
 ### Policy
 

@@ -1013,6 +1013,8 @@ const GlobWalk = struct {
     found: std.ArrayList([]u8) = .empty,
     visited: usize = 0,
     stopped: bool = false,
+    /// Directories the pattern could reach that could not be opened or read.
+    unreadable: usize = 0,
 
     fn deinit(self: *GlobWalk) void {
         for (self.found.items) |p| self.gpa.free(p);
@@ -1054,9 +1056,17 @@ const GlobWalk = struct {
         }
         const abs_z = self.gpa.dupeZ(u8, abs) catch return error.OutOfMemory;
         defer self.gpa.free(abs_z);
-        const dir = c.opendir(abs_z) orelse return; // unreadable: nothing to list
+        const dir = c.opendir(abs_z) orelse {
+            self.unreadable += 1; // reported in the reply: the list may be incomplete
+            return;
+        };
         defer _ = c.closedir(dir);
-        while (c.readdir(dir)) |entry| {
+        while (true) {
+            c._errno().* = 0;
+            const entry = c.readdir(dir) orelse {
+                if (c._errno().* != 0) self.unreadable += 1; // a read error, not the end
+                break;
+            };
             const name = std.mem.sliceTo(&entry.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             self.visited += 1;
@@ -1186,7 +1196,12 @@ fn globCapped(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: 
         try walk.walk(target.path, "", 0);
     }
     std.mem.sort([]u8, walk.found.items, {}, pathLess);
-    return .{ .text = try shapeGlob(gpa, walk.found.items, pattern, if (prefix.len == 0) "." else prefix, walk.stopped) };
+    const shaped = try shapeGlob(gpa, walk.found.items, pattern, if (prefix.len == 0) "." else prefix, walk.stopped);
+    if (walk.unreadable == 0) return .{ .text = shaped };
+    defer gpa.free(shaped);
+    const sep: []const u8 = if (shaped.len > 0 and shaped[shaped.len - 1] != '\n') "\n" else "";
+    const text = std.fmt.allocPrint(gpa, "{s}{s}[... {d} directories could not be read; the list may be incomplete ...]", .{ shaped, sep, walk.unreadable }) catch return error.OutOfMemory;
+    return .{ .text = text };
 }
 
 pub const GrepArgs = struct {
@@ -2519,6 +2534,27 @@ test "glob: sorted workspace-relative regular files; .git, symlinks and FIFOs ar
     try expectGlobText(ws, "**/*.zig", "src/", "src/a.zig\nsrc/b.zig\nsrc/deep/c.zig\n");
     try expectGlobText(ws, "a.zig", "src/a.zig", "src/a.zig\n");
     try expectGlobText(ws, "*.rs", null, "No files match \"*.rs\" under .");
+}
+
+test "glob: a directory that cannot be read is counted in a note, on matches and on none" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "open/data.txt", "x\n");
+    try writeFile(testing.allocator, ws, "locked/data.txt", "x\n");
+    const abs = try ws.resolve(testing.allocator, "locked");
+    defer testing.allocator.free(abs);
+    const abs_z = try testing.allocator.dupeZ(u8, abs);
+    defer testing.allocator.free(abs_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(abs_z, 0o000));
+    defer _ = c.chmod(abs_z, 0o755);
+
+    const note = "[... 1 directories could not be read; the list may be incomplete ...]";
+    try expectGlobText(ws, "**/data.txt", null, "open/data.txt\n" ++ note);
+    try expectGlobText(ws, "**/none.txt", null, "No files match \"**/none.txt\" under .\n" ++ note);
+    // A directory the pattern cannot reach is not counted.
+    try expectGlobText(ws, "open/*.txt", null, "open/data.txt\n");
 }
 
 test "glob: a path outside the workspace, through a link, or missing is refused" {
