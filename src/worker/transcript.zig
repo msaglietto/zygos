@@ -753,6 +753,31 @@ test "redaction: a subtree past the depth limit is replaced by a placeholder, ne
     _ = try redactLine(arena, big);
 }
 
+test "redaction: objects nested past the depth limit are replaced by a placeholder too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The line itself: 300 objects deep around a secret.
+    const line = try std.fmt.allocPrint(
+        arena,
+        "{s}{{\"token\":\"sk-abcdefghijklmnopqrstuvwxyz0123\"}}{s}",
+        .{ "{\"a\":" ** 300, "}" ** 300 },
+    );
+    const cut = try redactLine(arena, line);
+    try testing.expect(std.mem.indexOf(u8, cut, "sk-abcdefghijklmnopqrstuvwxyz0123") == null);
+    try testing.expect(std.mem.indexOf(u8, cut, too_deep) != null);
+    _ = try json.parseFromSliceLeaky(json.Value, arena, cut, .{});
+
+    // A tool result whose text is 300 objects deep: one level per string too.
+    const deep = "{\"a\":" ** 300 ++ "{\"password\":\"sample-secret-123\"}" ++ "}" ** 300;
+    const msg = try std.fmt.allocPrint(arena, "{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"content\":{f}}}]}}", .{json.fmt(deep, .{})});
+    const out = try redactLine(arena, try std.fmt.allocPrint(arena, "{{\"message\":{s}}}", .{msg}));
+    try testing.expect(std.mem.indexOf(u8, out, "sample-secret-123") == null);
+    try testing.expect(std.mem.indexOf(u8, out, too_deep) != null);
+    _ = try json.parseFromSliceLeaky(json.Value, arena, out, .{});
+}
+
 test "redaction: siblings of a too-deep subtree are still redacted, and the line stays JSON" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
