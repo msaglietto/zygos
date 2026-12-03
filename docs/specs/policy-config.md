@@ -96,9 +96,14 @@ To rebuild today's seed and add one per-step restriction:
 ```zig
 .policy = .{
     .{ .tool = "bash", .verdict = .deny, .step = "architect" },
+    .{ .tool = "bash", .risk = .destructive, .verdict = .ask },
     .{ .tool = "bash", .verdict = .allow },
+    .{ .tool = "read_file", .verdict = .allow },
+    .{ .tool = "write_file", .verdict = .allow },
+    .{ .tool = "edit_file", .verdict = .allow },
     .{ .tool = "web_fetch", .verdict = .allow },
     .{ .tool = "web_search", .verdict = .allow },
+    .{ .tool = "output_recall", .verdict = .allow },
     .{ .tool = "zygos::mcp::*", .verdict = .allow }, // only with .mcp_servers, see below
 },
 ```

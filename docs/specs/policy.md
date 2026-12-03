@@ -55,10 +55,11 @@ matched".
 
 A rule with `risk` matches only a bash call (`tool` `bash`, or `function_id`
 `zygos::tools::bash`) whose `input.command` classifies as that risk
-(`docs/specs/command-risk.md`). Any other tool, and any call with nothing to
-classify, never matches it; it falls through to later rules. Rules without
-`risk` match as before. Fail closed: a bash request whose `input` is missing,
-not an object, or has no string `command` classifies as destructive. The
+(`docs/specs/command-risk.md`). Any other tool never matches it; it falls
+through to later rules. Rules without `risk` match as before. Fail closed: a
+bash request whose `input` is missing, not an object, or has no string
+`command` classifies as destructive, so a `risk = .destructive` rule matches
+it (it does not skip the rule). The
 `reason` of such a verdict reads `rule: bash (destructive)`. The classifier
 runs only when the list holds a rule with `risk`. `firstMatch` (used by
 `recallAllowed`) never matches a rule with `risk`; `firstMatchRisk` takes the

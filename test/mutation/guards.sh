@@ -1209,7 +1209,7 @@ mutate "command_risk: tee is a writer" "$CR" \
   "s#\x22tee\x22, ##"
 
 mutate "command_risk: cp judges its destination" "$CR" \
-  "s#if \\(!every\\) return writeBad\\(st, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
+  "s#if \\(!every\\) return destBad\\(st, is_rsync, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
   "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\);\n##"
@@ -1431,10 +1431,10 @@ mutate "command_risk: .git is matched in any case" "$CR" \
   "s#std\\.ascii\\.eqlIgnoreCase\\(comp, \x22\\.git\x22\\)#std.mem.eql(u8, comp, \x22.git\x22)#"
 
 mutate "command_risk: a dot-led glob could be .git" "$CR" \
-  "s#return comp\\[0\\] == \x27\\.\x27 or comp\\[0\\] == \x27\\{\x27;#return comp[0] == \x27{\x27;#"
+  "s#return comp\\[0\\] == \x27\\.\x27 and globMatchesGit\\(comp, \x22\\.git\x22\\);#return false;#"
 
 mutate "command_risk: a brace set could be .git" "$CR" \
-  "s#return comp\\[0\\] == \x27\\.\x27 or comp\\[0\\] == \x27\\{\x27;#return comp[0] == \x27.\x27;#"
+  "s#\\) return comp\\[0\\] == \x27\\.\x27 or comp\\[0\\] == \x27\\{\x27;#) return comp[0] == \x27.\x27;#"
 
 mutate "command_risk: a plain name is not .git" "$CR" \
   "s#    if \\(std\\.mem\\.indexOfAny\\(u8, comp, \x22\\*\\?\\[\\{\x22\\) == null\\) return false;\n##"

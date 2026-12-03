@@ -29,8 +29,9 @@ pub const Rule = struct {
     /// whose `step_id` is absent or empty.
     step: ?[]const u8 = null,
     /// Null matches every call. Non-null matches only a bash call whose
-    /// command classifies as this risk (`command_risk.classify`); a call with
-    /// no command to classify, and any other tool, never matches it.
+    /// command classifies as this risk (`command_risk.classify`); any other
+    /// tool never matches it. A bash call with no string `command` classifies
+    /// destructive, so it matches a `.destructive` rule.
     risk: ?Risk = null,
 };
 

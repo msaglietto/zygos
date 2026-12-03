@@ -333,6 +333,11 @@ const State = struct {
     /// a `&&`, in a pipeline or in the background): the depth is unknown, so
     /// any `..` is outside.
     uncertain: bool = false,
+    /// A `cd` joined by `&&` that may not have happened. Pieces that stay in
+    /// its `&&` list keep the deeper depth; the uncertainty (and the shallower
+    /// depth, `cond_before`) applies from the next `;`, newline, `||` or `&`.
+    cond: bool = false,
+    cond_before: i32 = 0,
 };
 
 const Walk = struct {
@@ -377,12 +382,36 @@ fn walk(st: *const State, path: []const u8) Walk {
 }
 
 /// `.git` in any case (macOS volumes are case-insensitive), or a pattern that
-/// could expand to it: a dot-led or brace-led component with a glob character
-/// (`.g*`, `.gi?`, `.[g]it`, `{.git,x}`).
+/// could expand to it: a brace-led component with a glob character
+/// (`{.git,x}`), or a dot-led one whose glob matches `.git` (`.g*`, `.gi?`,
+/// `.[g]it`, `.*`; not `.env*` or `.*.swp`).
 fn couldBeGit(comp: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(comp, ".git")) return true;
     if (std.mem.indexOfAny(u8, comp, "*?[{") == null) return false;
-    return comp[0] == '.' or comp[0] == '{';
+    if (std.mem.indexOfScalar(u8, comp, '{') != null) return comp[0] == '.' or comp[0] == '{';
+    return comp[0] == '.' and globMatchesGit(comp, ".git");
+}
+
+/// Whether the glob `pat` (`*`, `?`, `[...]`; a class counts as any one
+/// character) matches `text`, ignoring case.
+fn globMatchesGit(pat: []const u8, text: []const u8) bool {
+    if (pat.len == 0) return text.len == 0;
+    switch (pat[0]) {
+        '*' => {
+            var n: usize = 0;
+            while (n <= text.len) : (n += 1) if (globMatchesGit(pat[1..], text[n..])) return true;
+            return false;
+        },
+        '?' => return text.len > 0 and globMatchesGit(pat[1..], text[1..]),
+        '[' => {
+            if (std.mem.indexOfScalarPos(u8, pat, 2, ']')) |close| {
+                return text.len > 0 and globMatchesGit(pat[close + 1 ..], text[1..]);
+            }
+        },
+        else => {},
+    }
+    return text.len > 0 and std.ascii.toLower(pat[0]) == std.ascii.toLower(text[0]) and
+        globMatchesGit(pat[1..], text[1..]);
 }
 
 /// `*`, `.*`, `?`, `[a-z]*`: a component made only of glob characters,
@@ -509,6 +538,12 @@ fn operands(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemor
 }
 
 fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
+    // This piece is not part of the `&&` list a conditional `cd` sits in.
+    if (st.cond and !piece.after_and and !piece.after_pipe) {
+        st.cond = false;
+        st.uncertain = true;
+        st.depth = @min(st.depth, st.cond_before);
+    }
     for (piece.targets) |t| if (writeBad(st, t)) return true;
 
     var ws = piece.words;
@@ -521,6 +556,11 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
             ws = ws[1..];
         } else if (lower(&name_buf, basename(w))) |lw| {
             if (!in(&wrappers, lw)) break;
+            // `$DIR/env` or `/bin/*/env` is not the wrapper its basename reads as.
+            if (std.mem.indexOfScalar(u8, w, '$') != null or patternWord(w)) return true;
+            // `command -v NAME` only looks NAME up; its redirects are judged above.
+            if (std.mem.eql(u8, lw, "command") and ws.len > 1 and
+                (std.mem.eql(u8, ws[1], "-v") or std.mem.eql(u8, ws[1], "-V"))) return false;
             ws = afterWrapper(lw, ws[1..]) orelse return true;
         } else break;
     }
@@ -552,11 +592,15 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
         cd(st, ops);
         // A `cd` that is conditional, piped or backgrounded may not move us:
         // it never deepens the tracked directory, and a later `..` is outside.
-        if (next_or or piece.after_or or piece.after_and or piece.after_pipe or
+        if (next_or or piece.after_or or piece.after_pipe or
             piece.ends_pipe or piece.ends_bg or piece.amp_redir)
         {
             st.uncertain = true;
             st.depth = @min(st.depth, before);
+        } else if (piece.after_and) {
+            // `A && cd d && B`: B runs only if the `cd` worked.
+            st.cond_before = if (st.cond) @min(st.cond_before, before) else before;
+            st.cond = true;
         }
         return false;
     }
@@ -682,6 +726,9 @@ const shell_long = [_][]const u8{ "--login", "--noprofile", "--norc", "--posix",
 /// alone. Options are `-x` or `+x` clusters; an option not understood is
 /// destructive.
 fn shellDestructive(args: []const []const u8) bool {
+    // `bash --version` and `bash --help` print and exit; with anything else
+    // beside them the shell may still read a script or stdin.
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "--help"))) return false;
     var k: usize = 0;
     while (k < args.len) : (k += 1) {
         const a = args[k];
@@ -779,7 +826,11 @@ fn destLongArg(cmd: []const u8, flag: []const u8) bool {
         if (in(&rsync_long_plain, flag)) return false;
         return longIn(flag, &rsync_long_arg);
     }
-    if (std.mem.eql(u8, cmd, "install")) return longIn(flag, &install_long_arg);
+    if (std.mem.eql(u8, cmd, "install")) {
+        // Exactly `--strip` is a plain flag; only `--strip-program` takes a word.
+        if (std.mem.eql(u8, flag, "--strip")) return false;
+        return longIn(flag, &install_long_arg);
+    }
     return longIn(flag, &cp_long_arg);
 }
 
@@ -824,9 +875,31 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
         }
     }
     if (ops.items.len == 0) return false;
-    if (!every) return writeBad(st, ops.items[ops.items.len - 1]);
-    for (ops.items) |o| if (writeBad(st, o)) return true;
+    const is_rsync = std.mem.eql(u8, cmd, "rsync");
+    // `ln -s TARGET` links it as the basename of TARGET in the cwd.
+    if (std.mem.eql(u8, cmd, "ln") and ops.items.len == 1) {
+        const target = std.mem.trimEnd(u8, ops.items[0], "/");
+        if (std.mem.indexOfScalar(u8, target, '$') != null) return true;
+        return writeBad(st, basename(target));
+    }
+    if (!every) return destBad(st, is_rsync, ops.items[ops.items.len - 1]);
+    for (ops.items) |o| if (destBad(st, is_rsync, o)) return true;
     return false;
+}
+
+/// One destination operand: a path, or for rsync also a remote spec.
+fn destBad(st: *const State, is_rsync: bool, path: []const u8) bool {
+    if (is_rsync and remoteSpec(path)) return true;
+    return writeBad(st, path);
+}
+
+/// An rsync operand on another host: `rsync://...`, or a `:` before any `/`
+/// (`host:path`, `user@host:`, `host::module`).
+fn remoteSpec(path: []const u8) bool {
+    if (std.mem.startsWith(u8, path, "rsync://")) return true;
+    const colon = std.mem.indexOfScalar(u8, path, ':') orelse return false;
+    const slash = std.mem.indexOfScalar(u8, path, '/') orelse return true;
+    return colon < slash;
 }
 
 fn hasFlag(args: []const []const u8, comptime long: []const u8, comptime short: u8) bool {
@@ -1239,10 +1312,10 @@ const table = [_]Row{
     .{ .cmd = "mkswap /dev/sda2", .want = bad },
     .{ .cmd = "ls || ls; cd sub; rm -rf ../x", .want = ok },
     .{ .cmd = "", .want = ok },
-    // C2: a backslash-newline is joined before any scan
+    // a backslash-newline is joined before any scan
     .{ .cmd = "echo \"$\\\n(rm -rf /)\"", .want = bad },
     .{ .cmd = "echo $\\\n'\\x41'", .want = bad },
-    // C3: an unquoted # at the start of a word is a comment
+    // an unquoted # at the start of a word is a comment
     .{ .cmd = "# don't touch\ngit reset --hard\n# it's fine", .want = bad },
     .{ .cmd = "cat x | bash # run", .want = bad },
     .{ .cmd = "cp a.txt /tmp/out # note", .want = bad },
@@ -1250,7 +1323,7 @@ const table = [_]Row{
     .{ .cmd = "git restore . # --staged", .want = bad },
     .{ .cmd = "echo a#b", .want = ok },
     .{ .cmd = "git status # check", .want = ok },
-    // C4: shell options
+    // shell options
     .{ .cmd = "bash -o pipefail -c 'rm -rf /'", .want = bad },
     .{ .cmd = "bash +x -c 'rm -rf /'", .want = bad },
     .{ .cmd = "sh +e -c 'rm -rf /'", .want = bad },
@@ -1266,7 +1339,7 @@ const table = [_]Row{
     .{ .cmd = "bash -x script.sh", .want = ok },
     .{ .cmd = "bash -o pipefail script.sh", .want = ok },
     .{ .cmd = "bash -- script.sh", .want = ok },
-    // C5: wrapper options parse left to right inside a cluster
+    // wrapper options parse left to right inside a cluster
     .{ .cmd = "timeout -- 5 git reset --hard", .want = bad },
     .{ .cmd = "timeout .5 rm -rf /", .want = bad },
     .{ .cmd = "timeout 1e3 rm -rf /", .want = bad },
@@ -1284,14 +1357,14 @@ const table = [_]Row{
     .{ .cmd = "env FOO=1 make", .want = ok },
     .{ .cmd = "timeout 30 zig build test", .want = ok },
     .{ .cmd = "timeout 5s ls", .want = ok },
-    // C6: cd into .git, and a cd that may not have happened
+    // cd into .git, and a cd that may not have happened
     .{ .cmd = "cd .git && touch config", .want = bad },
     .{ .cmd = "cd .git && rm -rf objects", .want = bad },
     .{ .cmd = "cd src | true; touch ../example", .want = bad },
     .{ .cmd = "cd sub & rm -rf ../x", .want = bad },
     .{ .cmd = "false && cd sub; rm -rf ../x", .want = bad },
     .{ .cmd = "cd sub && cd .. && rm x", .want = ok },
-    // C7: target directories
+    // target directories
     .{ .cmd = "cp -t/tmp a.txt", .want = bad },
     .{ .cmd = "cp -rt /tmp x", .want = bad },
     .{ .cmd = "ln -st /tmp a.txt", .want = bad },
@@ -1305,7 +1378,7 @@ const table = [_]Row{
     .{ .cmd = "cp -t sub a", .want = ok },
     .{ .cmd = "mv a b", .want = ok },
     .{ .cmd = "rsync -rt src/ dest/", .want = ok },
-    // C8: git option clusters, `--` and abbreviations
+    // git option clusters, `--` and abbreviations
     .{ .cmd = "git push -- origin +main", .want = bad },
     .{ .cmd = "git push origin -- :old", .want = bad },
     .{ .cmd = "git restore -S -qW .", .want = bad },
@@ -1321,7 +1394,7 @@ const table = [_]Row{
     .{ .cmd = "git restore --staged .", .want = ok },
     .{ .cmd = "git checkout -- file", .want = ok },
     .{ .cmd = "git reset --soft HEAD~1", .want = ok },
-    // C9: xargs options with arguments
+    // xargs options with arguments
     .{ .cmd = "xargs -I file rm file", .want = bad },
     .{ .cmd = "find . | xargs -I file rm -rf file", .want = bad },
     .{ .cmd = "xargs -Ifile rm file", .want = bad },
@@ -1331,21 +1404,21 @@ const table = [_]Row{
     .{ .cmd = "xargs -n 1 echo", .want = ok },
     .{ .cmd = "xargs -0 -P4 -n1 grep foo", .want = ok },
     .{ .cmd = "find . -name '*.zig' | xargs grep foo", .want = ok },
-    // C10: bare globs at the workspace root
+    // bare globs at the workspace root
     .{ .cmd = "rm ?", .want = bad },
     .{ .cmd = "rm [a-z]*", .want = bad },
     .{ .cmd = "rm -rf ./?", .want = bad },
     .{ .cmd = "rm build/*", .want = ok },
     .{ .cmd = "rm -rf build/", .want = ok },
     .{ .cmd = "rm *.o", .want = ok },
-    // C12: a command word with a pattern is unreadable
+    // a command word with a pattern is unreadable
     .{ .cmd = "{rm,-rf,/}", .want = bad },
     .{ .cmd = "/bin/r? -rf /", .want = bad },
     .{ .cmd = "r[m] -rf /", .want = bad },
     .{ .cmd = "rm -rf a{/../..,}", .want = bad },
     .{ .cmd = "if [ -f x ]; then ls; fi", .want = ok },
     .{ .cmd = "[[ -f x ]] && ls", .want = ok },
-    // C14: commands that run a command the parser does not follow
+    // commands that run a command the parser does not follow
     .{ .cmd = "trap 'rm -rf /' EXIT", .want = bad },
     .{ .cmd = "setsid rm -rf /", .want = bad },
     .{ .cmd = "busybox rm -rf /", .want = bad },
@@ -1354,13 +1427,13 @@ const table = [_]Row{
     .{ .cmd = "chrt 1 rm x", .want = bad },
     .{ .cmd = "taskset 1 rm x", .want = bad },
     .{ .cmd = "coproc rm x", .want = bad },
-    // C11: a heredoc body is data, not shell
+    // a heredoc body is data, not shell
     .{ .cmd = "cat > app.py <<'EOF'\nprint(1)\nEOF", .want = ok },
     .{ .cmd = "cat > notes.md <<'EOF'\nDon't panic\nEOF", .want = ok },
     .{ .cmd = "cat <<EOF > out.txt\nhello $HOME\nEOF", .want = ok },
     .{ .cmd = "cat <<-EOF > out.txt\n\thello\n\tEOF", .want = ok },
     .{ .cmd = "cat <<\"EOF\"\nrm -rf /\nEOF", .want = ok },
-    .{ .cmd = "cat <<\\EOF\n$(x)\nEOF", .want = bad }, // C21: a backslash in a delimiter is unreadable
+    .{ .cmd = "cat <<\\EOF\n$(x)\nEOF", .want = bad }, // a backslash in a delimiter is unreadable
     .{ .cmd = "cat <<< hello", .want = ok },
     .{ .cmd = "bash <<'EOF'\nls\nEOF", .want = bad },
     .{ .cmd = "cat <<EOF > out.txt\n$(rm -rf /)\nEOF", .want = bad },
@@ -1369,7 +1442,7 @@ const table = [_]Row{
     .{ .cmd = "cat > a <<'EOF'\nno end", .want = bad },
     .{ .cmd = "cat <<'EOF'\nx\nEOF\nrm -rf /", .want = bad },
     .{ .cmd = "cat <<'EOF'\nDon't\nEOF\necho \"$\\\n(rm -rf /)\"", .want = bad },
-    // C17: a cd that may not move the parent shell does not deepen the tracked directory
+    // a cd that may not move the parent shell does not deepen the tracked directory
     .{ .cmd = "cd src | true; rm -rf *", .want = bad },
     .{ .cmd = "[ -d sub ] && cd sub; rm -rf ./*", .want = bad },
     .{ .cmd = "cd sub & rm -rf *", .want = bad },
@@ -1379,7 +1452,7 @@ const table = [_]Row{
     .{ .cmd = "[ -d build ] && cd build && make", .want = ok },
     .{ .cmd = "cd sub && make", .want = ok },
     .{ .cmd = "cd sub; rm -rf build/", .want = ok },
-    // C18: git clean reads its options in order
+    // git clean reads its options in order
     .{ .cmd = "git clean -f -eignored", .want = bad },
     .{ .cmd = "git clean -fd -en", .want = bad },
     .{ .cmd = "git clean -fd -e -n", .want = bad },
@@ -1391,7 +1464,7 @@ const table = [_]Row{
     .{ .cmd = "git clean -fdn", .want = ok },
     .{ .cmd = "git clean -n -e node_modules", .want = ok },
     .{ .cmd = "git clean -n --exclude=x", .want = ok },
-    // C19: options after the first operand, and install -d
+    // options after the first operand, and install -d
     .{ .cmd = "install -d /tmp/evil localdir", .want = bad },
     .{ .cmd = "rsync -a src/ /tmp/evil --exclude nope", .want = bad },
     .{ .cmd = "cp a /tmp/evil -S .bak", .want = bad },
@@ -1402,7 +1475,7 @@ const table = [_]Row{
     .{ .cmd = "install -m 755 a bin/a", .want = ok },
     .{ .cmd = "cp /usr/share/dict/words .", .want = ok },
     .{ .cmd = "install -d build out", .want = ok },
-    // C20: a splice inside a two-byte operator is unreadable
+    // a splice inside a two-byte operator is unreadable
     .{ .cmd = "false &\\\n& cd sub; touch ../x", .want = bad },
     .{ .cmd = "cat <\\\n<EOF\n'\nEOF\nrm -rf / #'", .want = bad },
     .{ .cmd = "a |\\\n| b", .want = bad },
@@ -1410,7 +1483,7 @@ const table = [_]Row{
     .{ .cmd = "cat <<\\\n-EOF\nx\nEOF", .want = bad },
     .{ .cmd = "make &&\\\nmake test", .want = ok },
     .{ .cmd = "zig build \\\n  test", .want = ok },
-    // C21: heredoc delimiters are plain words
+    // heredoc delimiters are plain words
     .{ .cmd = "cat <<$'EOF'\nEOF\nrm -rf /\n$EOF", .want = bad },
     .{ .cmd = "cat <<\"\\\\\"\n\\\\\nrm -rf /\n\\\\\\\\", .want = bad },
     .{ .cmd = "cat <<EOF\nE\\\nOF\nrm -rf /\nEOF", .want = bad },
@@ -1420,7 +1493,7 @@ const table = [_]Row{
     .{ .cmd = "cat <<\"EOF\" > f\nx\nEOF", .want = ok },
     .{ .cmd = "cat <<-EOF > f\n\tx\n\tEOF", .want = ok },
     .{ .cmd = "cat << EOF > f\nx\nEOF", .want = ok },
-    // C22: the command word is judged in lower case
+    // the command word is judged in lower case
     .{ .cmd = "GIT reset --hard", .want = bad },
     .{ .cmd = "RM -rf ../x", .want = bad },
     .{ .cmd = "SUDO ls", .want = bad },
@@ -1431,7 +1504,7 @@ const table = [_]Row{
     .{ .cmd = "/BIN/Rm -rf /", .want = bad },
     .{ .cmd = "find . -exec RM {} \\;", .want = bad },
     .{ .cmd = "LS", .want = ok },
-    // C23: a long option may be abbreviated to any prefix
+    // a long option may be abbreviated to any prefix
     .{ .cmd = "git reset --ha", .want = bad },
     .{ .cmd = "git push --de origin x", .want = bad },
     .{ .cmd = "git push --mi", .want = bad },
@@ -1452,4 +1525,63 @@ const table = [_]Row{
     .{ .cmd = "git reset --hard", .want = bad },
     .{ .cmd = "bash -lc 'zig build test'", .want = bad },
     .{ .cmd = "rm *", .want = bad },
+    // `command -v` and `command -V` only look a command up
+    .{ .cmd = "command -v bash", .want = ok },
+    .{ .cmd = "command -v sudo >/dev/null 2>&1", .want = ok },
+    .{ .cmd = "command -V bash", .want = ok },
+    .{ .cmd = "if command -v bash >/dev/null 2>&1; then echo ok; fi", .want = ok },
+    .{ .cmd = "command rm -rf /", .want = bad },
+    .{ .cmd = "command -p sudo ls", .want = bad },
+    .{ .cmd = "command -v x > /etc/hosts", .want = bad },
+    // a shell asked only for its version or help
+    .{ .cmd = "bash --version", .want = ok },
+    .{ .cmd = "zsh --version", .want = ok },
+    .{ .cmd = "bash --help", .want = ok },
+    .{ .cmd = "cat x | bash --norc", .want = bad },
+    .{ .cmd = "bash --version -c 'rm -rf /'", .want = bad },
+    .{ .cmd = "cat x | bash", .want = bad },
+    // a dot-led glob is flagged only when it could expand to .git
+    .{ .cmd = "rm -f .coverage.*", .want = ok },
+    .{ .cmd = "rm -f .env*", .want = ok },
+    .{ .cmd = "rm -f .*.swp", .want = ok },
+    .{ .cmd = "rm -rf .g*", .want = bad },
+    .{ .cmd = "rm -rf .GI?", .want = bad },
+    .{ .cmd = "rm -rf .*", .want = bad },
+    .{ .cmd = "rm -rf .[g]it", .want = bad },
+    .{ .cmd = "rm -rf .gi*", .want = bad },
+    // ln with one operand links it by its basename in the cwd
+    .{ .cmd = "ln -s /usr/local/bin/zig", .want = ok },
+    .{ .cmd = "ln -s ../shared/config.toml", .want = ok },
+    .{ .cmd = "ln -s /elsewhere/.git", .want = bad },
+    .{ .cmd = "ln -s /elsewhere/.git/", .want = bad },
+    .{ .cmd = "cd /tmp; ln -s /usr/local/bin/zig", .want = bad },
+    .{ .cmd = "ln -s a /tmp/b", .want = bad },
+    // an rsync destination that is a remote host is outside
+    .{ .cmd = "rsync -avz --delete dist/ user@host:/var/www/", .want = bad },
+    .{ .cmd = "rsync -a dist/ host:", .want = bad },
+    .{ .cmd = "rsync -a --delete ./ deploy@server.example.com:app/", .want = bad },
+    .{ .cmd = "rsync -a dist/ rsync://host/module/", .want = bad },
+    .{ .cmd = "rsync -a host:/var/backup/ ./backup/", .want = ok },
+    .{ .cmd = "rsync -a src/ dst/ --exclude .git", .want = ok },
+    // a cd joined by && keeps its depth for the rest of the && list
+    .{ .cmd = "mkdir -p build && cd build && rm -rf *", .want = ok },
+    .{ .cmd = "make && cd dist && cp app ../bin/", .want = ok },
+    .{ .cmd = "true && cd sub && touch ../x", .want = ok },
+    .{ .cmd = "npm run build && cd dist && ls", .want = ok },
+    .{ .cmd = "false && cd sub; touch ../x", .want = bad },
+    .{ .cmd = "[ -d sub ] && cd sub; rm -rf ./*", .want = bad },
+    .{ .cmd = "a && cd sub && b || rm -rf *", .want = bad },
+    .{ .cmd = "a && cd sub && b & rm -rf *", .want = bad },
+    .{ .cmd = "a && cd sub && b\nrm -rf *", .want = bad },
+    .{ .cmd = "cd src | true; rm -rf *", .want = bad },
+    .{ .cmd = "cd sub || true; rm -rf *", .want = bad },
+    .{ .cmd = "cd sub &>/dev/null && rm -rf *", .want = bad },
+    .{ .cmd = "a && cd sub && cd .. && rm -rf *", .want = bad },
+    // install --strip takes no argument; --strip-program does
+    .{ .cmd = "install --strip -d /tmp/evil local", .want = bad },
+    .{ .cmd = "install --strip --directory /tmp/evil local", .want = bad },
+    .{ .cmd = "install --strip-program x a bin/a", .want = ok },
+    // a command word with a variable or a pattern is unreadable before a wrapper is read
+    .{ .cmd = "$DIR/env ls", .want = bad },
+    .{ .cmd = "/bin/*/env ls", .want = bad },
 };

@@ -61,7 +61,8 @@ the first two): `$(`, a backtick, an unquoted `(` or `)` (subshells,
 `<(...)`), `$'...'` (ANSI-C quoting hides a `\'` from the scan), an
 unbalanced quote, a NUL byte, a command word that contains `$`, a command
 word that contains `*`, `?`, `[` or `{` (`/bin/r?`, `r[m]`, `{rm,-rf,/}`; the
-test commands `[` and `[[` are exempt), a `function` definition, and the
+test commands `[` and `[[` are exempt; this is checked before a wrapper is
+read, so `$DIR/env ls` and `/bin/*/env ls` are unreadable too), a `function` definition, and the
 commands `eval`, `source`, `.`, `trap`, `setsid`, `coproc`, `busybox`,
 `flock`, `watch`, `chrt` and `taskset` (each runs a command or a string this
 parser does not follow).
@@ -69,7 +70,10 @@ parser does not follow).
 Control-flow words (`do`, `then`, `else`, `if`, `while`, `{`, `!`), leading
 `VAR=value` assignments and the wrappers `env`, `command`, `nohup`, `exec`,
 `builtin`, `nice`, `timeout`, `stdbuf`, `time` and `ionice` are skipped to
-find the command that runs. A wrapper's options are skipped with their
+find the command that runs. `command -v NAME` and `command -V NAME` only look
+NAME up: the piece is safe apart from its redirects (`command -v sudo
+>/dev/null` is safe; `command -v x > /etc/hosts`, `command rm -rf /` and
+`command -p sudo ls` are not). A wrapper's options are skipped with their
 arguments (`timeout -s KILL 5`, `env -u X`, `nice -n 10`, `time -f %e`,
 `stdbuf -o L`, `ionice -c 3`, `exec -a name`); `env -S` and `env -C` hide
 the command or change the directory, so they are unreadable.
@@ -102,14 +106,22 @@ relative path outside, and so does a `cd` into a `.git` path (`cd .git &&
 touch config`). A `cd` that may not have happened never deepens the tracked
 directory (the shallower of before and after is kept, so the root and
 bare-glob `rm` checks still apply) and any later `..` is outside: a `cd` next
-to a `||`, a `cd` after a `&&` (`false && cd sub`), a `cd` in a pipeline
+to a `||`, a `cd` after a `&&` once the `&&` list ends (`false && cd sub;
+...`, below), a `cd` in a pipeline
 (`cd src | true`), a backgrounded `cd` (`cd sub &`) and a `cd` in a piece with
 `&>` (dash reads it as `&` and `>`; each runs in a subshell or conditionally).
 `cd sub && ...` is not uncertain: what follows runs only if the `cd` worked.
+That holds for a `cd` that follows a `&&` as well (`make && cd dist && cp app
+../bin/`): the pieces joined to it by `&&` (or a `|` inside that list) keep the
+deeper depth, and the uncertainty and the shallower depth apply only from the
+next `;`, newline, `||` or `&` (`false && cd sub; touch ../x`, `a && cd sub &&
+b || rm -rf *`).
 A path with a `.git` component, in
-any letter case, or a dot-led or brace-led glob that could expand to it
-(`.g*`, `.gi?`, `.[g]it`, `{.git,x}`), is treated like an outside path for
-writes and deletes. A write or delete operand that holds `{` and `..`
+any letter case, or a brace-led glob, or a dot-led glob that could expand to
+`.git` (`.g*`, `.gi?`, `.[g]it`, `.*`, `{.git,x}`), is treated like an outside
+path for writes and deletes. A dot-led glob is matched against `.git` (`*`, `?`
+and a `[...]` class standing for any characters, case ignored): `.env*`,
+`.coverage.*` and `.*.swp` cannot match it and are fine. A write or delete operand that holds `{` and `..`
 (`a{/../..,}`) is outside: a brace expansion can spell a climb.
 
 ## Destructive
@@ -125,14 +137,21 @@ A piece is destructive when any of these holds.
   the last operand) outside or in `.git`; reading from outside is fine. Their
   options are read in order, so an option's argument (`-S .bak`, `-m 755`,
   `--exclude PAT`; short options `tS` for cp/ln, `tSmogBf` for install,
-  `eBMTf@` for rsync, and a known list of rsync long ones) is not an operand.
+  `eBMTf@` for rsync, and a known list of rsync long ones) is not an operand;
+  install's `--strip` takes none, only `--strip-program` does.
   When an option follows the first operand (GNU permutation, rsync's trailing
   options), or the command is `install -d`/`--directory`, every operand is a
   possible target and each is judged. `mv`
   also judges its target directory. A target directory is `-tDIR`, `t` at the
   end of a short cluster (`-rt DIR`, `-st DIR`), `--target-directory=DIR` or
   `--target-directory DIR` (abbreviations too); words after `--` are operands,
-  never options. rsync's `-t` is `--times` and names nothing.
+  never options. rsync's `-t` is `--times` and names nothing. `ln` with one
+  operand (`ln -s TARGET`) creates the link as the basename of TARGET in the
+  cwd, so that basename (trailing slashes dropped) is the destination:
+  `ln -s /usr/local/bin/zig` is fine, `ln -s /elsewhere/.git` is not, and a
+  TARGET with a `$` is outside. An rsync destination on another host (`host:path`,
+  `user@host:path`, `host:`, a `:` before the first `/`, or `rsync://`) is
+  outside; as a source it is fine.
 - **`rm` aimed at the workspace.** The workspace root itself (`.`, `./`,
   `sub/..`), a bare glob in it (`*`, `./*`, `.*`, `?`, `[a-z]*`, `./?`: a
   name made only of `*`, `?`, `.` and `[...]` classes, no other character),
@@ -172,7 +191,8 @@ A piece is destructive when any of these holds.
   cluster skip the next word (`-o pipefail`, `-O extglob`); `--rcfile` and
   `--init-file` skip the next word; `--login`, `--noprofile`, `--norc`,
   `--posix`, `--restricted`, `--verbose` and a few more take none; `--` ends
-  the options. Any other option is one this scan does not understand and is
+  the options. A shell whose only argument is `--version` or `--help` prints
+  and exits, and is safe. Any other option is one this scan does not understand and is
   destructive. `bash script.sh`, `bash -x script.sh` and `bash -o pipefail
   script.sh` are the shell forms left alone: the script is a file the
   operator can read, and refusing it would ask on every test run.
@@ -206,8 +226,8 @@ Not caught, by choice or for lack of a parser:
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
 - `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked: only a
-  `cd` after a `&&`, next to a `||`, in a pipeline, before a `&` or in a piece
-  with `&>` is uncertain. A `cd` that fails under `;` (not `||`) is not
+  `cd` after a `&&` (from the next `;`, newline, `||` or `&`), next to a `||`,
+  in a pipeline, before a `&` or in a piece with `&>` is uncertain. A `cd` that fails under `;` (not `||`) is not
   modelled either: `cd missing; rm -rf ../x`.
 - Parse differentials a crafted line can reach, left alone: `$'...'` heredoc
   nuance beyond the delimiter rule (it is unreadable anyway); a quoted
@@ -215,6 +235,21 @@ Not caught, by choice or for lack of a parser:
   ...` without `in`; bash arithmetic and subscript evaluation (`let`,
   `[[ ... -eq ]]`, `declare`, `read`, `$[...]`); `bash /dev/stdin`; `cd` inside
   loops and `if` conditions, and `pushd +N`.
+- A carriage return before a `#` (`a\r# b`) is read as a space and then a
+  comment; a shell that does not treat `\r` as blank reads it differently.
+- A repeated `git -C` (`git -C a -C b ...`) is judged option by option; the
+  directories are not composed.
+- Writers on a device path other than `/dev/null`, `/dev/stdout` and
+  `/dev/stderr` (`/dev/tty`, `/dev/fd/N`) are outside and ask.
+- `scp`, `tar -C` and `tar -x` are not modelled.
+- `time -o FILE` and `sort -o FILE` outputs are not judged as writes.
+- A repeated `cp -t` and `--suffix` are read once.
+- `git restore --no-staged` (a later `--no-staged` undoing `--staged`) is not
+  read: it is judged as `--staged`.
+- `rsync` with an outside source and trailing options asks: every operand is a
+  possible target then, so `rsync -a host:/x ./b --exclude y` is a false
+  positive.
+- `source .venv/bin/activate` asks: `source` is unreadable by design.
 - Paths and commands not modelled: whole-tree pathspecs beyond the literal
   list (`./.`, `.//`, `..` from a subdirectory); POSIX classes in `rm` globs
   (`[[:alnum:]]*`); `a{,/.git}` (a brace into `.git`); `rm -rf */*`; `git rm

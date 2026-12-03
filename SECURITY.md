@@ -14,8 +14,9 @@ expected behavior, and impact. No response-time commitment is offered yet.
 
 ## Trust limits
 
-- Mission mode allows shell and web tools by default. Bash runs as your user
-  with workspace cwd; it is not sandboxed. Fetched text can influence commands.
+- Mission mode allows shell and web tools by default; a destructive bash
+  command (docs/specs/command-risk.md) asks for approval first. Bash runs as
+  your user with workspace cwd; it is not sandboxed. Fetched text can influence commands.
 - A same-user shell can read credentials from disk and write
   `<planning>/control.jsonl`, including completion approvals. Environment
   filtering reduces accidental disclosure; it does not isolate credentials or
