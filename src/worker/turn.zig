@@ -746,6 +746,8 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // std.json parses any depth but cannot write past 256 levels
                 // back out; the reply is spliced into the transcript and into
                 // tool requests below. Refuse it as a failed provider call.
+                // A backstop: the bus's parseMessage refuses deep frames
+                // first, so this is unreachable through it.
                 if (nesting.valueDepthExceeds(msg, nesting.max_nesting)) return error.Failed;
                 const stop_reason = strField(msg.object, "stop_reason") orelse "end_turn";
 
@@ -1233,7 +1235,8 @@ fn controlTarget(arena: std.mem.Allocator, request_json: []const u8) ?[]const u8
 
 /// `jsonx.rawJson` for values taken from a provider reply that `.ok` already
 /// refused when nested past the limit, so the too-deep arm cannot be reached
-/// here. No better error exists in these callers' sets; OutOfMemory stops the
+/// here (and the bus's parseMessage refuses deep frames before that check is
+/// even reached, so the `.ok` check is itself a backstop). No better error exists in these callers' sets; OutOfMemory stops the
 /// turn rather than writing the value.
 fn rawJson(arena: std.mem.Allocator, v: json.Value) error{OutOfMemory}![]u8 {
     return jsonx.rawJson(arena, v) catch |err| switch (err) {

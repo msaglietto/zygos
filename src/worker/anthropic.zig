@@ -30,6 +30,9 @@ const BlockAcc = union(enum) {
         name: []const u8, // owned
         input: std.ArrayList(u8),
         has_input_deltas: bool = false,
+        /// The start event's input nested past the depth limit; input deltas,
+        /// being a whole replacement, supersede it.
+        start_too_deep: bool = false,
     },
 };
 
@@ -155,14 +158,21 @@ pub const Assembler = struct {
                     errdefer input.deinit(self.gpa);
                     // Compatible endpoints can supply complete input in the
                     // start event. An empty object remains a delta placeholder.
+                    // Input nested past the depth limit cannot be written back
+                    // out: the block is still recorded (indexes stay aligned)
+                    // and flagged not_json, as a streamed deep call is.
+                    var too_deep = false;
                     if (cb.get("input")) |value| {
-                        if (value == .object and value.object.count() > 0)
-                            try input.appendSlice(self.gpa, core.rawJson(arena.allocator(), value) catch |err| switch (err) {
+                        if (value == .object and value.object.count() > 0) {
+                            if (core.rawJson(arena.allocator(), value)) |raw|
+                                try input.appendSlice(self.gpa, raw)
+                            else |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
-                                error.NestingTooDeep => return error.MalformedEvent,
-                            });
+                                error.NestingTooDeep => too_deep = true,
+                            }
+                        }
                     }
-                    try self.blocks.append(self.gpa, .{ .tool_use = .{ .id = id, .name = name, .input = input } });
+                    try self.blocks.append(self.gpa, .{ .tool_use = .{ .id = id, .name = name, .input = input, .start_too_deep = too_deep } });
                     self.tapEmit(.tool_name, name);
                 } else {
                     // Unknown block kind: keep indexes aligned with a text acc.
@@ -267,7 +277,9 @@ pub const Assembler = struct {
                 .tool_use => |*tu| if (keep_tools) {
                     canonicalizeDuplicateKeys(self.gpa, &tu.input);
                     // Empty input renders as {}.
-                    const bad: ?core.InvalidArgs = if (tu.input.items.len == 0) null else try core.classifyArgs(self.gpa, tu.input.items);
+                    const bad: ?core.InvalidArgs = if (tu.start_too_deep and !tu.has_input_deltas)
+                        .not_json
+                    else if (tu.input.items.len == 0) null else try core.classifyArgs(self.gpa, tu.input.items);
                     if (bad != null) std.log.scoped(.anthropic_assembler).warn("invalid tool input; answered with an error, not dispatched", .{});
                     out[i] = .{ .tool_use = .{
                         .id = tu.id,
@@ -517,7 +529,7 @@ test "valid non-object tool input is flagged invalid, not dispatched" {
     }
 }
 
-test "a tool_use start event nested past the depth limit is a malformed event, not a crash" {
+test "a tool_use start event nested past the depth limit is an invalid call, not a dropped block" {
     var a = Assembler.init(testing.allocator);
     defer a.deinit();
     _ = try a.onEvent("message_start", start_ev);
@@ -527,7 +539,25 @@ test "a tool_use start event nested past the depth limit is a malformed event, n
         \\{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"t1","name":"bash","input":{{"k":{s}}}}}}}
     , .{deep});
     defer testing.allocator.free(ev);
-    try testing.expectError(error.MalformedEvent, a.onEvent("content_block_start", ev));
+    _ = try a.onEvent("content_block_start", ev);
+    _ = try a.onEvent("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"after"}}
+    );
+    _ = try a.onEvent("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}");
+    _ = try a.onEvent("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}");
+    _ = try a.onEvent("message_stop", "{\"type\":\"message_stop\"}");
+    const msg = try a.message();
+    try testing.expectEqual(@as(usize, 2), msg.content.len);
+    try testing.expectEqualStrings("t1", msg.content[0].tool_use.id);
+    try testing.expectEqualStrings("bash", msg.content[0].tool_use.name);
+    try testing.expectEqual(core.InvalidArgs.not_json, msg.content[0].tool_use.invalid.?);
+    try testing.expectEqualStrings("{}", msg.content[0].tool_use.input_json);
+    try testing.expectEqualStrings("after", msg.content[1].text);
+    try testing.expectEqual(@as(usize, 0), msg.dropped_tool_calls);
 }
 
 test "streamed tool input nested past the depth limit with a repeated key is flagged invalid" {
