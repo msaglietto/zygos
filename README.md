@@ -5,7 +5,7 @@ A local agent harness in one Zig binary. You give it a brief. Four roles — pro
 Workers, models, policy, and tools all sit on one message bus. The same bus speaks the [iii](https://iii.dev) wire protocol, so an existing iii SDK can register functions on a Zygos kernel.
 
 > [!WARNING]
-> Zygos is experimental software for a trusted local operator. A mission runs bash as your OS user, with the workspace as its working directory, an environment allowlist, and a two-minute process-group deadline. Default policy allows bash, web search, and web fetch. Text the executor fetches can ask for a shell command, and the process will run it. The executor can also append an approval to the mission control file. Read [SECURITY.md](SECURITY.md) and [permissions](documentation/permissions.md) before you point a run at a real workspace or a real key.
+> Zygos is experimental software for a trusted local operator. A mission runs bash as your OS user, with the workspace as its working directory, an environment allowlist, and a two-minute process-group deadline. Default policy allows bash (a destructive command asks first), web search, and web fetch. Text the executor fetches can ask for a shell command, and the process will run it. The executor can also append an approval to the mission control file. Read [SECURITY.md](SECURITY.md) and [permissions](documentation/permissions.md) before you point a run at a real workspace or a real key.
 
 ## What you get
 

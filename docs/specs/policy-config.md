@@ -212,7 +212,10 @@ Known limits, out of scope here:
 - In console mode, policy asks and the completion gate read the same stdin
   lines. A configured `ask` changes how many answers a run needs; a script
   that pipes a fixed number of `y` lines (as `test/e2e/m45/run.sh` does) must
-  account for it. Absent `.policy` is unaffected.
+  account for it. Since 8.0.0 this includes an absent `.policy`: the seed asks
+  before a destructive bash command, and that ask reads the next stdin line
+  ahead of the completion gate, so a piped `y` meant for the gate can approve
+  the command instead.
 - Each headless `ask` costs `ZYGOS_APPROVAL_TIMEOUT_MS` of wall clock and
   one tool step before the denial. A step that keeps asking spends its
   `role_max_steps` and the mission timeout.
@@ -322,8 +325,9 @@ contract depended on it. That is a minor bump, not a major one.
 Config module (`src/worker/policy_config.zig`, pure, `std.testing.allocator`):
 
 1. `absent policy yields today's seed`: no `.policy` key ⇒ resolve returns
-   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow;
-   no step), equal to what the CLI seeds on `master`.
+   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow
+   except the leading destructive-bash ask; no step), equal to what the CLI
+   seeds on `master`.
 2. `present policy replaces the seed in file order`
 3. `step pattern round-trips into Rule.step and absent step is null`
 4. `other top-level keys are ignored by the policy parser`
@@ -393,8 +397,8 @@ End to end (not `zig build test`):
 - Forwarding the step or matched rule to the approval prompt (see the `ask`
   known limits).
 - Policy for `zygos task` (the ADR-001 allowlist stays fixed).
-- Changing the seed beyond the one destructive-bash ask (10b, pending
-  GOAL.md ratification). The rest of the absent-config default stays the
+- Changing the seed beyond the one destructive-bash ask (10b, ratified
+  2026-11-30, shipped in 8.0.0). The rest of the absent-config default stays the
   allow list; changing it is the maintainer decision recorded in
   `documentation/permissions.md`.
 - Per-occurrence rules for repeated step ids: a `step` pattern matches the
