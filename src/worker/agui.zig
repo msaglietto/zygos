@@ -615,7 +615,9 @@ fn baseSpan(s: []const u8, p: usize) ?Span {
 /// The value of a quoted JSON pair `"name":"value"` (or `\"name\":\"value\"`
 /// in a payload serialized once) when a quote opens at `i`, the name looks
 /// secret, and the base rules do not already cover it. The name may spell
-/// bytes as `\uXXXX`, and a line break may sit before the colon or after it.
+/// bytes as `\uXXXX`, and a line break may sit before the colon or after it,
+/// but only where the key opens a JSON entry and the value ends one. The
+/// value closes at the first quote with an even backslash run before it.
 /// It reaches only what the base rules leave alone: any base match inside
 /// the pair that is not within the value makes this return null.
 fn jsonField(s: []const u8, i: usize) ?Span {
@@ -623,12 +625,12 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     if (!escaped and s[i] != '"') return null;
     const quote: []const u8 = if (escaped) "\\\"" else "\"";
 
-    // The key, entered once at its opening quote.
+    // The key, entered once at its opening quote. A full buffer is checked
+    // and cut back to the tail that a word spanning the cut would need.
     var name_buf: [256]u8 = undefined;
     var n: usize = 0;
-    var overflow = false;
-    const key_start = i + quote.len;
-    var k = key_start;
+    var secret = false;
+    var k = i + quote.len;
     while (!std.mem.startsWith(u8, s[k..], quote)) {
         var ch: u8 = undefined;
         var width: usize = 1;
@@ -639,16 +641,17 @@ fn jsonField(s: []const u8, i: usize) ?Span {
             ch = e.ch;
             width = e.width;
         } else return null;
-        if (n < name_buf.len) {
-            name_buf[n] = ch;
-            n += 1;
-        } else overflow = true;
+        if (n == name_buf.len) {
+            secret = secret or isSecretName(name_buf[0..n]);
+            const keep = longest_secret_name - 1;
+            std.mem.copyForwards(u8, name_buf[0..keep], name_buf[n - keep .. n]);
+            n = keep;
+        }
+        name_buf[n] = ch;
+        n += 1;
         k += width;
     }
-    const name = if (overflow) s[key_start..k] else name_buf[0..n];
-    for (secret_names) |kw| {
-        if (std.ascii.indexOfIgnoreCase(name, kw) != null) break;
-    } else return null;
+    if (!secret and !isSecretName(name_buf[0..n])) return null;
 
     var crossed = false;
     var j = skipJsonSpace(s, k + quote.len, escaped, &crossed);
@@ -656,24 +659,93 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     j = skipJsonSpace(s, j + 1, escaped, &crossed);
     if (!std.mem.startsWith(u8, s[j..], quote)) return null;
     const start = j + quote.len;
-    const end = closingQuote(s, start, quote) orelse return null;
+    const end = jsonClose(s, start, escaped) orelse return null;
     const all_digits = for (s[start..end]) |c| {
         if (!std.ascii.isDigit(c)) break false;
     } else true;
     if (end - start < 8 or all_digits) return null;
 
-    // After a line break, a quoted string followed by a colon is the next key.
     if (crossed) {
+        // After a line break, a quoted string followed by a colon is the next key.
         var ignored = false;
         const after = skipJsonSpace(s, end + quote.len, escaped, &ignored);
         if (after < s.len and s[after] == ':') return null;
+        // And prose that merely quotes a word is not a pair: the key must
+        // open an entry and the value must end one.
+        if (!opensEntry(s, i, escaped) or !closesEntry(s, end + quote.len, escaped)) return null;
     }
 
-    for (s[i + 1 .. end], i + 1..) |_, p| {
-        const base = baseSpan(s, p) orelse continue;
+    // Walk the base rules the way `redact` does: a match inside the pair
+    // must lie within the value, and its end is where the walk goes on.
+    var p = i + 1;
+    while (p < end) {
+        const base = baseSpan(s, p) orelse {
+            p += 1;
+            continue;
+        };
         if (base.start < start or base.end > end) return null;
+        p = @max(base.end, p + 1);
     }
     return .{ .start = start, .end = end };
+}
+
+const longest_secret_name = blk: {
+    var longest: usize = 0;
+    for (secret_names) |kw| longest = @max(longest, kw.len);
+    break :blk longest;
+};
+
+fn isSecretName(name: []const u8) bool {
+    for (secret_names) |kw| {
+        if (std.ascii.indexOfIgnoreCase(name, kw) != null) return true;
+    }
+    return false;
+}
+
+/// Where the value that opens at `start` ends: the first quote with an even
+/// run of backslashes before it (at the level of a payload serialized once,
+/// where `\"` closes and a backslash takes two bytes more, a run of 1 mod 4).
+/// The returned index is where the closing quote starts. A string holds no
+/// raw line break, so one ends the search.
+fn jsonClose(s: []const u8, start: usize, escaped: bool) ?usize {
+    var run: usize = 0;
+    for (s[start..], start..) |c, k| {
+        switch (c) {
+            '\\' => run += 1,
+            '\n', '\r' => return null,
+            '"' => {
+                if (escaped) {
+                    if (run % 4 == 1) return k - 1;
+                } else if (run % 2 == 0) return k;
+                run = 0;
+            },
+            else => run = 0,
+        }
+    }
+    return null;
+}
+
+/// The key quote at `i` follows `{`, `,` or `[` (JSON whitespace and line
+/// break escapes between), or starts the input.
+fn opensEntry(s: []const u8, i: usize, escaped: bool) bool {
+    var p = i;
+    while (p > 0) {
+        if (std.mem.indexOfScalar(u8, " \t\r\n", s[p - 1]) != null) {
+            p -= 1;
+        } else if (escaped and p >= 2 and s[p - 2] == '\\' and std.mem.indexOfScalar(u8, "nrt", s[p - 1]) != null) {
+            p -= 2;
+        } else break;
+    }
+    return p == 0 or std.mem.indexOfScalar(u8, "{,[", s[p - 1]) != null;
+}
+
+/// What follows a value, after spaces and tabs, is `,` `}` `]`, a line
+/// break, or the end of the input.
+fn closesEntry(s: []const u8, from: usize, escaped: bool) bool {
+    const k = skipSpaces(s, from);
+    if (k >= s.len) return true;
+    if (std.mem.indexOfScalar(u8, ",}]\r\n", s[k]) != null) return true;
+    return escaped and k + 1 < s.len and s[k] == '\\' and std.mem.indexOfScalar(u8, "nr", s[k + 1]) != null;
 }
 
 const key_prefixes = [_][]const u8{ "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-" };
@@ -1276,6 +1348,58 @@ const redact_rows = [_]RedactRow{
         .base = "{\"password\"\n\n   :\n\n\t\"hunter2hunter2\"}",
         .want = "{\"password\"\n\n   :\n\n\t\"[REDACTED]\"}",
     },
+    .{ // the value ends at the quote after an escaped backslash
+        .in = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
+        .base = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
+        .want = "{\"key_path\":\n\"[REDACTED]\",\"status\":\"ready\"}",
+    },
+    .{ // the same inside a serialized payload, where a backslash takes four
+        .in =
+        \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+        ,
+        .base =
+        \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+        ,
+        .want =
+        \\{"output":"{\"key_path\":\n\"[REDACTED]\",\"s\":1}"}
+        ,
+    },
+    // Prose around a line break is not a JSON pair.
+    .{
+        .in = "The field is called \"password\":\n\"Use the reset link\" is the hint shown below it.",
+        .base = "The field is called \"password\":\n\"Use the reset link\" is the hint shown below it.",
+    },
+    .{
+        .in = "field \"password\":\n\"expected a string of at least 8 chars\"",
+        .base = "field \"password\":\n\"expected a string of at least 8 chars\"",
+    },
+    .{
+        .in = "see \"password\":\n\"hunter2hunter2\" for details",
+        .base = "see \"password\":\n\"hunter2hunter2\" for details",
+    },
+    .{
+        .in = "{\"password\":\n\"hunter2hunter2\" trailing words}",
+        .base = "{\"password\":\n\"hunter2hunter2\" trailing words}",
+    },
+    .{ // a string value never holds a raw line break
+        .in = "{\"password\":\n\"abc\ndefghijkl\",\n\"x\":1}",
+        .base = "{\"password\":\n\"abc\ndefghijkl\",\n\"x\":1}",
+    },
+    .{
+        .in = "[\"a\",\n\"password\":\n\"hunter2hunter2\"]",
+        .base = "[\"a\",\n\"password\":\n\"hunter2hunter2\"]",
+        .want = "[\"a\",\n\"password\":\n\"[REDACTED]\"]",
+    },
+    .{
+        .in = "x,\n\"password\":\n\"hunter2hunter2\"",
+        .base = "x,\n\"password\":\n\"hunter2hunter2\"",
+        .want = "x,\n\"password\":\n\"[REDACTED]\"",
+    },
+    .{ // an escaped key longer than the name buffer keeps its decoded prefix
+        .in = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
+        .base = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
+        .want = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"[REDACTED]\"}",
+    },
 };
 
 test "redact: output equals the 42a0b52 output except for quoted JSON keys with escapes or line breaks" {
@@ -1296,6 +1420,11 @@ test "redact: a secret name longer than any name buffer is still redacted" {
         "{\"" ++ "\\u0061" ** 300 ++ "_token\" :\n\"[REDACTED]\"}",
         "{\"" ++ "\\u0061" ** 300 ++ "_token\" :\n\"abcdefgh12345678\"}",
     );
+    // The secret word is spelled with an escape after the buffer filled.
+    try expectRedacted(
+        "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"[REDACTED]\"}",
+        "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"abcdefgh12345678\"}",
+    );
 }
 
 test "redact: hostile runs finish in linear time" {
@@ -1313,6 +1442,11 @@ test "redact: hostile runs finish in linear time" {
         "\"password\":\"" ** (n / 12),
         "\"a\" : " ** (n / 6),
         " \n" ** (n / 2),
+        // A secret key whose value is a run of base-rule starts: each one
+        // scans to the closing quote.
+        "\"password\":\"" ++ "token:" ** (n / 6) ++ "\"",
+        "\"password\":\n\"" ++ "token:" ** (n / 6) ++ "\"",
+        "{\\\"password\\\":\\n\\\"" ++ "token:" ** (n / 6) ++ "\\\"}",
     };
     for (runs) |input| {
         const start = testClockMs();

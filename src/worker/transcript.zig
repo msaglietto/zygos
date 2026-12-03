@@ -432,7 +432,7 @@ fn fileSize(path: []const u8) usize {
 /// output. A symlink at the path is not followed, a FIFO or other non-regular
 /// file is not opened for writing (NONBLOCK keeps that open from hanging; a
 /// regular file ignores the flag), and an older file with a wider mode is
-/// tightened to 0600 or, if that fails, left unwritten.
+/// narrowed to its owner bits (at most 0600) or, if that fails, left unwritten.
 fn appendLine(path: []const u8, line: []const u8) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return;
@@ -441,7 +441,9 @@ fn appendLine(path: []const u8, line: []const u8) void {
     defer _ = c.close(fd);
     const mode = fdstat.modeOfFd(fd) orelse return;
     if (!fdstat.isRegular(mode)) return;
-    if ((mode & 0o777) != 0o600 and c.fchmod(fd, 0o600) != 0) return;
+    // Only narrow: a mode with bits beyond owner read/write keeps what the
+    // owner had, so a 0200 file does not gain read.
+    if (mode & 0o777 & ~@as(u32, 0o600) != 0 and c.fchmod(fd, @intCast(mode & 0o600)) != 0) return;
     var rest = line;
     while (rest.len > 0) {
         const n = c.write(fd, rest.ptr, rest.len);
@@ -815,8 +817,8 @@ test "writer: a FIFO at the transcript path is refused without blocking and gets
     const lone = try pathFor(arena, dir, "lone");
     makeDir(lone);
     try testing.expectEqual(@as(c_int, 0), mkfifo(try arena.dupeZ(u8, lone), 0o600));
-    var w: Writer = .{ .path = lone };
-    try w.note(arena, 1, "planted");
+    var probe: FifoProbe = .{ .kind = .note, .path = lone };
+    try testing.expect(try probe.finishes(try arena.dupeZ(u8, lone)));
 
     // A reader present: the open would succeed, so only the type check keeps
     // the bytes out of the pipe.
@@ -833,15 +835,17 @@ test "writer: a FIFO at the transcript path is refused without blocking and gets
 }
 
 /// One call on a thread, so that a call that blocks on a FIFO fails the test
-/// instead of hanging the run: if it is still stuck after a second, a
-/// nonblocking write open of the FIFO gives it a writer, which wakes it.
+/// instead of hanging the run: if it is still stuck after a second, opening
+/// the other end of the FIFO wakes it (a reader for a blocked write open, a
+/// writer for a blocked read open) and the test fails.
 const FifoProbe = struct {
-    kind: enum { is_directory, read_refused },
+    kind: enum { is_directory, read_refused, note },
     path: []const u8,
     dir: []const u8 = "",
     id: []const u8 = "",
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     refused: bool = false,
+    read_err: ?ReadError = null,
 
     fn run(self: *FifoProbe) void {
         switch (self.kind) {
@@ -849,7 +853,17 @@ const FifoProbe = struct {
             .read_refused => {
                 if (read(testing.allocator, self.dir, self.id)) |text| {
                     testing.allocator.free(text);
-                } else |_| self.refused = true;
+                } else |err| {
+                    self.refused = true;
+                    self.read_err = err;
+                }
+            },
+            .note => {
+                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena_state.deinit();
+                var w: Writer = .{ .path = self.path };
+                w.note(arena_state.allocator(), 1, "planted") catch {};
+                self.refused = true;
             },
         }
         self.done.store(true, .release);
@@ -864,11 +878,17 @@ const FifoProbe = struct {
             _ = std.c.nanosleep(&ts, null);
         }
         const in_time = self.done.load(.acquire);
+        // Both ends stay open until the thread is gone, so a woken write
+        // lands in the pipe instead of raising SIGPIPE.
+        var wake_r: c_int = -1;
+        var wake_w: c_int = -1;
         if (!in_time) {
-            const wake = c.open(fifo_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
-            if (wake >= 0) _ = c.close(wake);
+            wake_r = c.open(fifo_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+            wake_w = c.open(fifo_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
         }
         thread.join();
+        if (wake_r >= 0) _ = c.close(wake_r);
+        if (wake_w >= 0) _ = c.close(wake_w);
         return in_time and self.refused;
     }
 };
@@ -902,9 +922,9 @@ test "read: a FIFO at the transcript path is refused without blocking" {
     makeDir(path);
     const fifo_z = try arena.dupeZ(u8, path);
     try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
-    try testing.expectError(error.NotAFile, read(testing.allocator, dir, "pipe"));
     var probe: FifoProbe = .{ .kind = .read_refused, .path = path, .dir = dir, .id = "pipe" };
     try testing.expect(try probe.finishes(fifo_z));
+    try testing.expectEqual(@as(?ReadError, error.NotAFile), probe.read_err);
 }
 
 test "read: a symlink at the transcript path is refused" {
@@ -954,6 +974,60 @@ test "writer: a permissive file already at the path is tightened to 0600 and app
     const mode = fdstat.modeOfFd(fd) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0o600), mode & 0o777);
     try testing.expect(std.mem.indexOf(u8, try readFileForTest(arena, path), "added") != null);
+}
+
+test "writer: a write-only file already at the path stays write-only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path = try pathFor(arena, dir, "wonly");
+    makeDir(path);
+    const path_z = try arena.dupeZ(u8, path);
+    const pfd = c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o200));
+    try testing.expect(pfd >= 0);
+    try testing.expectEqual(@as(c_int, 0), c.fchmod(pfd, 0o200));
+    _ = c.close(pfd);
+
+    var w: Writer = .{ .path = path };
+    try w.note(arena, 1, "added");
+    const fd = c.open(path_z, .{ .ACCMODE = .WRONLY });
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    const mode = fdstat.modeOfFd(fd) orelse return error.TestUnexpectedResult;
+    // Owner read was not added; a wider mode is never the result.
+    try testing.expectEqual(@as(u32, 0), mode & 0o777 & ~@as(u32, 0o200));
+    try testing.expect(c.lseek(fd, 0, c.SEEK.END) > 0);
+}
+
+fn clockMs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+}
+
+test "writer: a note with a secret key and a long run of name starts is written in linear time" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var w: Writer = .{ .path = try pathFor(arena, dir, "hostile") };
+    const start = clockMs();
+    try w.note(arena, 1, "Output: {\"password\":\"" ++ "token:" ** 10000 ++ "\"} junk");
+    // Linear code takes milliseconds in a debug build; quadratic takes seconds.
+    try testing.expect(clockMs() - start < 3000);
+    const text = try read(testing.allocator, dir, "hostile");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "[REDACTED]") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "token:token:") == null);
 }
 
 test "writer: a line with nothing to hide stays byte-identical" {
