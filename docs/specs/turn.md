@@ -407,6 +407,63 @@ Fail-open, and a request without the field writes nothing. The mission driver
 sets it to `<planning>/transcripts/t<role_turn>-<step id>.jsonl` in the
 planning root; `zygos task run` does not set it.
 
+## Pacing (7.2.0)
+
+Owner: `src/worker/turn/pace.zig` (pure bookkeeping), wired in `runTurn`.
+The mission default is 60 steps per role turn (`ZYGOS_ROLE_MAX_STEPS`, was
+24). The pacing rules live in the turn driver, which `zygos task run`
+shares, so the steps-left note and the repeat stop apply there too; its step
+cap stays as passed (`--step-cap N`, 1..32). The Harbor adapter still defaults
+to 24 and caps at 32, so bench runs never see 60 (left as is: benchmarks are
+parked). The turn's token budget gate is unchanged
+and still runs before every step, so more steps never mean more than the
+budget.
+
+The notes below are a **trailing text block in the same user message**, after
+every tool result (and after steering text), so roles alternate and no
+result is touched. They are not `eligible` parts: history compression never
+rewrites them, and it keeps counting only results for "the last steps stay
+whole". Earlier messages stay byte-identical.
+
+- **Steps left.** After the step that leaves 5 of `max_steps`, once per turn:
+  `5 steps left. Finish and check your work.` A cap of 5 or less never gets
+  it. If that step produced no tool results (a cut-off reply), the note comes
+  with the next results, worded with the number left then (`4 steps left. ...`).
+- **Repeats.** A step's identity is every call in it (tool name and input
+  JSON, compared after re-serialization: whitespace is normalized, key order
+  kept) plus every result's raw text, all compared by a 64-bit hash of their exact bytes (before the output seam, whose recall ids differ on every
+  call), in order. A step identical to the step before it extends a run;
+  anything else (a different call, a different result, a reply without calls,
+  a step with a malformed call whose input is stored as `{}`, a step the
+  operator steered) starts over. Output that carries timings (pytest "in
+  0.53s", `go test` durations) differs on every run and is not caught:
+  deliberate, the rule only fires on truly identical results. So `raw: true`, or `output_recall` with another offset, is a
+  different call; the same call that returns different text is not a repeat;
+  a reply with several calls repeated whole is one repeat. From the 3rd step
+  of a run to the 5th the results carry
+  `You have run this N times with the same result. Try something else.`
+  At the 6th the call still runs, then the turn stops as `max_steps`, the
+  same stop and FSM event as running out of steps. The turn reply gains
+  `"cause":"repeat"` and so does the `turn_end` trace event (`err` is not
+  used: a run error in the AG-UI projection); no new stop string, since a
+  mission retries only `max_steps`. A mission executor retry then says "the
+  previous attempt repeated the same tool call 6 times with the same result;
+  try a different approach" instead of the out-of-steps text.
+- A provider retry, a too-long resend and a cut-off continue are not tool
+  calls: they neither extend nor break a run. (A cut-off still counts as a
+  step toward `max_steps`, as before.)
+
+**Tests.** `pace.zig`: the signature, the run count, the one-time note, the
+nudge range. `turn.zig`: the note appears once, after step 7 of 12, in the
+same user message, with earlier bytes unchanged; none for a cap of 5; three
+equal steps nudge and the sixth stops with 6 tool runs; a different result,
+a change in the middle, `raw:true` or another offset do not count; a doubled
+reply counts as one repeat; a cut-off in between neither counts nor resets; a
+malformed call or operator steering ends a run; a cut-off on the five-left
+step moves the note to the next results (`4 steps left.`); the repeat stop
+carries `cause` in the reply and the trace; `mission.zig` and `role_turn.zig`
+retry with the repeat feedback.
+
 ## Out of scope
 
 - Summarising compaction (a model rewriting history), session persistence — M5. The byte-level history compression above involves no model.

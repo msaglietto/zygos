@@ -964,6 +964,86 @@ mutate "file tools: edit_file invalidates the dedup cache" "$D" \
 mutate "executor prompt: names every built-in tool (output_recall dropped)" "src/worker/mission/agents/executor.md" \
   "s#\x60output_recall\x60#output_recall#"
 
+P=src/worker/turn/pace.zig
+
+mutate "pace: the steps-left note is said once per turn" "$P" \
+  "s#if \\(self\\.warned or max_steps <= warn_at#if (max_steps <= warn_at#"
+
+mutate "pace: a cap of five or less gets no steps-left note" "$P" \
+  "s#self\\.warned or max_steps <= warn_at or steps#self.warned or steps#"
+
+mutate "pace: the steps-left note comes only within five of the end" "$P" \
+  "s#if \\(left > warn_at\\) return null;\\n##"
+
+mutate "pace: a step equal to the last extends the run" "$P" \
+  "s#self\\.run > 0 and now == self\\.last#self.run > 0#"
+
+mutate "pace: a result is part of a step's identity" "$P" \
+  "s#self\\.field\\('r', raw\\);#_ = raw;#"
+
+mutate "pace: a step's input is part of its identity" "$P" \
+  "s#self\\.field\\('i', input_json\\);#_ = input_json;#"
+
+mutate "pace: the nudge starts at the third run" "$P" \
+  "s#run < nudge_at or#run < 2 or#"
+
+mutate "pace: the sixth run is stopped, not nudged" "$P" \
+  "s#run < nudge_at or run >= stop_at#run < nudge_at#"
+
+mutate "pace: the sixth run stops the turn" "$P" \
+  "s#return run >= stop_at;#return run > stop_at;#"
+
+mutate "pace: a reply without calls ends a run" "$P" \
+  "s#if \\(sig\\.calls == 0 or sig\\.broken\\) \\{#if (sig.broken) {#"
+
+mutate "turn: each call joins the step's identity" "$U" \
+  "s#results\\.sig\\.call\\(tool_name, input_json\\);##"
+
+mutate "turn: six equal steps end the turn" "$U" \
+  "s#if \\(pace_mod\\.Pace\\.shouldStop\\(run\\)\\) repeat_stop = true;##"
+
+mutate "turn: the repeat stop is checked at the top of the loop" "$U" \
+  "s#if \\(steps == max_steps or repeat_stop\\)#if (steps == max_steps)#"
+
+mutate "turn: the steps-left note reaches the model" "$U" \
+  "s#if \\(try pace\\.stepsLeft\\(arena, steps, max_steps\\)\\) \\|note\\|#if (\@as(?[]const u8, null)) |note|#"
+
+mutate "turn: the repeat nudge reaches the model" "$U" \
+  "s#if \\(try pace_mod\\.Pace\\.nudge\\(arena, run\\)\\) \\|note\\|#if (\@as(?[]const u8, null)) |note|#"
+
+mutate "turn: every step is observed for repeats" "$U" \
+  "s#const run = pace\\.observe\\(&results\\.sig\\);#const run: usize = 0;#"
+
+mutate "mission boot: a role turn gets 60 steps by default" "src/worker/mission_boot.zig" \
+  "s#role_max_steps: i64 = 60,#role_max_steps: i64 = 24,#"
+
+mutate "pace: a broken step (malformed call, steering) is never a repeat" "$P" \
+  "s#if \\(sig\\.calls == 0 or sig\\.broken\\)#if (sig.calls == 0)#"
+
+mutate "turn: a malformed call makes its step incomparable" "$U" \
+  "s#if \\(invalidWhy\\(invalid_calls, tool_id\\) != null\\) results\\.sig\\.broken = true;##"
+
+mutate "turn: the repeat signature hashes the raw tool output" "$U" \
+  "s#self\\.sig\\.result\\(raw\\);#_ = raw;\\n        self.sig.result(content);#"
+
+mutate "turn: operator steering makes its step incomparable" "$U" \
+  "s#results\\.sig\\.broken = true; // the operator[^\\n]*\\n##"
+
+mutate "turn: a repeat stop is marked with its cause" "$U" \
+  "s#if \\(repeat_stop\\) cause = \x22repeat\x22;##"
+
+mutate "turn: the reply carries the cause" "$U" \
+  "s#if \\(cause != null\\) \x22,\\\\\x22cause\\\\\x22:\\\\\x22repeat\\\\\x22\x22 else \x22\x22#\x22\x22#"
+
+mutate "trace: turn_end writes the cause" "src/worker/trace_event.zig" \
+  "s#if \\(te\\.cause != null\\) \x22,\\\\\x22cause\\\\\x22:\x22 else \x22\x22#\x22\x22#"
+
+mutate "role turn: a repeat cause is read from the reply" "src/worker/mission/role_turn.zig" \
+  "s#\\.repeat else \\.steps#.steps else .steps#"
+
+mutate "mission: a repeat stop gets its own feedback" "src/worker/mission.zig" \
+  "s#the previous attempt repeated the same tool call 6 times#the previous attempt ran out of steps#"
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

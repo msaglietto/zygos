@@ -9,10 +9,14 @@ const jsonx = @import("../jsonx.zig");
 
 const strField = jsonx.strField;
 
+pub const ExhaustCause = enum { steps, repeat };
+
 pub const RoleOut = union(enum) {
     ok: []const u8, // final assistant text, arena-owned
     failed: []const u8, // human-readable reason, arena-owned
-    exhausted, // the turn stopped on its step budget (max_steps), not an error
+    /// The turn stopped on its step budget (max_steps), not an error; `repeat`
+    /// when the model made the same call six times in a row.
+    exhausted: ExhaustCause,
 };
 
 /// Resolved turn parameters. Optionals are emitted only when present;
@@ -75,7 +79,10 @@ pub fn parseReply(
         return .{ .failed = "malformed turn reply" };
     if (reply != .object) return .{ .failed = "malformed turn reply" };
     const stop = strField(reply.object, "stop") orelse "failed";
-    if (std.mem.eql(u8, stop, "max_steps")) return .exhausted;
+    if (std.mem.eql(u8, stop, "max_steps")) {
+        const cause = strField(reply.object, "cause") orelse "";
+        return .{ .exhausted = if (std.mem.eql(u8, cause, "repeat")) .repeat else .steps };
+    }
     if (!std.mem.eql(u8, stop, "end_turn"))
         return .{ .failed = try std.fmt.allocPrint(arena, "{s} turn stopped: {s}", .{ step_id, stop }) };
 
@@ -254,9 +261,12 @@ test "parseReply: max_steps is exhausted, any other stop fails with the stop nam
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqual(RoleOut.exhausted, try parseReply(arena, "executor",
+    try testing.expectEqual(ExhaustCause.steps, (try parseReply(arena, "executor",
         \\{"stop":"max_steps","transcript":[]}
-    ));
+    )).exhausted);
+    try testing.expectEqual(ExhaustCause.repeat, (try parseReply(arena, "executor",
+        \\{"stop":"max_steps","cause":"repeat","transcript":[]}
+    )).exhausted);
     const failed = try parseReply(arena, "executor",
         \\{"stop":"aborted","transcript":[]}
     );

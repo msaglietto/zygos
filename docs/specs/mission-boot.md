@@ -9,7 +9,8 @@ fail-closed decision lives here, tested:
   resume_flag; a missing brief/target or stray positional is `error.Usage`.
 - **Timeout ceilings** — `timeouts(env)`: invoke (1h), mission (24h,
   `zygos::missions::` override), approval (5m), budget tokens, role
-  steps/turns. Env overrides parse; malformed values keep defaults (boot
+  steps (default 60; a turn also stops on six identical steps in a row, see
+  `turn.md` "Pacing")/turns. Env overrides parse; malformed values keep defaults (boot
   must not die on a typo).
 - **Brief budget** — `briefBudgetMaxTokens(text)` + `budgetMaxTokens(env,
   text)`: the frontmatter `budget.max_tokens` W1 already requires is the

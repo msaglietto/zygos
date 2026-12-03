@@ -1010,7 +1010,7 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
         // A step-budget stop is exhaustion, not malfunction: retry the same
         // task with feedback, counted against the same escalation threshold
         // as verify failures — never an instant mission failure.
-        .exhausted => {
+        .exhausted => |why| {
             m.exec_fail_count += 1;
             if (m.exec_fail_count >= cfg.fail_threshold) {
                 m.stop = .escalated;
@@ -1021,8 +1021,12 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 );
                 m.state = try Fsm.apply(m.state, .escalate);
             } else {
-                m.feedback = "the previous attempt ran out of steps (max_steps); " ++
-                    "finish this task with fewer, more decisive tool calls and then stop";
+                m.feedback = switch (why) {
+                    .steps => "the previous attempt ran out of steps (max_steps); " ++
+                        "finish this task with fewer, more decisive tool calls and then stop",
+                    .repeat => "the previous attempt repeated the same tool call 6 times with the same result; " ++
+                        "try a different approach",
+                };
                 // state stays .running at this cursor — the loop re-runs this task.
             }
         },
@@ -1824,6 +1828,27 @@ test "executor max_steps retries the task with feedback instead of failing the m
     var m = try h.store().load(testing.allocator);
     defer m.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), m.fail_count); // reset on verify pass
+}
+
+test "executor repeating one call six times is retried with its own feedback" {
+    var h = try Harness.init(testing.allocator, &.{
+        po_ok, plan1, exec_toolspin, exec_toolspin, exec_toolspin, exec_toolspin, exec_toolspin, exec_toolspin, exec_ok, verify_pass,
+    });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+
+    const req = try h.startReq(testing.allocator, seed_and_gate ++ ",\"role_max_steps\":20");
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try expectTerminal(res.ok, "done", "completed");
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    const retry_req = h.provider.requests.items[8];
+    try testing.expect(std.mem.indexOf(u8, retry_req, "repeated the same tool call 6 times with the same result") != null);
+    try testing.expect(std.mem.indexOf(u8, retry_req, "ran out of steps") == null);
 }
 
 // An executor reply cut off at the output limit, text kept.
