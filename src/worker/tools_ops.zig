@@ -1698,6 +1698,16 @@ test "bash: a trailing comment in the command does not swallow the wrapper's clo
     try testing.expectEqualStrings("hi\n", res.output);
 }
 
+test "bash: a trailing backslash in the command continues into an empty line, not the wrapper's paren" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const res = try bash(testing.allocator, ws, "echo hi \\");
+    defer testing.allocator.free(res.output);
+    try testing.expectEqual(@as(i32, 0), res.exit_code);
+    try testing.expectEqualStrings("hi\n", res.output);
+}
+
 test "readNumbered: a protected folder can still be read" {
     var t = TestWs.init() catch unreachable;
     defer t.deinit();

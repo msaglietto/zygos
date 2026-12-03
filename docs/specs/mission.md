@@ -77,6 +77,7 @@ naming the entry, when:
 | `.timeout_ms` not an integer in 1..3600000 | `steps[i]: bad timeout` |
 | `.timeout_ms` without `.command` | `steps[i]: timeout without command` |
 | `.command` with no `executor` before it in the list | `steps[i]: command before any executor` |
+| `.command` after a `verifier` with no `executor` between them | `steps[i]: command after a verifier with no executor between` |
 
 ### Definitions (agent prompts)
 
@@ -338,7 +339,11 @@ lets its exit code decide.
   move the cursor forward past the check and on to the gate (a check that
   failed would then reach `done`). A pinned list that somehow has none (a
   hand-edited `mission.json`) ends `failed`, stop `escalated`, never reworks
-  forward. The fix task's text names the check and its verdict, points at the
+  forward. A check is also refused after a verifier with no executor between
+  them: the rework would run that verifier, whose pass resets the failure
+  count, so a check that always fails would burn every role turn instead of
+  escalating. A check runs no role turn, so the role-turn budget never stops
+  the mission at a check. The fix task's text names the check and its verdict, points at the
   artifact, and carries the **last 200 lines** of the redacted output, and at
   most 32 KiB of them (cut at a line start, else at a UTF-8 boundary), so a
   few very long lines cannot make a task the context assembler cannot fit. The

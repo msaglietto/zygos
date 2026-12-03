@@ -488,6 +488,10 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
     while (m.state != .done and m.state != .failed) {
         const prev_state = m.state;
         const prev_index = m.step_index;
+        // A check runs no role turn: exempt from the budget, and a steer taken
+        // here waits for the next role turn.
+        const at_check = m.state == .running and m.step_index < m.pipeline.len and
+            m.pipeline[m.step_index].kind == .check;
         // Step boundary: abort wins, then the role-turn budget (the gate
         // call is not a role turn and stays exempt).
         if (self.pollAborted(ctl)) {
@@ -499,7 +503,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
             // resumes (mission start with resume:true).
             try self.persist(cfg.store, ctl, &m);
             return replyParked(arena, &m);
-        } else if (m.state != .gating and m.role_turns_used >= cfg.max_role_turns) {
+        } else if (m.state != .gating and !at_check and m.role_turns_used >= cfg.max_role_turns) {
             m.stop = .role_turns_exhausted;
             m.detail = "max_role_turns reached";
             m.state = try Fsm.apply(m.state, .role_turns_exhausted);
@@ -513,9 +517,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                     .text = try trace_mod.clip(arena, m.steer),
                 } });
             }
-            // A check runs no role turn, so a steer taken here waits for the next one.
-            const keep_steer = m.state == .running and m.step_index < m.pipeline.len and
-                m.pipeline[m.step_index].kind == .check;
+            const keep_steer = at_check;
             switch (m.state) {
                 .running => try runStep(self, arena, cfg, &m),
                 .gating => if (try gate(self, arena, cfg, &m)) {
@@ -4330,6 +4332,19 @@ test "a check that always fails ends the mission failed (escalated), never done,
     try expectSeq(&.{ "executor", "executor", "executor" }, try traceField(arena, tr.trace, "role_start", "role"));
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"done\"") == null);
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"gating\"") == null);
+}
+
+test "a check is not a role turn: it runs after the last budgeted turn" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var tr = try runTraced(h, seed_and_gate ++ ",\"max_role_turns\":1,\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"true\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
 }
 
 test "check failures and verify failures share one consecutive-failure counter" {
