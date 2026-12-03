@@ -1024,14 +1024,14 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 m.stop = .escalated;
                 m.detail = try std.fmt.allocPrint(
                     arena,
-                    "{s} {d} times on task {d}",
+                    "executor stopped {d} times on task {d}; last stop: {s}",
                     .{
-                        switch (why) {
-                            .steps => "executor step budget exhausted",
-                            .repeat => "executor repeated the same tool call until stopped",
-                        },
                         m.exec_fail_count,
                         m.task_index + 1,
+                        switch (why) {
+                            .steps => "step budget exhausted",
+                            .repeat => "repeated the same tool call",
+                        },
                     },
                 );
                 m.state = try Fsm.apply(m.state, .escalate);
@@ -2013,6 +2013,47 @@ test "executor stopped as a repeat fail_threshold times escalates with a repeat 
     const detail = p.value.object.get("detail").?.string;
     try testing.expect(std.mem.indexOf(u8, detail, "repeated the same tool call") != null);
     try testing.expect(std.mem.indexOf(u8, detail, "step budget") == null);
+}
+
+test "executor stopped by step budget then by a repeat reports the total and the last cause" {
+    // Attempt 1: seven distinct tool calls, so it runs out of steps (max 7)
+    // without tripping the repeat guard. Attempt 2 replays the last entry,
+    // so the same call six times in a row stops it as a repeat.
+    var h = try Harness.init(testing.allocator, &.{
+        po_ok,
+        plan1,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":1}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":2}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":3}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":4}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":5}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":6}}]}
+        ,
+        \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{"n":7}}]}
+        ,
+    });
+    defer h.deinit();
+
+    const req = try h.startReq(
+        testing.allocator,
+        seed_and_gate ++ ",\"role_max_steps\":7,\"fail_threshold\":2",
+    );
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try expectTerminal(res.ok, "failed", "escalated");
+
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+    defer p.deinit();
+    const detail = p.value.object.get("detail").?.string;
+    try testing.expect(std.mem.indexOf(u8, detail, "stopped 2 times") != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "last stop: repeated the same tool call") != null);
 }
 
 test "non-executor role hitting max_steps still fails the mission (no retry loop)" {

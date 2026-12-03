@@ -10,7 +10,7 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Fixed
 
-- A mission that escalates because the executor kept repeating the same tool call (the turn was stopped as a repeat each time) now says so in its `detail`, `executor repeated the same tool call until stopped N times on task M`, instead of `executor step budget exhausted N times on task M`. Plain step exhaustion keeps the old text.
+- A mission that escalates because the executor kept being stopped now gives the total in its `detail`, `executor stopped N times on task M; last stop: <cause>`, and names the last stop's cause (`step budget exhausted` or `repeated the same tool call`). Before, it always said `executor step budget exhausted`, even after repeat stops.
 
 ## [8.1.0] - 2026-12-03
 
