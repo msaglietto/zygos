@@ -31,9 +31,13 @@ and newline. Single quotes, double quotes and backslash escapes are
 respected: `echo "rm -rf /"` is one `echo` with one argument. Quotes are
 removed from words before they are judged.
 
-A backslash-newline is a line splice. It is joined before anything is
-scanned, outside single quotes and inside double quotes, so `"$\<newline>(`
-is the substitution `$(` and `$\<newline>'...'` is the ANSI-C form `$'...'`.
+A backslash-newline is a line splice. The scan skips it outside single quotes
+and inside double quotes (it is not part of a word), and looks through it
+where a splice would hide a construct: `"$\<newline>(` is the substitution
+`$(` and `$\<newline>'...'` is the ANSI-C form `$'...'`. A splice between the
+two bytes of a two-byte operator (`&&`, `||`, `<<`, `<<-`, `>>`, `>|`, `&>`,
+`>&`, `|&`) is unreadable; a splice next to a whole operator (`make
+&&\<newline>make test`) or inside a word is fine.
 
 An unquoted `#` at the start of a word opens a comment that runs to the end
 of the line; the newline is not part of it, so the next line is parsed as
@@ -41,11 +45,14 @@ usual. `echo a#b` is one word and no comment, and a `#` in quotes is text.
 
 A heredoc (`<<WORD`, `<<-WORD`; `<<<` is a here-string and not one) is
 skipped as data: its body lines, up to the delimiter line, are not parsed as
-shell (`<<-` strips leading tabs before the comparison). A delimiter with a
-quote or a backslash (`'EOF'`, `"EOF"`, `\EOF`) makes the body literal. With a
-bare delimiter the shell expands the body, so a body that holds `$(` or a
-backtick is unreadable. A heredoc with no closing delimiter line is
-unreadable. The command that receives the heredoc keeps its own judgement:
+shell (`<<-` strips leading tabs before the comparison). The operator is a
+contiguous `<<` or `<<-`, and the delimiter is `[A-Za-z0-9_]+`, bare or
+wrapped whole in single or double quotes; anything else (`<<\EOF`,
+`<<$'EOF'`, `<<"\\"`, `<<E'O'F`, `<<EOF-x`) is unreadable. A quoted delimiter
+(`'EOF'`, `"EOF"`) makes the body literal. With a bare delimiter the shell
+expands the body, so a body that holds `$(` or a backtick, or a line that ends
+in a backslash (a line splice), is unreadable. A heredoc with no closing
+delimiter line is unreadable. The command that receives the heredoc keeps its own judgement:
 `cat > f <<'EOF'` is judged by its redirect, and `bash <<'EOF'` is a shell
 reading stdin.
 
@@ -67,11 +74,17 @@ arguments (`timeout -s KILL 5`, `env -u X`, `nice -n 10`, `time -f %e`,
 `stdbuf -o L`, `ionice -c 3`, `exec -a name`); `env -S` and `env -C` hide
 the command or change the directory, so they are unreadable.
 
+The command word is judged in ASCII lower case, from its basename (macOS
+volumes are case-insensitive, so `GIT`, `RM`, `SUDO`, `BASH`, `XARGS` and
+`Env` run): every list below (irreversible, wrappers, shells, unreadable,
+git, writers, the `xargs` and `find` readers) is looked up that way. A
+command name longer than 128 bytes is unreadable.
+
 Wrapper options are read left to right inside a cluster: an option that takes
 an argument takes the rest of the cluster (`env -uXu`, `exec -aba`, `time
 -ofoo`), or the next word when it is the cluster's last byte (`env -P /bin`
-too). Long options match by abbreviation (at least three characters after the
-`--`), and `--opt=value` carries its own value; `stdbuf --input/--output/
+too). Long options match by abbreviation (any prefix with at least one
+character after the `--`), and `--opt=value` carries its own value; `stdbuf --input/--output/
 --error` and `ionice --class/--classdata` take one. `timeout` always skips its
 duration, the first word that is not an option, in any shape (`.5`, `1e3`,
 `infinity`, `5s`), also after `--`.
@@ -86,11 +99,14 @@ when they point into the workspace: an ask for them is a false positive, not
 a hole. `cd` is tracked: `cd sub` moves the depth down, `cd ..` past the
 root, `cd /abs`, `cd` with no argument, `cd -` and `popd` make every later
 relative path outside, and so does a `cd` into a `.git` path (`cd .git &&
-touch config`). After a `cd` that may not have happened, any `..` is outside:
-a `cd` next to a `||`, a `cd` after a `&&` (`false && cd sub`), a `cd` in a
-pipeline (`cd src | true`) and a backgrounded `cd` (`cd sub &`; each runs in a
-subshell or conditionally). `cd sub && ...` is not uncertain: what follows runs
-only if the `cd` worked. A path with a `.git` component, in
+touch config`). A `cd` that may not have happened never deepens the tracked
+directory (the shallower of before and after is kept, so the root and
+bare-glob `rm` checks still apply) and any later `..` is outside: a `cd` next
+to a `||`, a `cd` after a `&&` (`false && cd sub`), a `cd` in a pipeline
+(`cd src | true`), a backgrounded `cd` (`cd sub &`) and a `cd` in a piece with
+`&>` (dash reads it as `&` and `>`; each runs in a subshell or conditionally).
+`cd sub && ...` is not uncertain: what follows runs only if the `cd` worked.
+A path with a `.git` component, in
 any letter case, or a dot-led or brace-led glob that could expand to it
 (`.g*`, `.gi?`, `.[g]it`, `{.git,x}`), is treated like an outside path for
 writes and deletes. A write or delete operand that holds `{` and `..`
@@ -106,7 +122,13 @@ A piece is destructive when any of these holds.
 - **Writers.** `rm`, `mv`, `chmod`, `chown`, `chgrp`, `tee`, `touch`,
   `mkdir`, `rmdir`, `truncate`, `unlink`: any operand outside or in `.git`.
   `cp`, `install`, `ln`, `rsync`: the destination (a target directory, else
-  the last operand) outside or in `.git`; reading from outside is fine. `mv`
+  the last operand) outside or in `.git`; reading from outside is fine. Their
+  options are read in order, so an option's argument (`-S .bak`, `-m 755`,
+  `--exclude PAT`; short options `tS` for cp/ln, `tSmogBf` for install,
+  `eBMTf@` for rsync, and a known list of rsync long ones) is not an operand.
+  When an option follows the first operand (GNU permutation, rsync's trailing
+  options), or the command is `install -d`/`--directory`, every operand is a
+  possible target and each is judged. `mv`
   also judges its target directory. A target directory is `-tDIR`, `t` at the
   end of a short cluster (`-rt DIR`, `-st DIR`), `--target-directory=DIR` or
   `--target-directory DIR` (abbreviations too); words after `--` are operands,
@@ -123,7 +145,11 @@ A piece is destructive when any of these holds.
   `-fu`), `--delete`, `--mirror`, `--prune`, a `+ref` or `:ref` refspec (the
   refspec check goes on after `--`; the option checks stop there);
   `reset --hard`;
-  `clean` unless `-n`/`--dry-run`; `checkout`/`restore` with a whole-tree
+  `clean` unless it ends up a dry run: options are read in order up to `--`,
+  `-e PAT`/`-ePAT`/`--exclude PAT` consume their argument (`-e -n` is no dry
+  run), and the last of `-n`/`--dry-run` (also `n` in a short cluster) and
+  `--no-dry-run` (or an abbreviation of it) wins;
+  `checkout`/`restore` with a whole-tree
   pathspec (`.`, `./`, `*`, `./*`, `:/`) or `checkout -f`; `switch -f` and
   `--discard-changes`; any `-C`, `--git-dir` or `--work-tree` that points
   outside; `-c` with a value that holds `!` (an alias that runs a shell
@@ -131,10 +157,11 @@ A piece is destructive when any of these holds.
   `--super-prefix`, `--config-env`, `--attr-source`, `--git-dir`,
   `--work-tree`) are skipped to find the subcommand. `git restore --staged .` is safe.
   `git push origin main`, `git checkout main` and `git checkout -- file` are
-  safe. Long options match by unambiguous abbreviation, as git accepts them:
-  a word that is a prefix, at least three characters after the `--`, of a
-  destructive long flag (`--har` for `--hard`, `--del`, `--mir`, `--forc`,
-  `--discard`, `--worktree`...) counts as that flag. `restore` and `checkout`
+  safe. Long options match by abbreviation, as git accepts them: a word that
+  is a prefix, with at least one character after the `--`, of a destructive
+  long flag (`--ha` for `--hard`, `--de`, `--mi`, `--fo`, `--di`,
+  `--wo`...) counts as that flag. A safe override must be spelled in full:
+  `--dry-run` and `--staged` (`--sta` does not make `restore` index-only). `restore` and `checkout`
   read short clusters (`-qW`) and stop reading flags at `--`
   (`git restore -- . --staged` restores the worktree).
 - **Shells.** `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish` with `-c` or `-s`
@@ -179,14 +206,25 @@ Not caught, by choice or for lack of a parser:
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
 - `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked: only a
-  `cd` after a `&&`, next to a `||`, in a pipeline or before a `&` is
-  uncertain.
+  `cd` after a `&&`, next to a `||`, in a pipeline, before a `&` or in a piece
+  with `&>` is uncertain. A `cd` that fails under `;` (not `||`) is not
+  modelled either: `cd missing; rm -rf ../x`.
+- Parse differentials a crafted line can reach, left alone: `$'...'` heredoc
+  nuance beyond the delimiter rule (it is unreadable anyway); a quoted
+  all-digit word before a redirect (`timeout '5'>/dev/null ...`); `for x do
+  ...` without `in`; bash arithmetic and subscript evaluation (`let`,
+  `[[ ... -eq ]]`, `declare`, `read`, `$[...]`); `bash /dev/stdin`; `cd` inside
+  loops and `if` conditions, and `pushd +N`.
+- Paths and commands not modelled: whole-tree pathspecs beyond the literal
+  list (`./.`, `.//`, `..` from a subdirectory); POSIX classes in `rm` globs
+  (`[[:alnum:]]*`); `a{,/.git}` (a brace into `.git`); `rm -rf */*`; `git rm
+  -rf .`; `sort -o` and `uniq` output operands; other shells (ash, mksh, tcsh,
+  csh, yash, posh) and command runners (`strace`, `script`).
 
 It also fails closed on size: the operands of one command are scanned in a
 4 KiB scratch buffer, so a command with a very long argument list (a few
 hundred files) classifies destructive and asks. That false positive is left
-alone. A `cd` that fails under `;` (not `||`) is not modelled: `cd missing;
-rm -rf ../x` is judged as if the `cd` had worked.
+alone.
 
 ## Built-in default (10b)
 
@@ -201,9 +239,11 @@ bash command therefore goes down the approval path: the console or TUI
 prompts `approve bash [step executor] {"command":"git reset --hard"} (policy
 ask: rule: bash (destructive))? [y/N]`, and no answer within
 `ZYGOS_APPROVAL_TIMEOUT_MS` (default 300 s) is a denial. An unattended run
-(cron, a pipe with no console, a campaign: the Harbor adapter sets 1 s) gets
-the denial, after the wait, for each destructive command, and the model sees
-`approval_denied`. A run like that should ship a `.policy`. The allow-all
+(cron, a campaign: the Harbor adapter sets 1 s) gets the denial, after the
+wait, for each destructive command, and the model sees `approval_denied`. A
+run like that should ship a `.policy`. A run with piped stdin is different:
+the console loop answers each ask with the next stdin line, so a `y` meant for
+the completion gate can approve a destructive command. The allow-all
 equivalent of the old default is
 
 ```zig
@@ -227,7 +267,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: about 300 commands in
+1. `table: a command line classifies as expected`: about 400 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,

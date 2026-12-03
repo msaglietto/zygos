@@ -14,7 +14,7 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Breaking
 
-- With no `.policy`, a destructive bash command now asks first. The built-in seed starts with `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` and allows everything else as before. An ask waits `ZYGOS_APPROVAL_TIMEOUT_MS` (default 300 s) and then counts as a denial, so cron, piped and campaign runs that reach a destructive command wait and are refused; ship a `.policy` for them. `.policy = .{ .{ .tool = "*", .verdict = .allow } }` restores the old behavior. `zygos task run` keeps its fixed `benchRules()` allowlist.
+- With no `.policy`, a destructive bash command now asks first. The built-in seed starts with `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` and allows everything else as before. An ask waits `ZYGOS_APPROVAL_TIMEOUT_MS` (default 300 s) and then counts as a denial, so an unattended run (cron, a campaign) that reaches a destructive command waits and is refused; ship a `.policy` for it. A run with piped stdin is not unattended: the console loop (`consoleLoop` in `src/cli/mission.zig`) answers each ask with the next stdin line, so a `y` meant for the completion gate can approve a destructive command instead. `.policy = .{ .{ .tool = "*", .verdict = .allow } }` restores the old behavior. `zygos task run` keeps its fixed `benchRules()` allowlist.
 
 ## [7.3.0] - 2026-12-03
 

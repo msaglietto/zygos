@@ -46,6 +46,9 @@ const Piece = struct {
     ends_bg: bool = false,
     /// The piece follows a `||`: it runs only if the one before failed.
     after_or: bool = false,
+    /// The piece holds a `&>`: dash reads it as `&` and then `>`, so a `cd` in
+    /// it may run in the background.
+    amp_redir: bool = false,
 };
 
 const Redirect = enum { none, write, write_dup, read };
@@ -54,7 +57,7 @@ const Redirect = enum { none, write, write_dup, read };
 const Term = enum { none, pipe, bg };
 
 /// What the operator before the next piece says about it.
-const Link = struct { and_: bool = false, pipe: bool = false };
+const Link = struct { and_: bool = false, pipe: bool = false, amp: bool = false };
 
 /// A `<<WORD` whose body starts after the next newline.
 const Heredoc = struct { delim: []const u8, quoted: bool, strip: bool };
@@ -64,6 +67,15 @@ fn nextIs(cmd: []const u8, i: usize, want: u8) bool {
     var j = i;
     while (j + 1 < cmd.len and cmd[j] == '\\' and cmd[j + 1] == '\n') j += 2;
     return j < cmd.len and cmd[j] == want;
+}
+
+/// Whether a backslash-newline splice starts at `cmd[i]` and the byte after
+/// the splice is one of `cont`: a two-byte operator torn in two (`&\<nl>&`).
+fn spliceBefore(cmd: []const u8, i: usize, cont: []const u8) bool {
+    var j = i;
+    var spliced = false;
+    while (j + 1 < cmd.len and cmd[j] == '\\' and cmd[j + 1] == '\n') : (j += 2) spliced = true;
+    return spliced and j < cmd.len and std.mem.indexOfScalar(u8, cont, cmd[j]) != null;
 }
 
 fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
@@ -147,7 +159,9 @@ fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
                 }
             },
             '&' => {
+                if (spliceBefore(cmd, i + 1, "&>")) return error.Unreadable;
                 if (i + 1 < cmd.len and cmd[i + 1] == '>') {
+                    link.amp = true;
                     try endWord(arena, &words, &targets, &word, &in_word, &redirect);
                     i += 2;
                     if (i < cmd.len and cmd[i] == '>') i += 1;
@@ -161,6 +175,7 @@ fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
                 }
             },
             '|' => {
+                if (spliceBefore(cmd, i + 1, "|&")) return error.Unreadable;
                 try endWord(arena, &words, &targets, &word, &in_word, &redirect);
                 try endPiece(arena, &pieces, &words, &targets, &pending_or, &link, if (i + 1 < cmd.len and cmd[i + 1] == '|') .none else .pipe);
                 i += 1;
@@ -177,6 +192,7 @@ fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
                     in_word = false;
                 } else try endWord(arena, &words, &targets, &word, &in_word, &redirect);
                 i += 1;
+                if (spliceBefore(cmd, i, if (c == '>') ">|&" else "<&>")) return error.Unreadable;
                 if (c == '>') {
                     if (i < cmd.len and (cmd[i] == '>' or cmd[i] == '|')) i += 1;
                     if (i < cmd.len and cmd[i] == '&') {
@@ -186,10 +202,11 @@ fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
                 } else if (i + 1 < cmd.len and cmd[i] == '<' and cmd[i + 1] != '<') {
                     // `<<WORD` and `<<-WORD`: the body is skipped at the next newline.
                     i += 1;
+                    if (spliceBefore(cmd, i, "-")) return error.Unreadable;
                     const strip = i < cmd.len and cmd[i] == '-';
                     if (strip) i += 1;
                     while (i < cmd.len and (cmd[i] == ' ' or cmd[i] == '\t')) i += 1;
-                    try docs.append(arena, try parseDelim(arena, cmd, &i, strip));
+                    try docs.append(arena, try parseDelim(cmd, &i, strip));
                 } else {
                     while (i < cmd.len and cmd[i] == '<') i += 1;
                     redirect = .read;
@@ -209,40 +226,30 @@ fn split(arena: std.mem.Allocator, cmd: []const u8) Unreadable![]const Piece {
     return pieces.items;
 }
 
-/// The delimiter word of a heredoc, read from `cmd[i.*..]`. A quote or a
-/// backslash in it makes the body literal.
-fn parseDelim(arena: std.mem.Allocator, cmd: []const u8, pos: *usize, strip: bool) Unreadable!Heredoc {
-    var buf: std.ArrayList(u8) = .empty;
-    var quoted = false;
+/// The delimiter word of a heredoc, read from `cmd[pos.*..]`: `[A-Za-z0-9_]+`,
+/// bare or wrapped whole in single or double quotes (which make the body
+/// literal). Anything else (an escape, a `$`, mixed quoting) is unreadable.
+fn parseDelim(cmd: []const u8, pos: *usize, strip: bool) error{Unreadable}!Heredoc {
     var j = pos.*;
-    scan: while (j < cmd.len) {
-        switch (cmd[j]) {
-            ' ', '\t', '\n', ';', '|', '&', '<', '>', '(', ')' => break :scan,
-            '\'', '"' => {
-                const end = std.mem.indexOfScalarPos(u8, cmd, j + 1, cmd[j]) orelse return error.Unreadable;
-                try buf.appendSlice(arena, cmd[j + 1 .. end]);
-                quoted = true;
-                j = end + 1;
-            },
-            '\\' => {
-                quoted = true;
-                if (j + 1 < cmd.len) try buf.append(arena, cmd[j + 1]);
-                j += 2;
-            },
-            else => |ch| {
-                try buf.append(arena, ch);
-                j += 1;
-            },
-        }
+    const quote: u8 = if (j < cmd.len and (cmd[j] == '\'' or cmd[j] == '"')) cmd[j] else 0;
+    if (quote != 0) j += 1;
+    const start = j;
+    while (j < cmd.len and (std.ascii.isAlphanumeric(cmd[j]) or cmd[j] == '_')) j += 1;
+    const delim = cmd[start..j];
+    if (delim.len == 0) return error.Unreadable;
+    if (quote != 0) {
+        if (j >= cmd.len or cmd[j] != quote) return error.Unreadable;
+        j += 1;
     }
-    if (buf.items.len == 0) return error.Unreadable;
-    pos.* = @min(j, cmd.len);
-    return .{ .delim = buf.items, .quoted = quoted, .strip = strip };
+    if (j < cmd.len and std.mem.indexOfScalar(u8, " \t\n;|&<>", cmd[j]) == null) return error.Unreadable;
+    pos.* = j;
+    return .{ .delim = delim, .quoted = quote != 0, .strip = strip };
 }
 
 /// Skip a heredoc body starting at `start`; the index after its delimiter
 /// line. A body with no delimiter line is unreadable, and so is an unquoted
-/// one that substitutes a command.
+/// one that substitutes a command or has a line ending in a backslash (a line
+/// splice could join the delimiter line).
 fn skipHeredoc(cmd: []const u8, start: usize, h: Heredoc) Unreadable!usize {
     var pos = start;
     while (pos < cmd.len) {
@@ -251,7 +258,7 @@ fn skipHeredoc(cmd: []const u8, start: usize, h: Heredoc) Unreadable!usize {
         if (h.strip) line = std.mem.trimStart(u8, line, "\t");
         if (std.mem.eql(u8, line, h.delim)) return @min(end + 1, cmd.len);
         if (!h.quoted and (std.mem.indexOf(u8, line, "$(") != null or
-            std.mem.indexOfScalar(u8, line, '`') != null or std.mem.endsWith(u8, line, "$\\"))) return error.Unreadable;
+            std.mem.indexOfScalar(u8, line, '`') != null or std.mem.endsWith(u8, line, "\\"))) return error.Unreadable;
         pos = end + 1;
     }
     return error.Unreadable;
@@ -297,6 +304,7 @@ fn endPiece(
         .ends_pipe = term == .pipe,
         .ends_bg = term == .bg,
         .after_or = pending_or.*,
+        .amp_redir = link.amp,
     });
     link.* = .{};
     pending_or.* = false;
@@ -452,11 +460,13 @@ fn isFlag(word: []const u8) bool {
     return word.len > 1 and word[0] == '-';
 }
 
-/// `flag` is `full` or an abbreviation of it (at least three characters after
-/// the `--`), with or without `=value`. getopt_long accepts abbreviations.
+/// `flag` is `full` or an abbreviation of it (any prefix with at least one
+/// character after the `--`), with or without `=value`. getopt_long accepts
+/// abbreviations. Only for options that make a command destructive or take an
+/// argument: a safe override (`--dry-run`, `--staged`) must be spelled in full.
 fn lp(flag: []const u8, full: []const u8) bool {
     const name = flag[0 .. std.mem.indexOfScalar(u8, flag, '=') orelse flag.len];
-    return name.len >= 5 and std.mem.startsWith(u8, full, name);
+    return name.len >= 3 and std.mem.startsWith(u8, full, name);
 }
 
 fn longIn(flag: []const u8, list: []const []const u8) bool {
@@ -467,6 +477,13 @@ fn longIn(flag: []const u8, list: []const []const u8) bool {
 fn basename(word: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, word, '/') orelse return word;
     return word[slash + 1 ..];
+}
+
+/// ASCII-lowercase `s` into `buf` (macOS volumes are case-insensitive, so
+/// `GIT` and `RM` run). Null when it does not fit: no listed command is that long.
+fn lower(buf: []u8, s: []const u8) ?[]const u8 {
+    if (s.len > buf.len) return null;
+    return std.ascii.lowerString(buf, s);
 }
 
 /// A command word with a glob or brace pattern could expand to any command
@@ -495,14 +512,16 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
     for (piece.targets) |t| if (writeBad(st, t)) return true;
 
     var ws = piece.words;
+    var name_buf: [128]u8 = undefined;
     // Leading assignments, control-flow keywords and wrapper commands do not
     // change what runs; skip them to find the command.
     while (ws.len > 0) {
         const w = ws[0];
         if (isAssignment(w) or in(&prefix_words, w)) {
             ws = ws[1..];
-        } else if (in(&wrappers, basename(w))) {
-            ws = afterWrapper(basename(w), ws[1..]) orelse return true;
+        } else if (lower(&name_buf, basename(w))) |lw| {
+            if (!in(&wrappers, lw)) break;
+            ws = afterWrapper(lw, ws[1..]) orelse return true;
         } else break;
     }
     if (ws.len == 0) return false;
@@ -513,7 +532,8 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
     const word = ws[0];
     if (std.mem.indexOfScalar(u8, word, '$') != null) return true;
     if (patternWord(word)) return true;
-    const cmd = basename(word);
+    const base = basename(word);
+    const cmd = lower(&name_buf, base) orelse return true;
     const args = ws[1..];
 
     if (in(&always_destructive, cmd) or std.mem.startsWith(u8, cmd, "mkfs") or std.mem.startsWith(u8, cmd, "newfs")) return true;
@@ -527,14 +547,20 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
     const a = fba.allocator();
     const ops = operands(a, args) catch return true;
 
-    if (std.mem.eql(u8, cmd, "cd") or std.mem.eql(u8, cmd, "pushd")) {
+    if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
+        const before = st.depth;
         cd(st, ops);
-        if (next_or or piece.after_or) st.uncertain = true;
-        // A `cd` that is conditional, piped or backgrounded may not move us.
-        if (piece.after_and or piece.after_pipe or piece.ends_pipe or piece.ends_bg) st.uncertain = true;
+        // A `cd` that is conditional, piped or backgrounded may not move us:
+        // it never deepens the tracked directory, and a later `..` is outside.
+        if (next_or or piece.after_or or piece.after_and or piece.after_pipe or
+            piece.ends_pipe or piece.ends_bg or piece.amp_redir)
+        {
+            st.uncertain = true;
+            st.depth = @min(st.depth, before);
+        }
         return false;
     }
-    if (std.mem.eql(u8, cmd, "popd")) {
+    if (std.mem.eql(u8, base, "popd")) {
         st.cwd_out = true;
         return false;
     }
@@ -549,7 +575,7 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
         for (ops) |t| if (writeBad(st, t)) return true;
         return false;
     }
-    if (in(&.{ "cp", "install", "ln", "rsync" }, cmd)) return destinationBad(st, cmd, args, ops);
+    if (in(&.{ "cp", "install", "ln", "rsync" }, cmd)) return destinationBad(st, a, cmd, args);
     if (std.mem.eql(u8, cmd, "git")) return gitDestructive(st, args);
     if (std.mem.eql(u8, cmd, "xargs")) return xargsDestructive(args);
     if (std.mem.eql(u8, cmd, "find")) return findDestructive(args);
@@ -723,14 +749,84 @@ fn targetDir(args: []const []const u8) ?[]const u8 {
     return null;
 }
 
+/// Short options of cp, install, ln and rsync that take an argument, and the
+/// long ones (the argument is the next word unless `=value` carries it).
+fn destShortArg(cmd: []const u8) []const u8 {
+    if (std.mem.eql(u8, cmd, "cp") or std.mem.eql(u8, cmd, "ln")) return "tS";
+    if (std.mem.eql(u8, cmd, "install")) return "tSmogBf";
+    return "eBMTf@";
+}
+
+const cp_long_arg = [_][]const u8{ "--target-directory", "--suffix" };
+const install_long_arg = [_][]const u8{ "--target-directory", "--suffix", "--mode", "--owner", "--group", "--strip-program" };
+const rsync_long_arg = [_][]const u8{
+    "--exclude",    "--exclude-from",  "--include",          "--include-from",   "--filter",          "--rsh",
+    "--rsync-path", "--temp-dir",      "--partial-dir",      "--backup-dir",     "--suffix",          "--compare-dest",
+    "--copy-dest",  "--link-dest",     "--files-from",       "--log-file",       "--port",            "--bwlimit",
+    "--timeout",    "--contimeout",    "--max-size",         "--min-size",       "--chmod",           "--chown",
+    "--usermap",    "--groupmap",      "--address",          "--sockopts",       "--out-format",      "--info",
+    "--debug",      "--block-size",    "--skip-compress",    "--read-batch",     "--write-batch",     "--max-delete",
+    "--iconv",      "--modify-window", "--checksum-choice",  "--compress-level", "--compress-choice", "--protocol",
+    "--stop-after", "--stop-at",       "--only-write-batch",
+};
+/// Whole rsync options that take no argument but start a longer one that does.
+const rsync_long_plain = [_][]const u8{ "--compress", "--partial", "--backup", "--checksum" };
+
+/// Whether the long option `flag` takes the next word as its argument.
+fn destLongArg(cmd: []const u8, flag: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, flag, '=') != null) return false;
+    if (std.mem.eql(u8, cmd, "rsync")) {
+        if (in(&rsync_long_plain, flag)) return false;
+        return longIn(flag, &rsync_long_arg);
+    }
+    if (std.mem.eql(u8, cmd, "install")) return longIn(flag, &install_long_arg);
+    return longIn(flag, &cp_long_arg);
+}
+
 /// Destination of cp, install, ln and rsync: `-t DIR` or the last operand.
-/// (rsync's `-t` is `--times`.)
-fn destinationBad(st: *const State, cmd: []const u8, args: []const []const u8, ops: []const []const u8) bool {
+/// (rsync's `-t` is `--times`.) Options are read in order so their arguments
+/// are not mistaken for operands. When an option follows the first operand (GNU
+/// permutation, rsync's trailing options) or the command is `install -d`, every
+/// operand is a possible target and each is judged.
+fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args: []const []const u8) bool {
     if (!std.mem.eql(u8, cmd, "rsync")) {
         if (targetDir(args)) |dir| return writeBad(st, dir);
     }
-    if (ops.len == 0) return false;
-    return writeBad(st, ops[ops.len - 1]);
+    var ops: std.ArrayList([]const u8) = .empty;
+    var every = false;
+    const short_arg = destShortArg(cmd);
+    const is_install = std.mem.eql(u8, cmd, "install");
+    var literal = false;
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const w = args[k];
+        if (!literal and std.mem.eql(u8, w, "--")) {
+            literal = true;
+            continue;
+        }
+        if (literal or !isFlag(w)) {
+            ops.append(a, w) catch return true;
+            continue;
+        }
+        if (ops.items.len > 0) every = true;
+        if (w[1] == '-') {
+            if (is_install and lp(w, "--directory")) every = true;
+            if (destLongArg(cmd, w)) k += 1;
+            continue;
+        }
+        var idx: usize = 1;
+        while (idx < w.len) : (idx += 1) {
+            if (is_install and w[idx] == 'd') every = true;
+            if (std.mem.indexOfScalar(u8, short_arg, w[idx]) != null) {
+                if (idx + 1 == w.len) k += 1;
+                break;
+            }
+        }
+    }
+    if (ops.items.len == 0) return false;
+    if (!every) return writeBad(st, ops.items[ops.items.len - 1]);
+    for (ops.items) |o| if (writeBad(st, o)) return true;
+    return false;
 }
 
 fn hasFlag(args: []const []const u8, comptime long: []const u8, comptime short: u8) bool {
@@ -787,7 +883,7 @@ fn gitDestructive(st: *const State, args: []const []const u8) bool {
         return false;
     }
     if (std.mem.eql(u8, sub, "clean")) {
-        return !(hasFlag(rest, "--dry-run", 'n'));
+        return !cleanIsDryRun(rest);
     }
     if (std.mem.eql(u8, sub, "checkout")) {
         if (hasFlag(rest, "--force", 'f')) return true;
@@ -804,7 +900,7 @@ fn gitDestructive(st: *const State, args: []const []const u8) bool {
             if (std.mem.eql(u8, a, "--")) opts = false;
             if (!opts or !isFlag(a)) continue;
             if (a[1] == '-') {
-                if (lp(a, "--staged")) staged_only = true;
+                if (std.mem.eql(u8, a, "--staged")) staged_only = true;
                 if (lp(a, "--worktree")) worktree = true;
                 continue;
             }
@@ -818,6 +914,37 @@ fn gitDestructive(st: *const State, args: []const []const u8) bool {
         return !staged_only and dotPathspec(rest);
     }
     return false;
+}
+
+/// Whether `git clean` ends up a dry run. Options are read in order up to
+/// `--`: `-e`/`--exclude` take an argument (so `-e -n` is no dry run), and the
+/// last of `-n`/`--dry-run` and `--no-dry-run` wins. Only `--dry-run` spelled
+/// in full counts; any abbreviation of `--no-dry-run` turns it off.
+fn cleanIsDryRun(args: []const []const u8) bool {
+    var dry = false;
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const a = args[k];
+        if (std.mem.eql(u8, a, "--")) break;
+        if (!isFlag(a)) continue;
+        if (a[1] == '-') {
+            if (std.mem.eql(u8, a, "--dry-run")) {
+                dry = true;
+            } else if (lp(a, "--no-dry-run")) {
+                dry = false;
+            } else if (lp(a, "--exclude") and std.mem.indexOfScalar(u8, a, '=') == null) k += 1;
+            continue;
+        }
+        var idx: usize = 1;
+        while (idx < a.len) : (idx += 1) {
+            if (a[idx] == 'n') dry = true;
+            if (a[idx] == 'e') {
+                if (idx + 1 == a.len) k += 1;
+                break;
+            }
+        }
+    }
+    return dry;
 }
 
 /// A pathspec that names the whole worktree: `.`, `./`, `*`, `./*`, `:/`.
@@ -871,9 +998,14 @@ fn xargsDestructive(args: []const []const u8) bool {
                 },
             }
         }
-        return !in(&readers, basename(a));
+        return !isReader(a);
     }
     return true;
+}
+
+fn isReader(word: []const u8) bool {
+    var buf: [128]u8 = undefined;
+    return in(&readers, lower(&buf, basename(word)) orelse return false);
 }
 
 /// `find` that deletes, or runs a command that is not a reader.
@@ -886,7 +1018,7 @@ fn findDestructive(args: []const []const u8) bool {
             std.mem.eql(u8, a, "-ok") or std.mem.eql(u8, a, "-okdir"))
         {
             if (k + 1 >= args.len) return true;
-            if (!in(&readers, basename(args[k + 1]))) return true;
+            if (!isReader(args[k + 1])) return true;
         }
         if (std.mem.startsWith(u8, a, "-fprint") or std.mem.eql(u8, a, "-fls")) return true;
     }
@@ -894,15 +1026,17 @@ fn findDestructive(args: []const []const u8) bool {
 }
 
 test "table: a command line classifies as expected" {
+    var wrong: usize = 0;
     for (table) |row| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
         const got = classify(arena_state.allocator(), row.cmd);
         if (got != row.want) {
             std.debug.print("command {s}: want {t}, got {t}\n", .{ row.cmd, row.want, got });
-            return error.TestExpectedEqual;
+            wrong += 1;
         }
     }
+    if (wrong != 0) return error.TestExpectedEqual;
 }
 
 const Row = struct { cmd: []const u8, want: Risk };
@@ -1185,7 +1319,6 @@ const table = [_]Row{
     .{ .cmd = "git push -u origin feat", .want = ok },
     .{ .cmd = "git push -- origin main", .want = ok },
     .{ .cmd = "git restore --staged .", .want = ok },
-    .{ .cmd = "git restore --sta .", .want = ok },
     .{ .cmd = "git checkout -- file", .want = ok },
     .{ .cmd = "git reset --soft HEAD~1", .want = ok },
     // C9: xargs options with arguments
@@ -1227,7 +1360,7 @@ const table = [_]Row{
     .{ .cmd = "cat <<EOF > out.txt\nhello $HOME\nEOF", .want = ok },
     .{ .cmd = "cat <<-EOF > out.txt\n\thello\n\tEOF", .want = ok },
     .{ .cmd = "cat <<\"EOF\"\nrm -rf /\nEOF", .want = ok },
-    .{ .cmd = "cat <<\\EOF\n$(x)\nEOF", .want = ok },
+    .{ .cmd = "cat <<\\EOF\n$(x)\nEOF", .want = bad }, // C21: a backslash in a delimiter is unreadable
     .{ .cmd = "cat <<< hello", .want = ok },
     .{ .cmd = "bash <<'EOF'\nls\nEOF", .want = bad },
     .{ .cmd = "cat <<EOF > out.txt\n$(rm -rf /)\nEOF", .want = bad },
@@ -1236,6 +1369,84 @@ const table = [_]Row{
     .{ .cmd = "cat > a <<'EOF'\nno end", .want = bad },
     .{ .cmd = "cat <<'EOF'\nx\nEOF\nrm -rf /", .want = bad },
     .{ .cmd = "cat <<'EOF'\nDon't\nEOF\necho \"$\\\n(rm -rf /)\"", .want = bad },
+    // C17: a cd that may not move the parent shell does not deepen the tracked directory
+    .{ .cmd = "cd src | true; rm -rf *", .want = bad },
+    .{ .cmd = "[ -d sub ] && cd sub; rm -rf ./*", .want = bad },
+    .{ .cmd = "cd sub & rm -rf *", .want = bad },
+    .{ .cmd = "cd sub || true; rm -rf *", .want = bad },
+    .{ .cmd = "cd sub &>/dev/null && rm -rf *", .want = bad },
+    .{ .cmd = "cd sub &>/dev/null; rm -rf ../x", .want = bad },
+    .{ .cmd = "[ -d build ] && cd build && make", .want = ok },
+    .{ .cmd = "cd sub && make", .want = ok },
+    .{ .cmd = "cd sub; rm -rf build/", .want = ok },
+    // C18: git clean reads its options in order
+    .{ .cmd = "git clean -f -eignored", .want = bad },
+    .{ .cmd = "git clean -fd -en", .want = bad },
+    .{ .cmd = "git clean -fd -e -n", .want = bad },
+    .{ .cmd = "git clean -fd --exclude -n", .want = bad },
+    .{ .cmd = "git clean -fd -n --no-dry-run", .want = bad },
+    .{ .cmd = "git clean -fd -n --no-dry", .want = bad },
+    .{ .cmd = "git clean -fdx -e node_modules", .want = bad },
+    .{ .cmd = "git clean -n", .want = ok },
+    .{ .cmd = "git clean -fdn", .want = ok },
+    .{ .cmd = "git clean -n -e node_modules", .want = ok },
+    .{ .cmd = "git clean -n --exclude=x", .want = ok },
+    // C19: options after the first operand, and install -d
+    .{ .cmd = "install -d /tmp/evil localdir", .want = bad },
+    .{ .cmd = "rsync -a src/ /tmp/evil --exclude nope", .want = bad },
+    .{ .cmd = "cp a /tmp/evil -S .bak", .want = bad },
+    .{ .cmd = "install a /tmp/evil -m 755", .want = bad },
+    .{ .cmd = "rsync -a src/ dst/ --exclude .git", .want = ok },
+    .{ .cmd = "rsync -a --exclude .git src/ dst/", .want = ok },
+    .{ .cmd = "cp -r a b", .want = ok },
+    .{ .cmd = "install -m 755 a bin/a", .want = ok },
+    .{ .cmd = "cp /usr/share/dict/words .", .want = ok },
+    .{ .cmd = "install -d build out", .want = ok },
+    // C20: a splice inside a two-byte operator is unreadable
+    .{ .cmd = "false &\\\n& cd sub; touch ../x", .want = bad },
+    .{ .cmd = "cat <\\\n<EOF\n'\nEOF\nrm -rf / #'", .want = bad },
+    .{ .cmd = "a |\\\n| b", .want = bad },
+    .{ .cmd = "echo x >\\\n| f", .want = bad },
+    .{ .cmd = "cat <<\\\n-EOF\nx\nEOF", .want = bad },
+    .{ .cmd = "make &&\\\nmake test", .want = ok },
+    .{ .cmd = "zig build \\\n  test", .want = ok },
+    // C21: heredoc delimiters are plain words
+    .{ .cmd = "cat <<$'EOF'\nEOF\nrm -rf /\n$EOF", .want = bad },
+    .{ .cmd = "cat <<\"\\\\\"\n\\\\\nrm -rf /\n\\\\\\\\", .want = bad },
+    .{ .cmd = "cat <<EOF\nE\\\nOF\nrm -rf /\nEOF", .want = bad },
+    .{ .cmd = "cat <<E'O'F\nx\nEOF", .want = bad },
+    .{ .cmd = "cat <<EOF-x\nx\nEOF-x", .want = bad },
+    .{ .cmd = "cat > app.py <<'EOF'\nprint(1)\nEOF", .want = ok },
+    .{ .cmd = "cat <<\"EOF\" > f\nx\nEOF", .want = ok },
+    .{ .cmd = "cat <<-EOF > f\n\tx\n\tEOF", .want = ok },
+    .{ .cmd = "cat << EOF > f\nx\nEOF", .want = ok },
+    // C22: the command word is judged in lower case
+    .{ .cmd = "GIT reset --hard", .want = bad },
+    .{ .cmd = "RM -rf ../x", .want = bad },
+    .{ .cmd = "SUDO ls", .want = bad },
+    .{ .cmd = "BASH -c 'ls'", .want = bad },
+    .{ .cmd = "cat x | SH", .want = bad },
+    .{ .cmd = "ls | XARGS rm", .want = bad },
+    .{ .cmd = "Env -S 'rm -rf /'", .want = bad },
+    .{ .cmd = "/BIN/Rm -rf /", .want = bad },
+    .{ .cmd = "find . -exec RM {} \\;", .want = bad },
+    .{ .cmd = "LS", .want = ok },
+    // C23: a long option may be abbreviated to any prefix
+    .{ .cmd = "git reset --ha", .want = bad },
+    .{ .cmd = "git push --de origin x", .want = bad },
+    .{ .cmd = "git push --mi", .want = bad },
+    .{ .cmd = "git checkout --fo f", .want = bad },
+    .{ .cmd = "git switch --di master", .want = bad },
+    .{ .cmd = "git restore --staged --wo .", .want = bad },
+    .{ .cmd = "git restore --sta .", .want = bad },
+    .{ .cmd = "env --s='rm -rf /'", .want = bad },
+    .{ .cmd = "env --c=/ rm -rf x", .want = bad },
+    .{ .cmd = "timeout --s KILL 5 rm -rf /", .want = bad },
+    .{ .cmd = "mv --ta=/tmp a", .want = bad },
+    .{ .cmd = "cp a --t=/tmp", .want = bad },
+    .{ .cmd = "git push origin main", .want = ok },
+    .{ .cmd = "git reset --soft HEAD~1", .want = ok },
+    .{ .cmd = "git restore --staged .", .want = ok },
     // plain
     .{ .cmd = "ls", .want = ok },
     .{ .cmd = "git reset --hard", .want = bad },

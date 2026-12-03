@@ -1173,7 +1173,7 @@ mutate "command_risk: a semicolon ends a piece" "$CR" \
   "s#\x27\\\\n\x27, \x27;\x27 =>#\x27\\\\n\x27 =>#"
 
 mutate "command_risk: a pipe ends a piece" "$CR" \
-  "s#(\x27\\|\x27 => \\{\n\\s+try endWord\\([^\n]*\n)\\s+try endPiece\\([^\n]*\n#\$1#"
+  "s#(\x27\\|\x27 => \\{\n\\s+if \\(spliceBefore[^\n]*\n\\s+try endWord\\([^\n]*\n)\\s+try endPiece\\([^\n]*\n#\$1#"
 
 mutate "command_risk: double quotes hide a semicolon" "$CR" \
   "s#\x27\x22\x27 => \\{#\x27\\\\x01\x27 => {#"
@@ -1209,7 +1209,7 @@ mutate "command_risk: tee is a writer" "$CR" \
   "s#\x22tee\x22, ##"
 
 mutate "command_risk: cp judges its destination" "$CR" \
-  "s#return writeBad\\(st, ops\\[ops\\.len - 1\\]\\);#return false;#"
+  "s#if \\(!every\\) return writeBad\\(st, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
   "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\);\n##"
@@ -1287,7 +1287,7 @@ mutate "command_risk: git reset --hard is destructive" "$CR" \
   "s#\x22--hard\x22#\x22--hrad\x22#"
 
 mutate "command_risk: git clean is destructive unless a dry run" "$CR" \
-  "s#return !\\(hasFlag\\(rest, \x22--dry-run\x22, \x27n\x27\\)\\);#return false;#"
+  "s#return !cleanIsDryRun\\(rest\\);#return false;#"
 
 mutate "command_risk: git checkout -f is destructive" "$CR" \
   "s#        if \\(hasFlag\\(rest, \x22--force\x22, \x27f\x27\\)\\) return true;\n##"
@@ -1305,16 +1305,16 @@ mutate "command_risk: git -C outside is destructive" "$CR" \
   "s#if \\(k >= args\\.len or walk\\(st, args\\[k\\]\\)\\.outside\\) return true;#if (k >= args.len) return true;#"
 
 mutate "command_risk: xargs runs an unknown command" "$CR" \
-  "s#return !in\\(&readers, basename\\(a\\)\\);#return false;#"
+  "s#return !isReader\\(a\\);#return false;#"
 
 mutate "command_risk: xargs of a reader is left alone" "$CR" \
-  "s#return !in\\(&readers, basename\\(a\\)\\);#return true;#"
+  "s#return !isReader\\(a\\);#return true;#"
 
 mutate "command_risk: find -delete is destructive" "$CR" \
   "s#        if \\(std\\.mem\\.eql\\(u8, a, \x22-delete\x22\\)\\) return true;\n##"
 
 mutate "command_risk: find -exec of a writer is destructive" "$CR" \
-  "s#            if \\(!in\\(&readers, basename\\(args\\[k \\+ 1\\]\\)\\)\\) return true;\n##"
+  "s#            if \\(!isReader\\(args\\[k \\+ 1\\]\\)\\) return true;\n##"
 
 mutate "command_risk: ANSI-C quoting is unreadable" "$CR" \
   "s#nextIs\\(cmd, i \\+ 1, \x27\\\\\x27\x27\\)\\) return error\\.Unreadable;#nextIs(cmd, i + 1, \x27\\\\\x27\x27)) {}#"
@@ -1440,10 +1440,10 @@ mutate "command_risk: a plain name is not .git" "$CR" \
   "s#    if \\(std\\.mem\\.indexOfAny\\(u8, comp, \x22\\*\\?\\[\\{\x22\\) == null\\) return false;\n##"
 
 mutate "command_risk: a cd before || leaves the depth unknown" "$CR" \
-  "s#if \\(next_or or piece\\.after_or\\) st#if (false and next_or or piece.after_or) st#"
+  "s#if \\(next_or or piece\\.after_or or #if (false and next_or or piece.after_or or #"
 
 mutate "command_risk: a cd after || leaves the depth unknown" "$CR" \
-  "s#if \\(next_or or piece\\.after_or\\) st#if (next_or or false and piece.after_or) st#"
+  "s#if \\(next_or or piece\\.after_or or #if (next_or or false and piece.after_or or #"
 
 mutate "command_risk: an unknown depth makes .. outside" "$CR" \
   "s# or st\\.uncertain\\) w\\.outside#) w.outside#"
