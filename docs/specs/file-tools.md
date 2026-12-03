@@ -175,6 +175,13 @@ An absent or empty `path` means the workspace root. A NUL byte in `path` is
 `PathEscapesWorkspace`. Every path in a reply is relative to the workspace root
 (the real root, symlinks resolved), never absolute.
 
+Two further refusals apply to both tools. A `path` that is neither a regular file
+nor a directory (a FIFO, socket or device) is `<path> is not a regular file.`; it
+is opened `O_NONBLOCK` and `fstat`ed, never read. A `path` with a `.git` component
+(in any letter case, as given or after symlinks are resolved) is
+`"path" must not be inside a .git directory.`: both tools skip `.git` below the
+search root, so they do not take it as the root either.
+
 ### `glob`
 
 Input `{pattern, path?}`. Lists the regular files under `path` (default the
@@ -194,7 +201,11 @@ Pattern syntax, matched against the path with `/` separators:
   pattern has no implicit depth: `*.zig` matches only files directly under
   `path`; use `**/*.zig` for any depth.
 - An empty pattern, or one with a NUL byte, is
-  `"pattern" must be a non-empty glob such as "src/**/*.zig".`
+  `"pattern" must be a non-empty glob such as "src/**/*.zig".` A pattern with more
+  than `glob_pattern_components_cap` (64) `/`-separated components is
+  `"pattern" has more than 64 path components; use a shorter pattern.`
+- Matching is bounded: each (pattern component, path component) pair is tried at
+  most once, so many `**` in one pattern cannot make a match slow.
 
 The walk is pure Zig (libc `opendir`/`readdir`, no child process):
 
@@ -210,7 +221,8 @@ The walk is pure Zig (libc `opendir`/`readdir`, no child process):
 - If `path` names a regular file, it is the only candidate, matched by its
   base name.
 
-Reply caps: at most `glob_entry_cap` (500) paths. When there are more the
+Reply caps: at most `glob_entry_cap` (300) paths, under the mission trim's
+400-line limit so the count note below is never cut off. When there are more the
 reply ends `[... N more not shown; narrow the pattern or path ...]`.
 When the walk stopped early N is a lower bound and the stop note follows it.
 No match: `No files match "PATTERN" under PATH` (`PATH` is `.` for the root; no final period).
@@ -227,8 +239,12 @@ The system grep is spawned directly, with no shell and no expansion. Its path is
 (looked for /usr/bin/grep and /bin/grep).`. The argv is fixed:
 
 ```
-grep -rnIEH [-i] [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH
+grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH
 ```
+
+`-D skip` (GNU and BSD grep both take it) keeps grep from opening a FIFO, socket
+or device met in the tree: BSD grep's default `-D read` would block on a FIFO
+until the time limit, or fail on a socket.
 
 `REAL_PATH` is the realpath from the containment check. `-e` makes a pattern
 that starts with `-` safe, and `--` does the same for the path. `-H` is added
@@ -239,7 +255,9 @@ links met while walking, in GNU and BSD grep alike, so a link inside the
 workspace cannot lead the search out of it; `REAL_PATH` itself was made real
 and checked first. `-I` skips binary files. An empty pattern, one with a NUL
 byte or a `include` with a NUL byte is refused (`"pattern" must not be empty.`),
-and an empty `include` means none.
+and an empty `include` means none. A newline in `pattern` or `include` is refused
+too (`"pattern" must not contain a newline; ...`): grep splits `-e` on newlines,
+so a trailing one would match every line.
 
 Process: the environment is the bash tool's allowlist (`keepEnvName`), stdin is
 `/dev/null`, `cwd` is the workspace root, and the child runs in its own process
@@ -248,7 +266,9 @@ group that is killed on every return. This is the machinery `bash` uses
 `grep:`-prefixed lines are diagnostics, since every match line starts with the
 absolute `REAL_PATH`. The time limit is `grep_timeout_ms` (30 s) or the
 workspace shell limit when that is shorter; on expiry the reply is `grep timed
-out after N s; narrow "path" or "include", or use a more specific pattern.`
+out after N s; narrow "path" or "include", or use a more specific pattern.` Only
+a deadline that really passed says that; a pipe, fork, poll or read failure is
+`grep could not run (its process or output pipe failed).`
 Child output is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
 
 Exit status:
@@ -259,8 +279,11 @@ Exit status:
 | 1 | `{"content":"No matches for \"PATTERN\" in PATH"}` (not an error; `PATH` is `.` for the root) |
 | 2, or a signal | `{"error":"grep failed: STDERR"}`; if matches were also printed (grep exits 2 when it could not read one file) the reply is the matches followed by `[... grep reported errors: STDERR ...]` |
 
-STDERR is the `grep:` lines with the real workspace root removed from paths,
-trimmed, at most 500 bytes.
+STDERR is the `grep:` lines with the real workspace root removed from paths
+(`root/` removed, a bare `root` written `.`), trimmed, at most 500 bytes. When
+grep exited 2 and printed no `grep:` line, the note reads `exit status N`.
+A reply built from a non-UTF-8 diagnostic has the bad bytes replaced like any
+other reply text.
 
 Output shaping: each line is `PATH:LINE:TEXT` with `PATH` relative to the
 workspace root; a line over `grep_line_cap` (500) bytes is cut on a UTF-8
@@ -268,8 +291,21 @@ boundary and ends ` [... line cut ...]`. At most `grep_line_limit` (200) lines
 and `grep_byte_limit` (48 KiB) bytes are returned; beyond that the reply ends
 `[... N more matching lines not shown; narrow with path, include or a more
 specific pattern ...]` ("N or more" when the child's output itself hit
-`output_cap`). Invalid UTF-8 bytes are replaced by U+FFFD so the reply stays
-JSON text. Order is grep's directory order (not sorted).
+`output_cap`). When the child's output hit `output_cap` but fewer than 200 lines
+were left out (a few very long lines), the reply ends `[... grep's output reached
+its size limit, so more matching lines may not be shown; ...]`. Invalid UTF-8
+bytes are replaced by U+FFFD so the reply stays JSON text. Order is grep's
+directory order (not sorted).
+
+### Known limits
+
+- The containment check and the open are separate steps, as for `read_file`: a
+  directory swapped for a symbolic link between them by a concurrent process
+  could be followed. `bash` is not jailed, so these tools add no boundary a shell
+  call does not already cross.
+- The grep child's memory is not capped beyond its time limit and the 1 MiB
+  output read (follow-up).
+- On a timeout the matches already read are discarded, not returned (follow-up).
 
 ### Policy
 

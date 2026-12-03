@@ -26,7 +26,7 @@ fail-closed decision lives here, tested:
 - **Run-stamp refusal** — `refuseStart` + `planningRoot`: a fresh start
   over an existing `mission.json` refuses instead of clobbering;
   `--run-stamp` suffixes the planning root per scheduled invocation (Y3).
-- **Policy seeding** — `policySeed`: bash/read_file/write_file/edit_file/web_fetch/web_search/output_recall + configured
+- **Policy seeding** — `policySeed`: bash/read_file/write_file/edit_file/grep/glob/web_fetch/web_search/output_recall + configured
   MCP tools, all `.allow` (the console gate is the human boundary), behind a
   first rule that asks for a destructive bash command (10b, ratified 2026-11-30;
   `docs/specs/command-risk.md`). The

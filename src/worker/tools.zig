@@ -1,7 +1,8 @@
 //! Agent-tools worker (T5) — bus glue over tools_ops.zig's pure operations.
 //! Registers `zygos::tools::{bash,read_file,write_file}` (the bench's) and
-//! `zygos::files::{read_file,write_file,edit_file}` (a mission's: numbered,
-//! paged reads, symlink-contained, regular files only), all confined to the
+//! `zygos::files::{read_file,write_file,edit_file,grep,glob}` (a mission's:
+//! numbered, paged reads, symlink-contained, regular files only; `grep` and
+//! `glob` are read-only searches), all confined to the
 //! workspace root. The two sets share model-facing names, not function ids. Operational failures reply as structured payloads
 //! (`{"error":"PathEscapesWorkspace"}`) so the model sees them as tool
 //! results; only malformed requests fail the bus call.
@@ -284,7 +285,7 @@ fn searchReply(arena: std.mem.Allocator, gpa: std.mem.Allocator, outcome: ops.Te
         },
         .rejected => |msg| {
             defer gpa.free(msg);
-            return errorMessage(arena, "{s}", .{msg});
+            return errorMessage(arena, "{s}", .{try lossyUtf8(arena, msg)});
         },
     }
 }
@@ -1038,4 +1039,13 @@ test "grep over the bus: escapes, symlinks out and a bad regex are tool errors" 
     const malformed = try h.caller.call(ops.grep_function, "{\"path\":\"a.txt\"}");
     defer malformed.deinit(testing.allocator);
     try testing.expect(malformed == .err);
+}
+
+test "a refusal whose text has invalid UTF-8 is still valid JSON text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const msg = try testing.allocator.dupe(u8, "grep failed: grep: bad\xff name: Permission denied");
+    const reply = try searchReply(arena_state.allocator(), testing.allocator, .{ .rejected = msg });
+    try testing.expect(std.unicode.utf8ValidateSlice(reply));
+    try testing.expect(std.mem.indexOf(u8, reply, "bad\u{FFFD} name") != null);
 }

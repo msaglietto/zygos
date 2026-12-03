@@ -101,6 +101,8 @@ To rebuild today's seed and add one per-step restriction:
     .{ .tool = "read_file", .verdict = .allow },
     .{ .tool = "write_file", .verdict = .allow },
     .{ .tool = "edit_file", .verdict = .allow },
+    .{ .tool = "grep", .verdict = .allow },
+    .{ .tool = "glob", .verdict = .allow },
     .{ .tool = "web_fetch", .verdict = .allow },
     .{ .tool = "web_search", .verdict = .allow },
     .{ .tool = "output_recall", .verdict = .allow },

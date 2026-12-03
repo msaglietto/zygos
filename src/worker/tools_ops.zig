@@ -659,6 +659,20 @@ fn runCapture(
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
 ) OpsError!Captured {
+    var timed_out = false;
+    return runCaptureReport(gpa, exe, argv, cwd, timeout_ms, &timed_out);
+}
+
+/// `runCapture`, and `timed_out` says whether an `ExecFailed` was the deadline
+/// passing (true) or a pipe, fork, poll or read failure (false).
+fn runCaptureReport(
+    gpa: std.mem.Allocator,
+    exe: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    timeout_ms: u32,
+    timed_out: *bool,
+) OpsError!Captured {
     const envp = try scrubbedEnv(gpa);
     defer gpa.free(envp);
 
@@ -732,11 +746,18 @@ fn runCapture(
     var chunk: [16 * 1024]u8 = undefined;
     while (true) {
         const left = deadline - clock.monotonicMs();
-        if (left <= 0) return error.ExecFailed;
+        if (left <= 0) {
+            timed_out.* = true;
+            return error.ExecFailed;
+        }
         var poll_fds = [_]c.pollfd{.{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 }};
         const ready = c.poll(&poll_fds, 1, @intCast(@min(left, std.math.maxInt(c_int))));
         if (ready < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
-        if (ready <= 0) return error.ExecFailed;
+        if (ready == 0) {
+            timed_out.* = true;
+            return error.ExecFailed;
+        }
+        if (ready < 0) return error.ExecFailed;
         const n = read(fds[0], &chunk, chunk.len);
         if (n < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
         if (n < 0) return error.ExecFailed;
@@ -755,7 +776,10 @@ fn runCapture(
             break;
         }
         if (got < 0 and c._errno().* != @intFromEnum(c.E.INTR)) return error.ExecFailed;
-        if (clock.monotonicMs() >= deadline) return error.ExecFailed;
+        if (clock.monotonicMs() >= deadline) {
+            timed_out.* = true;
+            return error.ExecFailed;
+        }
         var no_fds: [0]c.pollfd = .{};
         _ = c.poll(&no_fds, 0, 5);
     }
@@ -794,8 +818,14 @@ fn shQuote(gpa: std.mem.Allocator, s: []const u8) OpsError![]u8 {
 pub const glob_function = "zygos::files::glob";
 pub const grep_function = "zygos::files::grep";
 
-/// Paths `glob` returns before it says how many more there were.
-pub const glob_entry_cap: usize = 500;
+/// Paths `glob` returns before it says how many more there were. Kept under the
+/// mission trim's 400-line limit, so the count note is never cut off.
+pub const glob_entry_cap: usize = 300;
+/// Most `/`-separated components a `glob` pattern may have, and the most a path
+/// handed to `globMatch` may have (a longer one never matches). The walk's
+/// depth cap keeps real paths well inside it.
+pub const glob_pattern_components_cap: usize = 64;
+const glob_path_components_cap: usize = 130;
 /// Directory entries one `glob` looks at, and the deepest directory it enters.
 const glob_visit_cap: usize = 200_000;
 const glob_depth_cap: usize = 64;
@@ -908,45 +938,51 @@ fn matchComponent(pat: []const u8, s: []const u8) bool {
     return pi == pat.len;
 }
 
-const Split = struct { head: []const u8, rest: ?[]const u8 };
+/// States (pattern component, path component) already tried and failed. A state
+/// is tried once, so the cost is bounded by the product of the two lengths
+/// however many `**` the pattern has.
+const FailedStates = [glob_pattern_components_cap + 1][glob_path_components_cap + 1]bool;
 
-fn splitFirst(s: []const u8) Split {
-    const slash = std.mem.indexOfScalar(u8, s, '/') orelse return .{ .head = s, .rest = null };
-    return .{ .head = s[0..slash], .rest = s[slash + 1 ..] };
-}
-
-/// `null` stands for "no components left".
-fn matchComponents(pat: ?[]const u8, path: ?[]const u8) bool {
-    const p = pat orelse return path == null;
-    const pc = splitFirst(p);
-    if (std.mem.eql(u8, pc.head, "**")) {
-        // A run of ** is one **: otherwise the search below is exponential.
-        var rest = pc.rest;
-        while (rest) |r| {
-            const next = splitFirst(r);
-            if (!std.mem.eql(u8, next.head, "**") or next.rest == null) break;
-            rest = next.rest;
-        }
+fn matchFrom(pcs: []const []const u8, scs: []const []const u8, pi: usize, si: usize, failed: *FailedStates) bool {
+    if (pi == pcs.len) return si == scs.len;
+    if (failed[pi][si]) return false;
+    const ok = if (std.mem.eql(u8, pcs[pi], "**")) blk: {
         // A trailing ** needs at least one component to take.
-        if (rest == null) return path != null;
-        var cur = path;
-        while (true) {
-            if (matchComponents(rest, cur)) return true;
-            const here = cur orelse return false;
-            cur = splitFirst(here).rest;
+        if (pi + 1 == pcs.len) break :blk si < scs.len;
+        var k = si;
+        while (k <= scs.len) : (k += 1) {
+            if (matchFrom(pcs, scs, pi + 1, k, failed)) break :blk true;
         }
-    }
-    const s = path orelse return false;
-    const sc = splitFirst(s);
-    if (!matchComponent(pc.head, sc.head)) return false;
-    return matchComponents(pc.rest, sc.rest);
+        break :blk false;
+    } else si < scs.len and matchComponent(pcs[pi], scs[si]) and matchFrom(pcs, scs, pi + 1, si + 1, failed);
+    if (!ok) failed[pi][si] = true;
+    return ok;
 }
 
 /// Does `path` (components joined by `/`) match the glob `pattern`? `*`, `?`
 /// and `[...]` never cross a `/`; a whole-component `**` matches any number of
-/// directories. See docs/specs/file-tools.md.
+/// directories. A pattern over `glob_pattern_components_cap` components, or a
+/// path over `glob_path_components_cap`, matches nothing. See
+/// docs/specs/file-tools.md.
 pub fn globMatch(pattern: []const u8, path: []const u8) bool {
-    return matchComponents(pattern, path);
+    var pcs: [glob_pattern_components_cap][]const u8 = undefined;
+    var scs: [glob_path_components_cap][]const u8 = undefined;
+    var np: usize = 0;
+    var ns: usize = 0;
+    var it = std.mem.splitScalar(u8, pattern, '/');
+    while (it.next()) |part| {
+        if (np == pcs.len) return false;
+        pcs[np] = part;
+        np += 1;
+    }
+    it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (ns == scs.len) return false;
+        scs[ns] = part;
+        ns += 1;
+    }
+    var failed: FailedStates = std.mem.zeroes(FailedStates);
+    return matchFrom(pcs[0..np], scs[0..ns], 0, 0, &failed);
 }
 
 const GlobWalk = struct {
@@ -1026,6 +1062,40 @@ const GlobWalk = struct {
     }
 };
 
+const git_path_refusal = "\"path\" must not be inside a .git directory.";
+
+/// Is any component of the path as given, or of its real form below the
+/// workspace root, named `.git` (in any letter case)? Both tools skip `.git`
+/// below the search root, so they refuse it as the root too.
+fn insideGit(given: []const u8, real_rel: []const u8) bool {
+    for ([_][]const u8{ given, real_rel }) |p| {
+        var it = std.mem.tokenizeScalar(u8, p, '/');
+        while (it.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".git")) return true;
+    }
+    return false;
+}
+
+/// What the real path `path` is as a search root: true for a directory, false
+/// for a regular file. A FIFO, socket or device (or anything that cannot be
+/// opened without waiting) is `NotRegular`; nothing is read from it.
+fn searchRootIsDir(gpa: std.mem.Allocator, path: []const u8) OpsError!bool {
+    const z = gpa.dupeZ(u8, path) catch return error.OutOfMemory;
+    defer gpa.free(z);
+    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+    if (fd < 0) {
+        if (errnoIs(.NXIO)) return error.NotRegular; // a socket
+        return failedOpen();
+    }
+    const mode = fdstat.modeOfFd(fd) orelse {
+        _ = c.close(fd);
+        return error.OpenFailed;
+    };
+    _ = c.close(fd);
+    if (fdstat.isRegular(mode)) return false;
+    if ((mode & 0o170000) == 0o040000) return true;
+    return error.NotRegular;
+}
+
 fn pathLess(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
@@ -1059,26 +1129,21 @@ pub fn shapeGlob(gpa: std.mem.Allocator, paths: []const []const u8, pattern: []c
 pub fn glob(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[]const u8) OpsError!TextOutcome {
     if (pattern.len == 0 or std.mem.indexOfScalar(u8, pattern, 0) != null)
         return rejectText(gpa, "\"pattern\" must be a non-empty glob such as \"src/**/*.zig\".", .{});
+    if (std.mem.count(u8, pattern, "/") >= glob_pattern_components_cap)
+        return rejectText(gpa, "\"pattern\" has more than {d} path components; use a shorter pattern.", .{glob_pattern_components_cap});
     var rel_path: []const u8 = ".";
     if (path) |p| if (p.len > 0) {
         rel_path = p;
     };
     const target = try resolveContained(gpa, ws, rel_path, .must_exist);
     defer gpa.free(target.path);
+    if (insideGit(rel_path, target.path[target.root_len..])) return rejectText(gpa, git_path_refusal, .{});
     const prefix = std.mem.trim(u8, target.path[target.root_len..], "/");
 
     var walk: GlobWalk = .{ .gpa = gpa, .pattern = pattern, .prefix = prefix };
     defer walk.deinit();
-    const z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
-    defer gpa.free(z);
-    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
-    if (fd < 0) return failedOpen();
-    const mode = fdstat.modeOfFd(fd) orelse {
-        _ = c.close(fd);
-        return error.OpenFailed;
-    };
-    _ = c.close(fd);
-    if (fdstat.isRegular(mode)) {
+    const is_dir = try searchRootIsDir(gpa, target.path);
+    if (!is_dir) {
         // A file as the search root is the only candidate, matched by its name.
         const base = std.fs.path.basename(target.path);
         if (globMatch(pattern, base)) {
@@ -1086,7 +1151,7 @@ pub fn glob(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[
             errdefer gpa.free(full);
             walk.found.append(gpa, full) catch return error.OutOfMemory;
         }
-    } else if ((mode & 0o170000) == 0o040000) {
+    } else {
         try walk.walk(target.path, "", 0);
     }
     std.mem.sort([]u8, walk.found.items, {}, pathLess);
@@ -1130,10 +1195,8 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capp
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "grep: ")) {
-            const clean = std.mem.replaceOwned(u8, gpa, line, root_slash, "") catch return error.OutOfMemory;
-            defer gpa.free(clean);
             if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
-            diag.appendSlice(gpa, clean) catch return error.OutOfMemory;
+            try appendWithoutRoot(gpa, &diag, line, root, root_slash);
             continue;
         }
         const rel = if (std.mem.startsWith(u8, line, root_slash)) line[root_slash.len..] else line;
@@ -1154,11 +1217,45 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capp
         matches.print(gpa, "[... {d}{s} more matching lines not shown; narrow with path, include or a more specific pattern ...]", .{
             omitted, if (capped) " or" else "",
         }) catch return error.OutOfMemory;
+    } else if (capped and matches.items.len > 0) {
+        matches.appendSlice(gpa, "[... grep's output reached its size limit, so more matching lines may not be shown; narrow with path, include or a more specific pattern ...]") catch return error.OutOfMemory;
     }
     const diag_text = std.mem.trim(u8, utf8Prefix(diag.items, grep_diag_cap), " \n");
     const diag_owned = gpa.dupe(u8, diag_text) catch return error.OutOfMemory;
     errdefer gpa.free(diag_owned);
     return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned };
+}
+
+/// `line` appended to `out` with `root/` removed and a bare `root` (followed by
+/// the end, `:` or a space) written as `.`, so no absolute workspace path is
+/// shown.
+fn appendWithoutRoot(gpa: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, root: []const u8, root_slash: []const u8) OpsError!void {
+    var i: usize = 0;
+    while (i < line.len) {
+        if (std.mem.startsWith(u8, line[i..], root_slash)) {
+            i += root_slash.len;
+            continue;
+        }
+        if (root.len > 0 and std.mem.startsWith(u8, line[i..], root)) {
+            const after = i + root.len;
+            if (after == line.len or line[after] == ':' or line[after] == ' ') {
+                out.append(gpa, '.') catch return error.OutOfMemory;
+                i = after;
+                continue;
+            }
+        }
+        out.append(gpa, line[i]) catch return error.OutOfMemory;
+        i += 1;
+    }
+}
+
+/// The matches, then grep's own errors (its diagnostics, or its exit status
+/// when it printed none) in a closing note. Owned.
+fn errorsNote(gpa: std.mem.Allocator, matches: []const u8, diagnostics: []const u8, exit_code: i32) OpsError![]u8 {
+    const sep: []const u8 = if (matches.len > 0 and matches[matches.len - 1] != '\n') "\n" else "";
+    if (diagnostics.len > 0)
+        return std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: {s} ...]", .{ matches, sep, diagnostics }) catch error.OutOfMemory;
+    return std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: exit status {d} ...]", .{ matches, sep, exit_code }) catch error.OutOfMemory;
 }
 
 /// The system grep, at a fixed absolute path.
@@ -1169,22 +1266,29 @@ fn grepBinary() ?[*:0]const u8 {
 }
 
 /// Search file contents with the system grep, no shell. The argv is fixed:
-/// `grep -rnIEH [-i] [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH`
+/// `grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH`
 /// (docs/specs/file-tools.md). `path` is held to the same containment as
 /// `read_file`; the reply's paths are workspace-relative.
 pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!TextOutcome {
     if (args.pattern.len == 0) return rejectText(gpa, "\"pattern\" must not be empty.", .{});
     if (std.mem.indexOfScalar(u8, args.pattern, 0) != null)
         return rejectText(gpa, "\"pattern\" must not be empty and cannot contain a NUL byte.", .{});
+    // grep splits -e on newlines: a trailing one would match every line.
+    if (std.mem.indexOfScalar(u8, args.pattern, '\n') != null)
+        return rejectText(gpa, "\"pattern\" must not contain a newline; search for one line at a time.", .{});
     const include: ?[]const u8 = if (args.include) |i| (if (i.len == 0) null else i) else null;
     if (include) |i| if (std.mem.indexOfScalar(u8, i, 0) != null)
         return rejectText(gpa, "\"include\" must not contain a NUL byte.", .{});
+    if (include) |i| if (std.mem.indexOfScalar(u8, i, '\n') != null)
+        return rejectText(gpa, "\"include\" must not contain a newline.", .{});
     var rel_path: []const u8 = ".";
     if (args.path) |p| if (p.len > 0) {
         rel_path = p;
     };
     const target = try resolveContained(gpa, ws, rel_path, .must_exist);
     defer gpa.free(target.path);
+    if (insideGit(rel_path, target.path[target.root_len..])) return rejectText(gpa, git_path_refusal, .{});
+    _ = try searchRootIsDir(gpa, target.path); // a FIFO, socket or device is refused here
     const root = target.path[0..target.root_len];
     const shown = if (target.path.len == target.root_len) "." else target.path[target.root_len + 1 ..];
 
@@ -1197,7 +1301,9 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     }
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     defer argv.deinit(gpa);
-    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH" };
+    // `-D skip`: a FIFO, socket or device met while walking is not opened (BSD
+    // grep's default would read it and block); GNU and BSD grep both take it.
+    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "-D", "skip" };
     for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
     if (include) |i| {
         const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
@@ -1227,8 +1333,10 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer gpa.free(root_z);
 
     const limit = @min(ws.shell_timeout_ms, grep_timeout_ms);
-    const ran = runCapture(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit) catch |err| switch (err) {
+    var timed_out = false;
+    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit, &timed_out) catch |err| switch (err) {
         error.ExecFailed => {
+            if (!timed_out) return rejectText(gpa, "grep could not run (its process or output pipe failed).", .{});
             if (limit % 1000 == 0)
                 return rejectText(gpa, "grep timed out after {d} s; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit / 1000});
             return rejectText(gpa, "grep timed out after {d} ms; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit});
@@ -1242,15 +1350,11 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     if (ran.exit_code == 0 or ran.exit_code == 1) {
         if (shape.matches.len == 0)
             return .{ .text = std.fmt.allocPrint(gpa, "No matches for \"{s}\" in {s}", .{ args.pattern, shown }) catch return error.OutOfMemory };
-        const sep: []const u8 = if (shape.matches[shape.matches.len - 1] == '\n') "" else "\n";
         if (shape.diagnostics.len > 0)
-            return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: {s} ...]", .{ shape.matches, sep, shape.diagnostics }) catch return error.OutOfMemory };
+            return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
         return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
     }
-    if (shape.matches.len > 0) {
-        const sep: []const u8 = if (shape.matches[shape.matches.len - 1] == '\n') "" else "\n";
-        return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: {s} ...]", .{ shape.matches, sep, shape.diagnostics }) catch return error.OutOfMemory };
-    }
+    if (shape.matches.len > 0) return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
     if (shape.diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
     return rejectText(gpa, "grep failed: {s}", .{shape.diagnostics});
 }
@@ -2290,8 +2394,9 @@ test "shapeGlob: the first glob_entry_cap paths, a count for the rest, and a cle
     defer testing.allocator.free(out);
     try testing.expectEqual(@as(usize, glob_entry_cap + 1), std.mem.count(u8, out, "\n") + 1);
     try testing.expect(std.mem.startsWith(u8, out, "f0000\nf0001\n"));
-    try testing.expect(std.mem.indexOf(u8, out, "f0499\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "f0500") == null);
+    try testing.expectEqual(@as(usize, 300), glob_entry_cap); // the mission trim keeps 400 lines
+    try testing.expect(std.mem.indexOf(u8, out, "f0299\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "f0300") == null);
     try testing.expect(std.mem.endsWith(u8, out, "[... 2 more not shown; narrow the pattern or path ...]"));
 
     const few = try shapeGlob(testing.allocator, names.items[0..2], "**", ".", false);
@@ -2508,20 +2613,154 @@ test "grep: paths that escape the workspace, directly or through a link, are ref
     try expectGrepText(ws, .{ .pattern = "plain" }, "src/a.txt:1:plain\n");
 }
 
-test "grep: a search that does not finish is killed at the time limit" {
+test "grep: a deadline that has passed is a timeout, and only then" {
     var t = try TestWs.init();
     defer t.deinit();
     var ws = try t.workspace();
-    // Reading a FIFO nobody writes to blocks for ever.
-    const fifo = try std.fmt.allocPrint(testing.allocator, "{s}/pipe", .{ws.root});
-    defer testing.allocator.free(fifo);
-    const fifo_z = try testing.allocator.dupeZ(u8, fifo);
-    defer testing.allocator.free(fifo_z);
-    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
-    ws.shell_timeout_ms = 300;
+    try writeFile(testing.allocator, ws, "a.txt", "x\n");
+    // No FIFO needed: a limit of zero has passed before the first read.
+    ws.shell_timeout_ms = 0;
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x" }), "grep timed out after 0 s");
+
+    // runCapture itself: a slow command is killed at the deadline and says so.
+    const slow = [_:null]?[*:0]const u8{ "sleep", "5" };
+    var timed_out = false;
     const started = clock.monotonicMs();
-    try expectRejectedText(try grepIn(ws, .{ .pattern = "x", .path = "pipe" }), "grep timed out after 300 ms");
-    try testing.expect(clock.monotonicMs() - started < 5000);
+    try testing.expectError(error.ExecFailed, runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200, &timed_out));
+    try testing.expect(timed_out);
+    try testing.expect(clock.monotonicMs() - started < 4000);
+
+    // A command that cannot be started is a failure that is not a timeout.
+    const none = [_:null]?[*:0]const u8{"nothing"};
+    timed_out = false;
+    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000, &timed_out);
+    defer testing.allocator.free(done.output);
+    try testing.expect(!timed_out);
+    try testing.expectEqual(@as(i32, 127), done.exit_code);
+}
+
+fn makeFifo(ws: Workspace, rel: []const u8) !void {
+    const abs = try ws.resolve(testing.allocator, rel);
+    defer testing.allocator.free(abs);
+    const z = try testing.allocator.dupeZ(u8, abs);
+    defer testing.allocator.free(z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(z, 0o600));
+}
+
+test "grep: a FIFO or a socket in the tree is skipped, not read" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    var ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "d/hit.txt", "needle\n");
+    try makeFifo(ws, "d/pipe");
+    // A socket, when the path fits sun_path.
+    const sock_path = try ws.resolve(testing.allocator, "d/sock");
+    defer testing.allocator.free(sock_path);
+    const sock = bindUnixSocket(sock_path);
+    defer if (sock) |fd| {
+        _ = c.close(fd);
+    };
+    ws.shell_timeout_ms = 3000;
+    const started = clock.monotonicMs();
+    try expectGrepText(ws, .{ .pattern = "needle" }, "d/hit.txt:1:needle\n");
+    try testing.expect(clock.monotonicMs() - started < 2500);
+}
+
+/// A listening-less unix socket file at `path`, or null when it cannot be made.
+fn bindUnixSocket(path: []const u8) ?c.fd_t {
+    var addr: c.sockaddr.un = std.mem.zeroes(c.sockaddr.un);
+    addr.family = c.AF.UNIX;
+    if (path.len >= addr.path.len) return null;
+    @memcpy(addr.path[0..path.len], path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return null;
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+        _ = c.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+test "grep and glob: a path that is neither a regular file nor a directory is refused" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    var ws = try t.workspace();
+    try makeFifo(ws, "pipe");
+    ws.shell_timeout_ms = 3000;
+    const started = clock.monotonicMs();
+    try testing.expectError(error.NotRegular, grepIn(ws, .{ .pattern = "x", .path = "pipe" }));
+    try testing.expectError(error.NotRegular, glob(testing.allocator, ws, "*", "pipe"));
+    try testing.expect(clock.monotonicMs() - started < 2500);
+}
+
+test "grep and glob: a path inside .git is refused, in any letter case" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, ".git/config", "needle\n");
+    try writeFile(testing.allocator, ws, "sub/.GIT/x.txt", "needle\n");
+    try writeFile(testing.allocator, ws, "ok.txt", "needle\n");
+    for ([_][]const u8{ ".git", ".git/config", "sub/.GIT", "sub/.GIT/x.txt", "./.git/" }) |p| {
+        try expectRejectedText(try grepIn(ws, .{ .pattern = "needle", .path = p }), "\"path\" must not be inside a .git directory");
+        try expectRejectedText(try glob(testing.allocator, ws, "*", p), "\"path\" must not be inside a .git directory");
+    }
+    try expectGrepText(ws, .{ .pattern = "needle", .path = "ok.txt" }, "ok.txt:1:needle\n");
+}
+
+test "grep: a newline in the pattern or in include is refused" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x\ny\n");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x\n" }), "\"pattern\" must not contain a newline");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x\ny" }), "\"pattern\" must not contain a newline");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x", .include = "*.txt\n" }), "\"include\" must not contain a newline");
+}
+
+test "shapeGrep: output the child had to cut says so even when few lines are shown" {
+    const raw = "/r/m.js:1:" ++ "z" ** 400 ++ "\n/r/m.js:2:short\n";
+    const s = try shapeGrep(testing.allocator, raw, "/r", true);
+    defer s.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, s.matches, "m.js:2:short\n") != null);
+    try testing.expect(std.mem.endsWith(u8, s.matches, "more matching lines may not be shown; narrow with path, include or a more specific pattern ...]"));
+    const plain = try shapeGrep(testing.allocator, raw, "/r", false);
+    defer plain.deinit(testing.allocator);
+    try testing.expect(std.mem.endsWith(u8, plain.matches, "short\n"));
+}
+
+test "shapeGrep: the workspace root, with or without a slash, never reaches a diagnostic" {
+    const raw = "grep: /r/src/c: Permission denied\ngrep: /r: Is a directory\ngrep: /rx/y: odd\n";
+    const s = try shapeGrep(testing.allocator, raw, "/r", false);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqualStrings("grep: src/c: Permission denied\ngrep: .: Is a directory\ngrep: /rx/y: odd", s.diagnostics);
+}
+
+test "errorsNote: grep's exit status stands in for a diagnostic it did not print" {
+    const a = try errorsNote(testing.allocator, "p:1:x\n", "", 2);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("p:1:x\n[... grep reported errors: exit status 2 ...]", a);
+    const b = try errorsNote(testing.allocator, "p:1:x", "grep: q: bad", 2);
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("p:1:x\n[... grep reported errors: grep: q: bad ...]", b);
+}
+
+test "globMatch: a pattern with many ** over a deep path answers at once" {
+    const pattern = "**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/b";
+    const path = "a/" ** 47 ++ "a";
+    const started = clock.monotonicMs();
+    try expectGlob(pattern, path, false);
+    try expectGlob(pattern, path ++ "/b", true);
+    try testing.expect(clock.monotonicMs() - started < 500);
+}
+
+test "glob: a pattern with more components than the limit is refused" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x\n");
+    const many = "a/" ** glob_pattern_components_cap ++ "a";
+    try expectRejectedText(try glob(testing.allocator, ws, many, null), "\"pattern\" has more than");
+    try expectGlobText(ws, "a.txt", null, "a.txt\n");
 }
 
 test "shapeGrep: strips the root, cuts long lines, caps lines and bytes, splits diagnostics" {
