@@ -43,8 +43,9 @@ pub const Step = struct {
 
 /// A command step's limit when `.timeout_ms` is absent.
 pub const default_check_timeout_ms: u32 = 600_000;
-/// The longest limit a configuration may ask for: the bus invoke ceiling
-/// (`ZYGOS_INVOKE_TIMEOUT_MS`, one hour by default) would cut a longer one.
+/// The longest limit a configuration may ask for. The check's own bus timeout
+/// (`mission_boot.check_invoke_timeout_ms`, this limit plus a margin) outlives
+/// it, so `ZYGOS_INVOKE_TIMEOUT_MS` never cuts a check.
 pub const max_check_timeout_ms: u32 = 3_600_000;
 
 /// One configured entry before validation. The CLI fills `definition_path`
@@ -94,6 +95,9 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
     if (entries.len == 0) return refuse(arena, "steps: empty", .{});
     const steps = try arena.alloc(Step, entries.len);
     var has_executor = false;
+    // A verifier since the last executor: a check after it would rework to that
+    // executor through the verifier, whose pass resets the failure count.
+    var verifier_since_executor = false;
     for (entries, steps, 0..) |e, *out, i| {
         if (e.unknown_key) |k| return refuse(arena, "steps[{d}]: unknown key \"{s}\"", .{ i, k });
         const id = e.id orelse return refuse(arena, "steps[{d}]: missing id", .{i});
@@ -107,6 +111,7 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
                 // Nothing before it could take a failure back: fail closed here
                 // rather than let a failing check advance to the gate.
                 .ok => |step| if (has_executor) {
+                    if (verifier_since_executor) return refuse(arena, "steps[{d}]: command after a verifier with no executor between", .{i});
                     out.* = step;
                 } else return refuse(arena, "steps[{d}]: command before any executor", .{i}),
             }
@@ -138,7 +143,10 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
             return refuse(arena, "steps[{d}]: definition hash mismatch", .{i});
         }
 
-        if (kind == .executor) has_executor = true;
+        if (kind == .executor) {
+            has_executor = true;
+            verifier_since_executor = false;
+        } else if (kind == .verifier) verifier_since_executor = true;
         out.* = .{ .id = id, .kind = kind, .system = e.system, .definition_sha256 = sha, .tools = tools };
     }
     if (!has_executor) return refuse(arena, "steps: no executor", .{});
@@ -320,7 +328,6 @@ pub fn parseZon(scratch: std.mem.Allocator, arena: std.mem.Allocator, text: [:0]
 // ===========================================================================
 
 const model = @import("model.zig");
-const policy_config = @import("../policy_config.zig");
 
 pub const Task = model.Task;
 
@@ -798,6 +805,7 @@ pub fn fixTail(output: []const u8) []const u8 {
     const lines = tailLines(output, check_fix_lines);
     if (lines.len <= check_fix_max_bytes) return lines;
     var start = lines.len - check_fix_max_bytes;
+    if (lines[start - 1] == '\n') return lines[start..];
     if (std.mem.indexOfScalarPos(u8, lines, start, '\n')) |nl| return lines[nl + 1 ..];
     while (start < lines.len and (lines[start] & 0xC0) == 0x80) start += 1;
     return lines[start..];
@@ -1640,6 +1648,7 @@ test "built-in file + appended contract equals the legacy defaultSystem text byt
 }
 
 test "the built-in executor prompt names every built-in tool the executor is offered" {
+    const policy_config = @import("../policy_config.zig");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2025,10 +2034,28 @@ test "a command step before any executor is refused: it could not send a failure
     try expectRefusal(&.{ .{ .id = "planner" }, .{ .id = "check", .command = "true" }, .{ .id = "executor" } }, "steps[1]: command before any executor");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    // After an executor, anywhere: a second check, or one after the verifier, is fine.
+    // After an executor, with no verifier between: a second check is fine.
     _ = try expectOk(arena_state.allocator(), &.{
-        .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "verifier" }, .{ .id = "lint", .command = "true" },
+        .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "lint", .command = "true" }, .{ .id = "verifier" },
     });
+}
+
+test "a command step after a verifier with no executor between is refused: the verifier's pass would reset the failure count" {
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .id = "verifier" }, .{ .id = "lint", .command = "exit 1" } }, "steps[2]: command after a verifier with no executor between");
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "verifier" }, .{ .id = "lint", .command = "true" } }, "steps[3]: command after a verifier with no executor between");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    _ = try expectOk(arena_state.allocator(), &.{ .{ .id = "executor" }, .{ .id = "lint", .command = "true" }, .{ .id = "verifier" } });
+    _ = try expectOk(arena_state.allocator(), &.{
+        .{ .id = "executor" }, .{ .id = "verifier" }, .{ .id = "executor" }, .{ .id = "lint", .command = "true" }, .{ .id = "verifier" },
+    });
+}
+
+test "fixTail keeps the whole line the cut lands just before" {
+    const input = "a\n" ++ ("x" ** 16384) ++ "\n" ++ ("y" ** 16383);
+    const tail = fixTail(input);
+    try testing.expect(std.mem.startsWith(u8, tail, "xxxx"));
+    try testing.expectEqual(@as(usize, 16384 + 1 + 16383), tail.len);
 }
 
 test "checkReworkTarget is the last executor before the check, never a later one" {

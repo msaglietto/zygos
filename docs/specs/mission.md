@@ -77,6 +77,7 @@ naming the entry, when:
 | `.timeout_ms` not an integer in 1..3600000 | `steps[i]: bad timeout` |
 | `.timeout_ms` without `.command` | `steps[i]: timeout without command` |
 | `.command` with no `executor` before it in the list | `steps[i]: command before any executor` |
+| `.command` after a `verifier` with no `executor` between them | `steps[i]: command after a verifier with no executor between` |
 
 ### Definitions (agent prompts)
 
@@ -100,11 +101,12 @@ naming the entry, when:
   reproduces today's `playbook.defaultSystem` text byte-for-byte, so the
   default pipeline's prompts do not change, except the executor's (see
   below). `executor` and custom kinds get no appended contract.
-- **Executor prompt.** `agents/executor.md` is a working prompt (about 25
+- **Executor prompt.** `agents/executor.md` is a working prompt (about 20
   lines): look before changing (`read_file`, `rg`/`grep` in `bash`), change
   with `edit_file`, create with `write_file`, run the tests or build after a
-  change, read an error before retrying, never sleep or wait, use
-  `output_recall` instead of re-running a shortened command, use
+  change, read an error and change something before retrying a failed
+  command, never sleep or wait, use `output_recall` (when the marker names
+  an id) instead of re-running a shortened command, use
   `web_search`/`web_fetch` only for outside information, and stop with a
   summary. A test fails when it does not name (in backticks) every tool in
   `policy_config.base_offered`, so a built-in tool cannot ship without
@@ -337,7 +339,11 @@ lets its exit code decide.
   move the cursor forward past the check and on to the gate (a check that
   failed would then reach `done`). A pinned list that somehow has none (a
   hand-edited `mission.json`) ends `failed`, stop `escalated`, never reworks
-  forward. The fix task's text names the check and its verdict, points at the
+  forward. A check is also refused after a verifier with no executor between
+  them: the rework would run that verifier, whose pass resets the failure
+  count, so a check that always fails would burn every role turn instead of
+  escalating. A check runs no role turn, so the role-turn budget never stops
+  the mission at a check. The fix task's text names the check and its verdict, points at the
   artifact, and carries the **last 200 lines** of the redacted output, and at
   most 32 KiB of them (cut at a line start, else at a UTF-8 boundary), so a
   few very long lines cannot make a task the context assembler cannot fit. The

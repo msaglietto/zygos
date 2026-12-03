@@ -34,7 +34,7 @@ zygos mission trace <planning-dir> --transcript <turn_id>
   (`trace.md`, "Transcripts") with terminal control bytes removed, instead of
   the event log. Turn ids are `t<n>-<role>` (`t003-executor`); the `role_turn`
   number of a `role_start` event is the `<n>`. An id with bytes outside
-  letters, digits, `_`, `-` and `.`, or a leading `.` or `..`, is refused
+  letters, digits, `_`, `-` and `.`, or a leading `.`, or `..` anywhere in the id, is refused
   (exit 2); an id with no file, or a directory where the file should be,
   prints the folder searched and exits 2. `events.jsonl` need not exist. The
   flag is `trace` only and cannot be combined with `--format` (usage, exit 2).

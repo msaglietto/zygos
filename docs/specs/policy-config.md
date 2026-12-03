@@ -62,7 +62,7 @@ No `.policy` key ⇒ the CLI seeds `policySeed(mcp_names)`. Since 10b
 `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }`
 (`docs/specs/command-risk.md`, "Built-in default"; the allow-all
 `.policy` restores the old behavior). The rest is what it always was: `bash`, `read_file`,
-`write_file`, `edit_file` (added in 6.3.0), `web_fetch`,
+`write_file`, `edit_file` (added in 7.0.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written and the start request is
 unchanged. An absent block no longer means every bash call is allowed: a
@@ -152,7 +152,7 @@ Decisions in that table:
   - `read_file`, `write_file` and `edit_file` are offered to mission steps
     (docs/specs/file-tools.md), so a rule naming them, or `zygos::files::*`,
     is accepted. They live in the `zygos::files::` namespace on purpose: a
-    pre-6.3 rule such as `zygos::tools::*` (allow) matches the bash id and
+    pre-7.0 rule such as `zygos::tools::*` (allow) matches the bash id and
     is accepted, but does not match the file tools, which stay denied until a
     rule lists them (or `*`). A rule naming `zygos::tools::read_file` or
     `zygos::tools::write_file` (the bench's ids, not offered in a mission)

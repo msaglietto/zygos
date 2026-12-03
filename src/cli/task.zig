@@ -501,10 +501,16 @@ fn runLive(gpa: std.mem.Allocator, parsed: RunArgs) u8 {
     };
     defer gpa.free(toml);
     var diag: zygos.providers_catalog.Diag = .{};
-    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, &diag) catch {
-        var msg_buf: [320]u8 = undefined;
-        eprint("task: provider catalog refused: {s}\n", .{diag.describe(&msg_buf)});
-        return 2;
+    var catalog = zygos.providers_catalog.Catalog.parse(gpa, toml, &diag) catch |err| switch (err) {
+        error.OutOfMemory => {
+            eprint("task: out of memory\n", .{});
+            return 1;
+        },
+        else => {
+            var msg_buf: [320]u8 = undefined;
+            eprint("task: provider catalog refused: {s}\n", .{diag.describe(&msg_buf)});
+            return 2;
+        },
     };
     defer catalog.deinit();
 

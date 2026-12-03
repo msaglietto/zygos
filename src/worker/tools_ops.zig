@@ -61,7 +61,7 @@ fn scrubbedEnv(gpa: std.mem.Allocator) error{OutOfMemory}![]?[*:0]const u8 {
 
 extern "c" fn read(fd: c.fd_t, buf: [*]u8, n: usize) isize;
 
-pub const OpsError = error{ OutOfMemory, PathEscapesWorkspace, NotFound, AccessDenied, ExecFailed, TooLarge, NotText, NotRegular, OutsideWorkspace, OpenFailed };
+pub const OpsError = error{ OutOfMemory, PathEscapesWorkspace, NotFound, AccessDenied, ExecFailed, TooLarge, NotText, NotRegular, OutsideWorkspace, OpenFailed, ProtectedPath };
 
 pub const read_cap = 4 * 1024 * 1024; // readFile → TooLarge beyond this
 pub const output_cap = 1024 * 1024; // bash output truncated (not an error)
@@ -83,6 +83,9 @@ pub const Workspace = struct {
     /// Absolute, canonical workspace root, no trailing slash.
     root: []const u8,
     shell_timeout_ms: u32 = 120_000,
+    /// Real paths of folders the mission write and edit refuse to touch (see
+    /// `refuseProtected`). The bench tools never look at it.
+    protected: []const []const u8 = &.{},
 
     pub fn init(root: []const u8) Workspace {
         std.debug.assert(root.len > 1 and root[0] == '/');
@@ -198,8 +201,8 @@ pub const edit_function = "zygos::files::edit_file";
 pub const check_function = "zygos::checks::run";
 
 /// Lines `readNumbered` returns when the caller names no `limit`. Chosen so a
-/// default read plus its note stays inside the mission's trim budget (400
-/// lines): a default read is never elided by the output trim.
+/// default read plus its note fits the mission trim's line budget (400 lines).
+/// The trim also caps bytes (64 KiB), so very long lines can still be cut.
 pub const read_default_limit: usize = 300;
 /// Bytes of one line `readNumbered` keeps before it cuts the rest.
 pub const read_line_cap: usize = 2000;
@@ -233,8 +236,26 @@ fn failedOpen() OpsError {
     return error.OpenFailed;
 }
 
-fn isInside(root: []const u8, path: []const u8) bool {
+pub fn isInside(root: []const u8, path: []const u8) bool {
     return std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/');
+}
+
+/// `path` made real: symlinks followed, `.`, `//`, trailing slashes and (on a
+/// case-insensitive volume) letter case normalized. The path must exist:
+/// `NotFound` otherwise. Owned.
+pub fn realPath(gpa: std.mem.Allocator, path: []const u8) error{ OutOfMemory, NotFound }![]u8 {
+    const z = try gpa.dupeZ(u8, path);
+    defer gpa.free(z);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = realpath(z, &buf) orelse return error.NotFound;
+    return gpa.dupe(u8, std.mem.span(p));
+}
+
+/// `ProtectedPath` when the real path `real` is a protected folder or under one.
+fn refuseProtected(ws: Workspace, real: []const u8) OpsError!void {
+    for (ws.protected) |p| {
+        if (isInside(p, real)) return error.ProtectedPath;
+    }
 }
 
 const Contained = struct {
@@ -252,6 +273,8 @@ const Existence = enum { must_exist, may_create };
 /// root. A dangling link is refused: writing through it would create its target.
 /// Only the mission file tools call this; the bench tools keep the lexical rule.
 fn resolveContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8, existence: Existence) OpsError!Contained {
+    // libc would see only the part before a NUL byte.
+    if (std.mem.indexOfScalar(u8, rel_path, 0) != null) return error.PathEscapesWorkspace;
     const abs = try ws.resolve(gpa, rel_path);
     defer gpa.free(abs);
     const root_z = gpa.dupeZ(u8, ws.root) catch return error.OutOfMemory;
@@ -390,12 +413,13 @@ pub fn readNumbered(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8,
 pub fn writeFileContained(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8, content: []const u8) OpsError!void {
     const target = try resolveContained(gpa, ws, rel_path, .may_create);
     defer gpa.free(target.path);
+    try refuseProtected(ws, target.path);
 
     var end: usize = target.root_len + 1;
     while (std.mem.indexOfScalarPos(u8, target.path, end, '/')) |slash| : (end = slash + 1) {
         const dir_z = gpa.dupeZ(u8, target.path[0..slash]) catch return error.OutOfMemory;
         defer gpa.free(dir_z);
-        _ = c.mkdir(dir_z, 0o755); // EEXIST is fine
+        if (c.mkdir(dir_z, 0o755) != 0 and !errnoIs(.EXIST)) return failedOpen();
     }
 
     const path_z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
@@ -498,6 +522,7 @@ pub fn editFile(
 
     const loaded = try loadContained(gpa, ws, rel_path);
     defer loaded.deinit(gpa);
+    try refuseProtected(ws, loaded.real);
     const content = loaded.content;
     if (!isText(content)) {
         return reject(gpa, "{s} is not UTF-8 text, so edit_file will not change it. Use bash for binary files.", .{rel_path});
@@ -553,7 +578,7 @@ fn replaceAtomically(gpa: std.mem.Allocator, real: []const u8, mode: u32, conten
     const slash = std.mem.lastIndexOfScalar(u8, real, '/').?;
     var tries: u32 = 0;
     while (tries < 8) : (tries += 1) {
-        const tmp = std.fmt.allocPrintSentinel(gpa, "{s}/.{s}.zygos-edit-{d}", .{ real[0..slash], real[slash + 1 ..], temp_counter.fetchAdd(1, .monotonic) }, 0) catch return error.OutOfMemory;
+        const tmp = std.fmt.allocPrintSentinel(gpa, "{s}/.zygos-edit-{d}", .{ real[0..slash], temp_counter.fetchAdd(1, .monotonic) }, 0) catch return error.OutOfMemory;
         defer gpa.free(tmp);
         const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
         if (fd < 0) {
@@ -564,11 +589,15 @@ fn replaceAtomically(gpa: std.mem.Allocator, real: []const u8, mode: u32, conten
         defer if (!ok) {
             _ = c.unlink(tmp);
         };
-        {
-            defer _ = c.close(fd);
-            try writeAll(fd, content);
-            if (c.fchmod(fd, @intCast(mode)) != 0) return error.AccessDenied;
-        }
+        // Closed exactly once, and checked: a deferred write error (EIO) can
+        // surface only at close, and must not rename a bad temp over `real`.
+        const written: OpsError!void = blk: {
+            writeAll(fd, content) catch |e| break :blk e;
+            if (c.fchmod(fd, @intCast(mode)) != 0) break :blk error.AccessDenied;
+        };
+        const closed = c.close(fd) == 0;
+        try written;
+        if (!closed) return error.AccessDenied;
         const real_z = gpa.dupeZ(u8, real) catch return error.OutOfMemory;
         defer gpa.free(real_z);
         if (c.rename(tmp, real_z) != 0) return error.AccessDenied;
@@ -1085,7 +1114,10 @@ test "editFile: the file mode is kept" {
     defer testing.allocator.free(abs_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(abs_z, 0o750));
     _ = try editFile(testing.allocator, ws, "run.sh", "echo old", "echo new", false);
-    const mode = fdstat.modeOfPath(abs_z) orelse return error.TestUnexpectedResult;
+    const fd = c.open(abs_z, .{ .ACCMODE = .RDONLY });
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    const mode = fdstat.modeOfFd(fd) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0o750), mode & 0o777);
 }
 
@@ -1326,6 +1358,72 @@ test "editFile: a failed write leaves the original intact and no temp file behin
         if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) entries += 1;
     }
     try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "replaceAtomically: a rename that fails removes the temp file" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "d/target/x", "x");
+    const dir = try ws.resolve(testing.allocator, "d");
+    defer testing.allocator.free(dir);
+    const real = try ws.resolve(testing.allocator, "d/target");
+    defer testing.allocator.free(real);
+
+    // rename(file, non-empty directory) fails after the temp file exists.
+    try testing.expectError(error.AccessDenied, replaceAtomically(testing.allocator, real, 0o644, "new"));
+    const dir_z = try testing.allocator.dupeZ(u8, dir);
+    defer testing.allocator.free(dir_z);
+    const d = c.opendir(dir_z) orelse return error.OpenDirFailed;
+    defer _ = c.closedir(d);
+    while (c.readdir(d)) |e| {
+        const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
+        try testing.expect(!std.mem.startsWith(u8, name, ".zygos-edit-"));
+    }
+}
+
+test "bench writeFile: a parent that is a regular file is AccessDenied, as it always was" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x");
+    try testing.expectError(error.AccessDenied, writeFile(testing.allocator, ws, "a.txt/sub/c.txt", "y"));
+}
+
+test "editFile: a file with a 250-byte name can be edited (the temp name does not echo it)" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const name = "n" ** 246 ++ ".txt";
+    try writeFile(testing.allocator, ws, name, "old\n");
+    const out = try editFile(testing.allocator, ws, name, "old", "new", false);
+    try testing.expectEqual(@as(usize, 1), out.replaced);
+    const got = try editBytes(ws, name);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("new\n", got);
+}
+
+test "writeFileContained: a parent that is a regular file is NotFound, not swallowed" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x");
+    try testing.expectError(error.NotFound, writeFileContained(testing.allocator, ws, "a.txt/child.txt", "y"));
+}
+
+test "writeFileContained: an unwritable parent directory is AccessDenied" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "ro/a.txt", "x");
+    const dir = try ws.resolve(testing.allocator, "ro");
+    defer testing.allocator.free(dir);
+    const dir_z = try testing.allocator.dupeZ(u8, dir);
+    defer testing.allocator.free(dir_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(dir_z, 0o555));
+    defer _ = c.chmod(dir_z, 0o755);
+    try testing.expectError(error.AccessDenied, writeFileContained(testing.allocator, ws, "ro/sub/b.txt", "y"));
 }
 
 test "editFile: a successful edit leaves no temp file and the mode of the original" {
@@ -1598,4 +1696,31 @@ test "bash: a trailing comment in the command does not swallow the wrapper's clo
     defer testing.allocator.free(res.output);
     try testing.expectEqual(@as(i32, 0), res.exit_code);
     try testing.expectEqualStrings("hi\n", res.output);
+}
+
+test "bash: a trailing backslash in the command continues into an empty line, not the wrapper's paren" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const res = try bash(testing.allocator, ws, "echo hi \\");
+    defer testing.allocator.free(res.output);
+    try testing.expectEqual(@as(i32, 0), res.exit_code);
+    try testing.expectEqualStrings("hi\n", res.output);
+}
+
+test "readNumbered: a protected folder can still be read" {
+    var t = TestWs.init() catch unreachable;
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, ".planning/control.jsonl", "orig\n");
+    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{ws.root});
+    defer testing.allocator.free(plan);
+    const guards = [_][]const u8{plan};
+    var guarded = ws;
+    guarded.protected = &guards;
+
+    const out = try readNumbered(testing.allocator, guarded, ".planning/control.jsonl", 1, 10);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("     1\torig\n", out);
+    try testing.expectError(error.ProtectedPath, writeFileContained(testing.allocator, guarded, ".planning/control.jsonl", "x"));
 }

@@ -216,8 +216,32 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     }
 
     const turns = zygos.turn.TurnOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
+    // A queue's item folders are created now, before any executor runs, so
+    // each can be protected exactly. One stamp serves the whole queue.
+    var queue_roots: std.ArrayList([]const u8) = .empty;
+    if (queue_mode) {
+        const queue_stamp: ?[]const u8 = if (run_stamp) (gpa.dupe(u8, runStamp()) catch return oom()) else null;
+        for (brief_paths.items) |qpath| {
+            const item_root = zygos.mission_boot.queueItemRoot(gpa, planning_base, stem(qpath), queue_stamp) catch return oom();
+            if (!makePlanningDirs(item_root)) {
+                eprint("mission: cannot create planning folder {s}\n", .{item_root});
+                return 2;
+            }
+            queue_roots.append(gpa, item_root) catch return oom();
+        }
+    }
     const tools = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, workspace) catch return boot_fail();
-    _ = tools;
+    // The planning folder holds the control channel: the file tools may not
+    // change it (a no-op when it is outside the workspace, as with a worktree).
+    // A queue protects every item's folder now, before any executor runs. A
+    // folder that cannot be protected refuses the run (fail closed).
+    tools.protectMission(queue_mode, planning, queue_roots.items) catch |err| switch (err) {
+        error.OutOfMemory => return oom(),
+        error.NotFound => {
+            eprint("mission: cannot protect the planning folder (it must exist)\n", .{});
+            return 2;
+        },
+    };
 
     // ---- MCP servers (.mcp_servers in zygos.zon): spawn + handshake ---------
     // A configured-but-broken server refuses the run (fail closed); its tools
@@ -289,7 +313,8 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     // The mission executor is offered `output_recall` (start.zig), so a
     // shortened result may carry an id for it, unless the effective policy
     // would deny the call: then the marker would advertise an unusable tool.
-    if (zygos.policy_config.recallAllowed(policy_rules, step_ids)) trim.enableRecall();
+    const recall_steps = zygos.mission_boot.toolStepIds(gpa, steps orelse &zygos.mission.pipeline.default_pipeline) catch return oom();
+    if (zygos.policy_config.recallAllowed(policy_rules, recall_steps)) trim.enableRecall();
     const orch = zygos.mission.MissionOrchestrator.start(gpa, &actor, &registry) catch return boot_fail();
     _ = orch;
     const caller = zygos.inproc.Worker.spawn(gpa, &actor, &registry, "mission-cli") catch return boot_fail();
@@ -422,12 +447,9 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     if (queue_mode) {
         installSigint();
         var worst: u8 = 0;
-        for (brief_paths.items, brief_texts.items) |qpath, qtext| {
+        for (brief_paths.items, brief_texts.items, queue_roots.items) |qpath, qtext, root| {
             if (sigint_hits.load(.acquire) > 0) break;
             const mid = stem(qpath);
-            var root = std.fmt.allocPrint(gpa, "{s}-{s}", .{ planning_base, mid }) catch return oom();
-            if (run_stamp)
-                root = std.fmt.allocPrint(gpa, "{s}-{s}", .{ root, runStamp() }) catch return oom();
             var busy_buf: [32]u8 = undefined;
             const claim_fd = claimPlanningRoot(root, &busy_buf) orelse {
                 eprint("mission: cannot claim {s} (holder: {s}); skipping {s}\n", .{ root, std.mem.sliceTo(&busy_buf, 0), qpath });
@@ -473,7 +495,14 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
             var q_bash = bash_desc;
             if (zygos.mission_boot.worktreeEnabled(env)) {
                 const q_workspace = setupWorktree(gpa, cwd, root) orelse return 2;
-                _ = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, q_workspace) catch return boot_fail();
+                const q_tools = zygos.tools.ToolsWorker.start(gpa, &actor, &registry, q_workspace) catch return boot_fail();
+                q_tools.protectMission(true, root, queue_roots.items) catch |err| switch (err) {
+                    error.OutOfMemory => return oom(),
+                    error.NotFound => {
+                        eprint("mission: cannot protect the planning folder (it must exist)\n", .{});
+                        return 2;
+                    },
+                };
                 q_bash = bashDesc(gpa, q_workspace) catch return oom();
             }
 
@@ -785,7 +814,7 @@ fn runTrace(gpa: std.mem.Allocator, target: []const u8, format: zygos.mission_bo
     const arena = arena_state.allocator();
     if (transcript) |id| {
         // No events.jsonl needed: a planning folder holds the transcripts.
-        const dir = if (std.mem.endsWith(u8, target, ".jsonl")) (std.fs.path.dirname(target) orelse ".") else std.mem.trimEnd(u8, target, "/");
+        const dir = zygos.transcript.planningDirOf(target);
         const body = zygos.transcript.readScrubbed(arena, dir, id) catch |err| {
             switch (err) {
                 error.OutOfMemory => return oom(),
@@ -864,19 +893,26 @@ fn fileExists(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) bool {
     return true;
 }
 
+/// `mkdir -p planning` (mode 0o700); a folder that already exists is fine.
+fn makePlanningDirs(planning: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var end: usize = 1;
+    while (end <= planning.len) : (end += 1) {
+        if (end == planning.len or planning[end] == '/') {
+            const dir = std.fmt.bufPrintZ(&path_buf, "{s}", .{planning[0..end]}) catch return false;
+            if (std.c.mkdir(dir, 0o700) != 0 and std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return false;
+        }
+    }
+    return true;
+}
+
 /// The lock file is permanent: unlinking it would let two contenders lock
 /// different inodes. Closing the descriptor releases the claim, including
 /// on process death. CLOEXEC prevents shell/MCP children retaining it.
 fn claimPlanningRoot(planning: []const u8, busy_buf: *[32]u8) ?std.c.fd_t {
     @memcpy(busy_buf[0..8], "unknown\x00");
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var end: usize = 1;
-    while (end <= planning.len) : (end += 1) {
-        if (end == planning.len or planning[end] == '/') {
-            const dir = std.fmt.bufPrintZ(&path_buf, "{s}", .{planning[0..end]}) catch return null;
-            if (std.c.mkdir(dir, 0o700) != 0 and std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return null;
-        }
-    }
+    if (!makePlanningDirs(planning)) return null;
     const path = std.fmt.bufPrintZ(&path_buf, "{s}/claim", .{planning}) catch return null;
     const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return null;

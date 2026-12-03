@@ -34,8 +34,10 @@ pub fn main(init: std.process.Init) !void {
     const cat_text = readWholeFile(gpa, cat_path) orelse
         skip("cannot read provider catalog {s}", .{cat_path});
     var diag: zygos.providers_catalog.Diag = .{};
-    var catalog = zygos.providers_catalog.Catalog.parse(gpa, cat_text, &diag) catch
-        skip("{s}:{d}: {s}", .{ cat_path, diag.line, diag.message });
+    var catalog = zygos.providers_catalog.Catalog.parse(gpa, cat_text, &diag) catch {
+        var msg_buf: [320]u8 = undefined;
+        skip("{s}: {s}", .{ cat_path, diag.describe(&msg_buf) });
+    };
 
     const pa = findBySlug(gpa, &catalog, want_a) orelse unknownSlug(gpa, &catalog, want_a);
     const pb = findBySlug(gpa, &catalog, want_b) orelse unknownSlug(gpa, &catalog, want_b);

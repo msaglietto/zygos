@@ -31,9 +31,10 @@ pub fn trimRead(arena: std.mem.Allocator, text: []const u8, limits: Limits) erro
 }
 
 /// A mission `read_file` reply (numbered, paged lines): same exact-slice
-/// elision as `trimRead`. The marker cannot name file line numbers, since the
-/// reply may start at an `offset`, so it counts reply lines and points at
-/// `offset`/`limit`; a numbered read is never the input of `write_file`
+/// elision as `trimRead`. The marker names the file line numbers it elided
+/// (read from the `cat -n` prefixes, since the reply may start at an `offset`)
+/// and points at `offset`/`limit`; when the lines carry no numbers it falls
+/// back to counting reply lines. A numbered read is never the input of `write_file`
 /// (`edit_file` needs only the text it changes), so it does not warn about that.
 pub fn trimReadNumbered(arena: std.mem.Allocator, text: []const u8, limits: Limits) error{OutOfMemory}![]const u8 {
     return elide(arena, text, limits, .read_numbered);
@@ -169,7 +170,7 @@ fn leadingNumber(line: []const u8) ?usize {
 /// and a `limit` that keeps a re-read of the gap inside the line budget.
 fn numberedRange(text: []const u8, starts: []const usize, limits: Limits) ?struct { first: usize, last: usize, limit: usize } {
     const first_idx = limits.head_lines;
-    if (starts.len < limits.tail_lines + 1 or starts.len - limits.tail_lines <= first_idx + 1) return null;
+    if (starts.len < limits.tail_lines + 1 or starts.len - limits.tail_lines <= first_idx) return null;
     const last_idx = starts.len - limits.tail_lines - 1;
     const first = leadingNumber(text[starts[first_idx]..]) orelse return null;
     const last = leadingNumber(text[starts[last_idx]..]) orelse return null;
@@ -360,6 +361,18 @@ test "trimReadNumbered keeps the kept lines exact and names the first elided lin
     try testing.expect(std.mem.indexOf(u8, out, "write_file") == null);
     // The advertised window fits the line budget it is meant for.
     try testing.expect(200 <= mission.max_lines);
+}
+
+test "trimReadNumbered names the line when exactly one line is elided" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lim: Limits = .{ .max_bytes = 65536, .max_lines = 200, .head_lines = 120, .tail_lines = 80 };
+    const input = try numberedFile(a, 201);
+    const out = try trimReadNumbered(a, input, lim);
+    try testing.expect(std.mem.indexOf(u8, out, "[... zygos elided lines 121-121 (1 lines, ") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "read them with offset=121 limit=1, or") != null);
 }
 
 test "trimReadNumbered falls back to a plain marker when the lines carry no numbers" {

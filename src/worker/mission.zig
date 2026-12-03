@@ -488,6 +488,10 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
     while (m.state != .done and m.state != .failed) {
         const prev_state = m.state;
         const prev_index = m.step_index;
+        // A check runs no role turn: exempt from the budget, and a steer taken
+        // here waits for the next role turn.
+        const at_check = m.state == .running and m.step_index < m.pipeline.len and
+            m.pipeline[m.step_index].kind == .check;
         // Step boundary: abort wins, then the role-turn budget (the gate
         // call is not a role turn and stays exempt).
         if (self.pollAborted(ctl)) {
@@ -499,7 +503,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
             // resumes (mission start with resume:true).
             try self.persist(cfg.store, ctl, &m);
             return replyParked(arena, &m);
-        } else if (m.state != .gating and m.role_turns_used >= cfg.max_role_turns) {
+        } else if (m.state != .gating and !at_check and m.role_turns_used >= cfg.max_role_turns) {
             m.stop = .role_turns_exhausted;
             m.detail = "max_role_turns reached";
             m.state = try Fsm.apply(m.state, .role_turns_exhausted);
@@ -513,9 +517,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                     .text = try trace_mod.clip(arena, m.steer),
                 } });
             }
-            // A check runs no role turn, so a steer taken here waits for the next one.
-            const keep_steer = m.state == .running and m.step_index < m.pipeline.len and
-                m.pipeline[m.step_index].kind == .check;
+            const keep_steer = at_check;
             switch (m.state) {
                 .running => try runStep(self, arena, cfg, &m),
                 .gating => if (try gate(self, arena, cfg, &m)) {
@@ -606,23 +608,31 @@ fn compressionSection(self: *MissionOrchestrator, arena: std.mem.Allocator) []co
     if (res != .ok) return "";
     const p = json.parseFromSliceLeaky(json.Value, arena, res.ok, .{}) catch return "";
     if (p != .object) return "";
+    return formatCompression(arena, p.object);
+}
+
+/// The ledger section text for a `zygos::output::stats` object. Bytes the
+/// model pulled back through `output_recall` count as sent, so the reduction
+/// is honest (and negative when recalls outweigh the savings).
+fn formatCompression(arena: std.mem.Allocator, st: json.ObjectMap) []const u8 {
     const int = struct {
         fn get(o: json.ObjectMap, k: []const u8) i64 {
             const v = o.get(k) orelse return 0;
             return if (v == .integer) v.integer else 0;
         }
     }.get;
-    const raw = int(p.object, "raw_bytes");
+    const raw = int(st, "raw_bytes");
     if (raw <= 0) return "";
-    const sent = int(p.object, "sent_bytes");
+    const sent = int(st, "sent_bytes");
+    const recalled = int(st, "recalled_bytes");
     return std.fmt.allocPrint(
         arena,
         "\n## Tool-output compression\n\ncalls: {d}\nmatched: {d}\nfiltered: {d}\ndeduped: {d}\n" ++
-            "raw_bytes: {d}\nsent_bytes: {d}\nreduction: {d}%\n",
+            "raw_bytes: {d}\nsent_bytes: {d}\nrecalled_bytes: {d}\nreduction: {d}%\n",
         .{
-            int(p.object, "calls"),             int(p.object, "matched"), int(p.object, "filtered"),
-            int(p.object, "deduped"),           raw,                      sent,
-            @divTrunc((raw - sent) * 100, raw),
+            int(st, "calls"),   int(st, "matched"),                              int(st, "filtered"),
+            int(st, "deduped"), raw,                                             sent,
+            recalled,           @divTrunc((raw - (sent + recalled)) * 100, raw),
         },
     ) catch "";
 }
@@ -763,10 +773,12 @@ fn runRoleTurn(
         .budget_scope = cfg.budget_scope,
         .tools_json = if (with_tools) cfg.tools_json else null,
         .trace_path = cfg.trace_path,
-        // Beside events.jsonl: the planning root.
-        .transcript_path = if (cfg.trace_path) |tp| try transcript_mod.pathFor(
+        // A traced mission keeps transcripts in its planning root, where
+        // `mission trace <root> --transcript` reads them, wherever the
+        // trace file itself lives.
+        .transcript_path = if (cfg.trace_path != null) try transcript_mod.pathFor(
             arena,
-            std.fs.path.dirname(tp) orelse ".",
+            cfg.store.root,
             try transcript_mod.roleTurnId(arena, m.role_turns_used, step.id),
         ) else null,
     });
@@ -1708,6 +1720,35 @@ test "every role turn of a traced mission leaves its transcript in the planning 
         try testing.expect(std.mem.startsWith(u8, text, head));
         try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\",\"stop\":\"end_turn\"") != null);
     }
+}
+
+test "a trace file outside the planning root still leaves transcripts in the planning root" {
+    var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+
+    const logs = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/logs", .{h.root}, 0);
+    defer testing.allocator.free(logs);
+    _ = std.c.mkdir(logs, 0o700);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/a.jsonl", .{logs});
+    defer testing.allocator.free(tpath);
+    const extra = try std.fmt.allocPrint(
+        testing.allocator,
+        seed_and_gate ++ ",\"trace_path\":{f}",
+        .{json.fmt(tpath, .{})},
+    );
+    defer testing.allocator.free(extra);
+    const req = try h.startReq(testing.allocator, extra);
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try expectTerminal(res.ok, "done", "completed");
+
+    const text = try transcript_mod.read(testing.allocator, h.root, "t001-product-owner");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"end\"") != null);
+    try testing.expectError(error.NotFound, transcript_mod.read(testing.allocator, logs, "t001-product-owner"));
 }
 
 test "executor emits task_start and task_done with index, total and desc" {
@@ -4348,6 +4389,19 @@ test "a check that always fails ends the mission failed (escalated), never done,
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"gating\"") == null);
 }
 
+test "a check is not a role turn: it runs after the last budgeted turn" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var tr = try runTraced(h, seed_and_gate ++ ",\"max_role_turns\":1,\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"true\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+}
+
 test "check failures and verify failures share one consecutive-failure counter" {
     // check fails (1), the fix runs, check passes, the verifier fails (2 ⇒ threshold).
     var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, verify_fail });
@@ -4638,4 +4692,19 @@ test "an operator steer taken at a check's boundary rides the next role turn" {
     defer h.provider.mutex.unlock();
     // ... and the verifier, the next role turn after the check, carries the steer.
     try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[1], "mind the docs") != null);
+}
+
+test "compressionSection text: recalled bytes are printed and counted against the reduction" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const p = try json.parseFromSliceLeaky(
+        json.Value,
+        arena,
+        "{\"calls\":2,\"matched\":2,\"filtered\":2,\"deduped\":0,\"raw_bytes\":1000,\"sent_bytes\":200,\"recalled_bytes\":300}",
+        .{},
+    );
+    const text = formatCompression(arena, p.object);
+    try testing.expect(std.mem.indexOf(u8, text, "recalled_bytes: 300\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "reduction: 50%\n") != null);
 }
