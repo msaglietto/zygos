@@ -541,6 +541,9 @@ test "body: every variant serializes byte-identical to the legacy emitters" {
         \\"event":"turn_end","turn_id":"t1","stop":"failed","steps":0,"error":"route_exhausted"
     , .{ .turn_end = .{ .turn_id = "t1", .stop = "failed", .steps = 0, .err = "route_exhausted" } });
     try expectBody(
+        \\"event":"turn_end","turn_id":"t1","stop":"max_steps","steps":12
+    , .{ .turn_end = .{ .turn_id = "t1", .stop = "max_steps", .steps = 12 } });
+    try expectBody(
         \\"event":"turn_end","turn_id":"t1","stop":"max_steps","steps":6,"cause":"repeat"
     , .{ .turn_end = .{ .turn_id = "t1", .stop = "max_steps", .steps = 6, .cause = "repeat" } });
 }
@@ -577,6 +580,8 @@ test "parse: body round-trips through a full line for every variant" {
         .{ .tool_result = .{ .step = 3, .tool = "bash", .is_error = true, .bytes = 9, .output = "no" } },
         .{ .usage = .{ .turn_id = "t", .step = 3, .input_tokens = 10, .output_tokens = 2 } },
         .{ .turn_end = .{ .turn_id = "t", .stop = "aborted", .steps = 3, .err = "boom" } },
+        .{ .turn_end = .{ .turn_id = "t", .stop = "max_steps", .steps = 6 } },
+        .{ .turn_end = .{ .turn_id = "t", .stop = "max_steps", .steps = 6, .cause = "repeat" } },
         .{ .steer = .{ .text = "focus on the docs" } },
     };
     for (cases) |ev| {

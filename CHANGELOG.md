@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.1] - 2026-12-03
+
+### Fixed
+
+- A mission that escalates because the executor kept being stopped now gives the total in its `detail`, `executor stopped N times on task M; last stop: <cause>`, and names the last stop's cause (`step budget exhausted` or `repeated the same tool call`). Before, it always said `executor step budget exhausted`, even after repeat stops.
+
 ## [8.1.0] - 2026-12-03
 
 ### Added
