@@ -1989,7 +1989,10 @@ test "executor exhausting its step budget fail_threshold times escalates to fail
 
     var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
     defer p.deinit();
-    try testing.expect(std.mem.indexOf(u8, p.value.object.get("detail").?.string, "step budget") != null);
+    try testing.expectEqualStrings(
+        "executor stopped 2 times on task 1; last stop: step budget exhausted",
+        p.value.object.get("detail").?.string,
+    );
     // 2 setup turns + exactly fail_threshold executor attempts.
     try testing.expectEqual(@as(i64, 4), p.value.object.get("role_turns").?.integer);
 }
@@ -2054,6 +2057,12 @@ test "executor stopped by step budget then by a repeat reports the total and the
     const detail = p.value.object.get("detail").?.string;
     try testing.expect(std.mem.indexOf(u8, detail, "stopped 2 times") != null);
     try testing.expect(std.mem.indexOf(u8, detail, "last stop: repeated the same tool call") != null);
+
+    // Attempt 1 really was a step-budget stop: its retry request carries that feedback.
+    try testing.expectEqual(@as(usize, 15), h.provider.callCount());
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[9], "ran out of steps") != null);
 }
 
 test "non-executor role hitting max_steps still fails the mission (no retry loop)" {
