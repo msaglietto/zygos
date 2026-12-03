@@ -1123,6 +1123,15 @@ mutate "check: a limit without a command is refused" "$PL" \
 mutate "check: a command step needs an executor before it" "$PL" \
   "s#\\.ok => \\|step\\| if \\(has_executor\\) \\{#.ok => |step| if (true) {#"
 
+mutate "check: a command step after a verifier is refused" "$PL" \
+  "s#if \\(verifier_since_executor\\) return refuse\\(#if (false) return refuse(#"
+
+mutate "check: a check is exempt from the role-turn budget" "$M" \
+  "s#m\\.state != \\.gating and !at_check and m\\.role_turns_used >= cfg\\.max_role_turns#m.state != .gating and m.role_turns_used >= cfg.max_role_turns#"
+
+mutate "check: fixTail keeps a line the cut lands just before" "$PL" \
+  "s#if \\(lines\\[start - 1\\] == .\\\\n.\\) return lines\\[start\\.\\.\\];#if (false) return lines[start..];#"
+
 mutate "check: a failed check never reworks forward to a later executor" "$PL" \
   "s#return lastExecutorBefore\\(steps, check_index\\);#return verifyReworkTarget(steps, check_index);#"
 
