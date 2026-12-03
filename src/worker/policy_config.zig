@@ -30,6 +30,8 @@ pub const base_offered = [_]Offered{
     .{ .name = "read_file", .function_id = "zygos::files::read_file" },
     .{ .name = "write_file", .function_id = "zygos::files::write_file" },
     .{ .name = "edit_file", .function_id = "zygos::files::edit_file" },
+    .{ .name = "grep", .function_id = "zygos::files::grep" },
+    .{ .name = "glob", .function_id = "zygos::files::glob" },
     .{ .name = "web_fetch", .function_id = "zygos::tools::web_fetch" },
     .{ .name = "web_search", .function_id = "zygos::tools::web_search" },
     recall_offered,
@@ -359,7 +361,7 @@ test "absent policy yields today's seed" {
     const names = [_][]const u8{ "tavily_search", "tavily_extract" };
     const want = try mission_boot.policySeed(testing.allocator, &names);
     defer testing.allocator.free(want);
-    try testing.expectEqual(@as(usize, 10), want.len);
+    try testing.expectEqual(@as(usize, 12), want.len);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {
         try testing.expectEqualStrings(w.tool, g.tool);
@@ -372,7 +374,7 @@ test "absent policy yields today's seed" {
 
     // No MCP tools: the bare base seed.
     const bare = try effective(arena, resolved, &base_offered);
-    try testing.expectEqual(@as(usize, 8), bare.rules.len);
+    try testing.expectEqual(@as(usize, 10), bare.rules.len);
     try testing.expectEqualStrings("bash", bare.rules[0].tool);
     try testing.expectEqual(policy.Verdict.ask, bare.rules[0].verdict);
     try testing.expectEqual(policy.Risk.destructive, bare.rules[0].risk.?);
@@ -380,9 +382,11 @@ test "absent policy yields today's seed" {
     try testing.expectEqualStrings("read_file", bare.rules[2].tool);
     try testing.expectEqualStrings("write_file", bare.rules[3].tool);
     try testing.expectEqualStrings("edit_file", bare.rules[4].tool);
-    try testing.expectEqualStrings("web_fetch", bare.rules[5].tool);
-    try testing.expectEqualStrings("web_search", bare.rules[6].tool);
-    try testing.expectEqualStrings("output_recall", bare.rules[7].tool);
+    try testing.expectEqualStrings("grep", bare.rules[5].tool);
+    try testing.expectEqualStrings("glob", bare.rules[6].tool);
+    try testing.expectEqualStrings("web_fetch", bare.rules[7].tool);
+    try testing.expectEqualStrings("web_search", bare.rules[8].tool);
+    try testing.expectEqualStrings("output_recall", bare.rules[9].tool);
     for (bare.rules[1..]) |r| try testing.expectEqual(policy.Verdict.allow, r.verdict);
 }
 
@@ -395,7 +399,9 @@ test "file tools live outside zygos::tools::*: an older prefix rule cannot allow
     };
     for (base_offered) |o| {
         const hit = policy.firstMatch(&old_rules, o.name, o.function_id, "executor");
-        if (std.mem.eql(u8, o.name, "read_file") or std.mem.eql(u8, o.name, "write_file") or std.mem.eql(u8, o.name, "edit_file")) {
+        if (std.mem.eql(u8, o.name, "read_file") or std.mem.eql(u8, o.name, "write_file") or std.mem.eql(u8, o.name, "edit_file") or
+            std.mem.eql(u8, o.name, "grep") or std.mem.eql(u8, o.name, "glob"))
+        {
             try testing.expect(std.mem.startsWith(u8, o.function_id, "zygos::files::"));
             try testing.expect(hit == null);
         }
@@ -409,6 +415,25 @@ test "file tools live outside zygos::tools::*: an older prefix rule cannot allow
     try testing.expect(policy.firstMatch(&files_ns, "read_file", "zygos::files::read_file", "executor") != null);
     const star = [_]policy.Rule{.{ .tool = "*", .verdict = .allow }};
     try testing.expect(policy.firstMatch(&star, "write_file", "zygos::files::write_file", "executor") != null);
+}
+
+test "grep and glob: an older policy that lists only the other tools does not match them; naming them or the files namespace does" {
+    const old_rules = [_]policy.Rule{
+        .{ .tool = "read_file", .verdict = .allow },
+        .{ .tool = "write_file", .verdict = .allow },
+        .{ .tool = "edit_file", .verdict = .allow },
+        .{ .tool = "bash", .verdict = .allow },
+    };
+    try testing.expect(policy.firstMatch(&old_rules, "grep", "zygos::files::grep", "executor") == null);
+    try testing.expect(policy.firstMatch(&old_rules, "glob", "zygos::files::glob", "executor") == null);
+    const named = [_]policy.Rule{ .{ .tool = "grep", .verdict = .allow }, .{ .tool = "glob", .verdict = .allow } };
+    try testing.expect(policy.firstMatch(&named, "grep", "zygos::files::grep", "executor") != null);
+    try testing.expect(policy.firstMatch(&named, "glob", "zygos::files::glob", "executor") != null);
+    const files_ns = [_]policy.Rule{.{ .tool = "zygos::files::*", .verdict = .allow }};
+    try testing.expect(policy.firstMatch(&files_ns, "grep", "zygos::files::grep", "executor") != null);
+    // Neither is a bench tool: a rule naming a `zygos::tools::` id for them is dead.
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::tools::grep\", .verdict = .deny } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::tools::grep\" matches no offered tool");
+    try expectAccepted(".{ .policy = .{ .{ .tool = \"grep\", .verdict = .deny }, .{ .tool = \"glob\", .verdict = .ask } } }", &default_ids, &.{});
 }
 
 test "a mission rule naming a bench file-tool id refuses the boot; the prefix and the tool names are accepted" {
@@ -656,7 +681,7 @@ test "policy step matching no configured step refuses" {
 }
 
 test "policy tool matching no offered tool refuses" {
-    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow }, .{ .tool = \"grep\", .verdict = .allow } } }", &default_ids, &.{}, "policy[1]: tool \"grep\" matches no offered tool");
+    try expectRefusal(".{ .policy = .{ .{ .tool = \"bash\", .verdict = .allow }, .{ .tool = \"ripgrep\", .verdict = .allow } } }", &default_ids, &.{}, "policy[1]: tool \"ripgrep\" matches no offered tool");
     // The file tools are offered, by name and by bus function id.
     try expectAccepted(".{ .policy = .{ .{ .tool = \"read_file\", .verdict = .allow }, .{ .tool = \"edit_*\", .verdict = .allow }, .{ .tool = \"zygos::files::write_file\", .verdict = .ask } } }", &default_ids, &.{});
     try expectRefusal(".{ .policy = .{ .{ .tool = \"zygos::mcp::*\", .verdict = .allow } } }", &default_ids, &.{}, "policy[0]: tool \"zygos::mcp::*\" matches no offered tool");

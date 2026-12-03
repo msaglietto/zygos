@@ -62,7 +62,7 @@ No `.policy` key ⇒ the CLI seeds `policySeed(mcp_names)`. Since 10b
 `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }`
 (`docs/specs/command-risk.md`, "Built-in default"; the allow-all
 `.policy` restores the old behavior). The rest is what it always was: `bash`, `read_file`,
-`write_file`, `edit_file` (added in 7.0.0), `web_fetch`,
+`write_file`, `edit_file` (added in 7.0.0), `grep`, `glob` (added in 8.1.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
 step-scoped. No new trace event is written and the start request is
 unchanged. An absent block no longer means every bash call is allowed: a
@@ -143,10 +143,10 @@ Decisions in that table:
   non-empty id.
 - **The tool check is the same rule for tools, and it is the one late row.**
   "Offered" means the tools a mission step can be handed: the base list
-  (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`,
+  (`bash`, `read_file`, `write_file`, `edit_file`, `grep`, `glob`, `web_fetch`, `web_search`,
   `output_recall`, with function ids `zygos::tools::bash`,
   `zygos::files::read_file`, `zygos::files::write_file`,
-  `zygos::files::edit_file`, `zygos::tools::web_fetch`,
+  `zygos::files::edit_file`, `zygos::files::grep`, `zygos::files::glob`, `zygos::tools::web_fetch`,
   `zygos::tools::web_search`, `zygos::output::recall`) plus every MCP tool's name and function id.
   The MCP names exist only after the MCP children have spawned and
   answered `tools/list`, which needs the kernel up. So this row refuses
@@ -331,7 +331,7 @@ contract depended on it. That is a minor bump, not a major one.
 Config module (`src/worker/policy_config.zig`, pure, `std.testing.allocator`):
 
 1. `absent policy yields today's seed`: no `.policy` key ⇒ resolve returns
-   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow
+   the `policySeed` list (bash, read_file, write_file, edit_file, grep, glob, web_fetch, web_search, output_recall, MCP names; all allow
    except the leading destructive-bash ask; no step), equal to what the CLI
    seeds on `master`.
 2. `present policy replaces the seed in file order`

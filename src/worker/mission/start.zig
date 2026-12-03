@@ -216,6 +216,18 @@ pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
         \\    "old":{{"type":"string","description":"the exact text to replace"}},
         \\    "new":{{"type":"string","description":"the text to put in its place"}},
         \\    "replace_all":{{"type":"boolean","description":"replace every occurrence instead of requiring exactly one (default false)"}}}},"required":["path","old","new"]}}}},
+        \\  {{"name":"grep","function_id":"zygos::files::grep",
+        \\   "description":"Search file contents in the workspace for an extended regular expression (grep -E). Use it instead of grep or rg through bash: it never reads outside the workspace, skips .git and binary files, and a long result is cut with a note saying how much was left out. Each result line is `path:line:text`, with the path relative to the workspace root. `path` limits the search to a directory or a file; `include` limits it to file names matching a glob such as `*.zig`; `ignore_case` ignores letter case. No match is reported as such, not as an error. To find files by name use glob.",
+        \\   "input_schema":{{"type":"object","properties":{{
+        \\    "pattern":{{"type":"string","description":"the extended regular expression to search for"}},
+        \\    "path":{{"type":"string","description":"a directory or file, relative to the workspace root (default: the whole workspace)"}},
+        \\    "include":{{"type":"string","description":"only search files whose name matches this glob, such as *.zig"}},
+        \\    "ignore_case":{{"type":"boolean","description":"ignore letter case (default false)"}}}},"required":["pattern"]}}}},
+        \\  {{"name":"glob","function_id":"zygos::files::glob",
+        \\   "description":"List the files in the workspace whose path matches a glob pattern, sorted, one per line, relative to the workspace root. Use it instead of find or ls through bash. `*` matches any characters but `/`, `**` matches any number of directories, `?` one character, `[abc]` or `[!abc]` one character from a set: `src/**/*.zig` is every .zig file under src, `*.md` only the markdown files directly in the searched directory. `path` is the directory to search (default the whole workspace) and the pattern is relative to it. Only regular files are listed; .git and symbolic links are skipped. A long list is cut with a note.",
+        \\   "input_schema":{{"type":"object","properties":{{
+        \\    "pattern":{{"type":"string","description":"the glob pattern, such as src/**/*.zig"}},
+        \\    "path":{{"type":"string","description":"the directory to search, relative to the workspace root (default: the whole workspace)"}}}},"required":["pattern"]}}}},
         \\  {{"name":"web_search","function_id":"zygos::tools::web_search",
         \\   "description":"Search the web; returns a list of {{title,url,snippet}} results.",
         \\   "input_schema":{{"type":"object","properties":{{"query":{{"type":"string",
@@ -465,7 +477,7 @@ test "build and parse name the same start fields" {
     try testing.expect(p.tools_json != null);
 }
 
-test "mission start offers bash, read_file, write_file, edit_file, web_search, web_fetch, and output_recall only" {
+test "mission start offers bash, read_file, write_file, edit_file, grep, glob, web_search, web_fetch, and output_recall only" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -487,8 +499,10 @@ test "mission start offers bash, read_file, write_file, edit_file, web_search, w
     const tools_json = parsed.tools_json orelse return error.MissingTools;
     const tools = try json.parseFromSliceLeaky(json.Value, arena, tools_json, .{});
     try testing.expect(tools == .array);
-    try testing.expectEqual(@as(usize, 7), tools.array.items.len);
+    try testing.expectEqual(@as(usize, 9), tools.array.items.len);
 
+    var saw_grep = false;
+    var saw_glob = false;
     var saw_bash = false;
     var saw_search = false;
     var saw_fetch = false;
@@ -526,6 +540,21 @@ test "mission start offers bash, read_file, write_file, edit_file, web_search, w
             try testing.expectEqualStrings("boolean", props.get("replace_all").?.object.get("type").?.string);
             try testing.expect(std.mem.indexOf(u8, description, "instead of sed") != null);
             try testing.expect(std.mem.indexOf(u8, description, "replace_all") != null);
+        } else if (std.mem.eql(u8, name, "grep")) {
+            saw_grep = true;
+            try testing.expectEqualStrings("zygos::files::grep", function_id);
+            for ([_][]const u8{ "pattern", "path", "include", "ignore_case" }) |prop| try testing.expect(props.get(prop) != null);
+            try testing.expectEqual(@as(usize, 1), required.len);
+            try testing.expectEqualStrings("pattern", required[0].string);
+            try testing.expectEqualStrings("boolean", props.get("ignore_case").?.object.get("type").?.string);
+            try testing.expect(std.mem.indexOf(u8, description, "instead of grep or rg through bash") != null);
+        } else if (std.mem.eql(u8, name, "glob")) {
+            saw_glob = true;
+            try testing.expectEqualStrings("zygos::files::glob", function_id);
+            for ([_][]const u8{ "pattern", "path" }) |prop| try testing.expect(props.get(prop) != null);
+            try testing.expectEqual(@as(usize, 1), required.len);
+            try testing.expectEqualStrings("pattern", required[0].string);
+            try testing.expect(std.mem.indexOf(u8, description, "instead of find or ls") != null);
         } else if (std.mem.eql(u8, name, "bash")) {
             saw_bash = true;
             try testing.expectEqualStrings("zygos::tools::bash", function_id);
@@ -556,6 +585,8 @@ test "mission start offers bash, read_file, write_file, edit_file, web_search, w
     try testing.expect(saw_read);
     try testing.expect(saw_write);
     try testing.expect(saw_edit);
+    try testing.expect(saw_grep);
+    try testing.expect(saw_glob);
 
     // The boot's offered list (what a `.policy` is checked against) names the
     // same tools and bus functions as the list the executor is handed.

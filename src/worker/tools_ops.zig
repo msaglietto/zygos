@@ -25,6 +25,7 @@ extern "c" fn fork() c.pid_t;
 extern "c" fn setpgid(pid: c.pid_t, pgid: c.pid_t) c_int;
 extern "c" fn dup(old: c.fd_t) c_int;
 extern "c" fn dup2(old: c.fd_t, new: c.fd_t) c_int;
+extern "c" fn chdir(path: [*:0]const u8) c_int;
 extern "c" fn close(fd: c.fd_t) c_int;
 extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn waitpid(pid: c.pid_t, status: *c_int, options: c_int) c.pid_t;
@@ -634,6 +635,30 @@ pub fn bash(gpa: std.mem.Allocator, ws: Workspace, command: []const u8) OpsError
     const full_z = gpa.dupeZ(u8, full) catch return error.OutOfMemory;
     defer gpa.free(full_z);
 
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", full_z.ptr };
+    const res = try runCapture(gpa, "/bin/sh", &argv, null, ws.shell_timeout_ms);
+    return .{ .exit_code = res.exit_code, .output = res.output };
+}
+
+const Captured = struct {
+    exit_code: i32,
+    /// Combined stdout+stderr, truncated at `output_cap`. Owned.
+    output: []u8,
+};
+
+/// The one fork/exec/collect path: `exe` with `argv` (no shell unless the
+/// caller names one), stderr folded into stdout, the `keepEnvName` environment,
+/// stdin `/dev/null`, `cwd` entered in the child when given, the child in its
+/// own process group, killed and reaped on every return, and a deadline of
+/// `timeout_ms` (`ExecFailed` when it passes). `bash` and `grep` both run here,
+/// so the descriptor and group rules in `bash`'s doc comment hold for both.
+fn runCapture(
+    gpa: std.mem.Allocator,
+    exe: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    timeout_ms: u32,
+) OpsError!Captured {
     const envp = try scrubbedEnv(gpa);
     defer gpa.free(envp);
 
@@ -678,8 +703,8 @@ pub fn bash(gpa: std.mem.Allocator, ws: Workspace, command: []const u8) OpsError
         if (!fork_guard.moveFd(devnull, 0)) _exit(127);
         if (!fork_guard.moveFd(fds[1], 1)) _exit(127);
         if (!fork_guard.moveFd(fds[1], 2)) _exit(127);
-        const argv = [_:null]?[*:0]const u8{ "sh", "-c", full_z.ptr };
-        _ = execve("/bin/sh", @ptrCast(&argv), @ptrCast(envp.ptr));
+        if (cwd) |dir| if (chdir(dir) != 0) _exit(127);
+        _ = execve(exe, argv, @ptrCast(envp.ptr));
         _exit(127);
     }
     fork_guard.lock.unlock();
@@ -700,7 +725,7 @@ pub fn bash(gpa: std.mem.Allocator, ws: Workspace, command: []const u8) OpsError
             while (waitpid(pid, &ignored, 0) < 0 and c._errno().* == @intFromEnum(c.E.INTR)) {}
         }
     }
-    const deadline = clock.monotonicMs() + ws.shell_timeout_ms;
+    const deadline = clock.monotonicMs() + timeout_ms;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -759,6 +784,475 @@ fn shQuote(gpa: std.mem.Allocator, s: []const u8) OpsError![]u8 {
     }
     out.append(gpa, '\'') catch return error.OutOfMemory;
     return out.toOwnedSlice(gpa) catch return error.OutOfMemory;
+}
+
+// ---------------------------------------------------------------------------
+// glob and grep: the mission's read-only search tools (docs/specs/file-tools.md,
+// "grep and glob"). Neither exists for the bench.
+// ---------------------------------------------------------------------------
+
+pub const glob_function = "zygos::files::glob";
+pub const grep_function = "zygos::files::grep";
+
+/// Paths `glob` returns before it says how many more there were.
+pub const glob_entry_cap: usize = 500;
+/// Directory entries one `glob` looks at, and the deepest directory it enters.
+const glob_visit_cap: usize = 200_000;
+const glob_depth_cap: usize = 64;
+/// Longest a `grep` runs (the workspace shell limit applies when it is shorter).
+pub const grep_timeout_ms: u32 = 30_000;
+/// Bytes of one `grep` line kept, lines kept, and bytes kept in all.
+pub const grep_line_cap: usize = 500;
+pub const grep_line_limit: usize = 200;
+pub const grep_byte_limit: usize = 48 * 1024;
+/// Longest stretch of grep's own error text that goes into a reply.
+const grep_diag_cap: usize = 500;
+
+/// A tool reply: `text` is a result (a `{"content":...}` reply), `rejected` a
+/// message for the model (`{"error":...}`). Both owned.
+pub const TextOutcome = union(enum) {
+    text: []u8,
+    rejected: []u8,
+};
+
+fn rejectText(gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) OpsError!TextOutcome {
+    return .{ .rejected = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory };
+}
+
+const Cp = struct { cp: u21, len: usize };
+
+/// The character at the start of `s` (non-empty); an invalid byte is itself.
+fn cpAt(s: []const u8) Cp {
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return .{ .cp = s[0], .len = 1 };
+    if (n > s.len) return .{ .cp = s[0], .len = 1 };
+    const cp = std.unicode.utf8Decode(s[0..n]) catch return .{ .cp = s[0], .len = 1 };
+    return .{ .cp = cp, .len = n };
+}
+
+/// End (exclusive) of the `[...]` class that starts at `pat[start]`, or null
+/// when it is not terminated (then `[` is an ordinary character).
+fn classEnd(pat: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    if (i < pat.len and pat[i] == '!') i += 1;
+    if (i < pat.len and pat[i] == ']') i += 1;
+    const close_at = std.mem.indexOfScalarPos(u8, pat, i, ']') orelse return null;
+    return close_at + 1;
+}
+
+/// Does the single character `ch` belong to `class` (`[...]` with its brackets)?
+fn classHas(class: []const u8, ch: Cp) bool {
+    var i: usize = 1;
+    const negate = class[1] == '!';
+    if (negate) i += 1;
+    const end = class.len - 1; // the closing ]
+    var hit = false;
+    while (i < end) {
+        const lo = cpAt(class[i..end]);
+        i += lo.len;
+        if (i + 1 < end and class[i] == '-') {
+            const hi = cpAt(class[i + 1 .. end]);
+            i += 1 + hi.len;
+            if (ch.cp >= lo.cp and ch.cp <= hi.cp) hit = true;
+        } else if (ch.cp == lo.cp) hit = true;
+    }
+    return hit != negate;
+}
+
+/// One path component against one pattern component (no `/` in either).
+fn matchComponent(pat: []const u8, s: []const u8) bool {
+    var pi: usize = 0;
+    var si: usize = 0;
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+    while (si < s.len) {
+        const ch = cpAt(s[si..]);
+        var matched = false;
+        if (pi < pat.len) {
+            switch (pat[pi]) {
+                '*' => {
+                    pi += 1;
+                    star_pi = pi;
+                    star_si = si;
+                    continue;
+                },
+                '?' => {
+                    pi += 1;
+                    si += ch.len;
+                    continue;
+                },
+                '[' => if (classEnd(pat, pi)) |end| {
+                    if (classHas(pat[pi..end], ch)) {
+                        pi = end;
+                        si += ch.len;
+                        matched = true;
+                    }
+                } else if (s[si] == '[') {
+                    pi += 1;
+                    si += 1;
+                    matched = true;
+                },
+                else => if (pat[pi] == s[si]) {
+                    pi += 1;
+                    si += 1;
+                    matched = true;
+                },
+            }
+        }
+        if (matched) continue;
+        const sp = star_pi orelse return false;
+        star_si += cpAt(s[star_si..]).len;
+        si = star_si;
+        pi = sp;
+    }
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
+}
+
+const Split = struct { head: []const u8, rest: ?[]const u8 };
+
+fn splitFirst(s: []const u8) Split {
+    const slash = std.mem.indexOfScalar(u8, s, '/') orelse return .{ .head = s, .rest = null };
+    return .{ .head = s[0..slash], .rest = s[slash + 1 ..] };
+}
+
+/// `null` stands for "no components left".
+fn matchComponents(pat: ?[]const u8, path: ?[]const u8) bool {
+    const p = pat orelse return path == null;
+    const pc = splitFirst(p);
+    if (std.mem.eql(u8, pc.head, "**")) {
+        // A run of ** is one **: otherwise the search below is exponential.
+        var rest = pc.rest;
+        while (rest) |r| {
+            const next = splitFirst(r);
+            if (!std.mem.eql(u8, next.head, "**") or next.rest == null) break;
+            rest = next.rest;
+        }
+        // A trailing ** needs at least one component to take.
+        if (rest == null) return path != null;
+        var cur = path;
+        while (true) {
+            if (matchComponents(rest, cur)) return true;
+            const here = cur orelse return false;
+            cur = splitFirst(here).rest;
+        }
+    }
+    const s = path orelse return false;
+    const sc = splitFirst(s);
+    if (!matchComponent(pc.head, sc.head)) return false;
+    return matchComponents(pc.rest, sc.rest);
+}
+
+/// Does `path` (components joined by `/`) match the glob `pattern`? `*`, `?`
+/// and `[...]` never cross a `/`; a whole-component `**` matches any number of
+/// directories. See docs/specs/file-tools.md.
+pub fn globMatch(pattern: []const u8, path: []const u8) bool {
+    return matchComponents(pattern, path);
+}
+
+const GlobWalk = struct {
+    gpa: std.mem.Allocator,
+    pattern: []const u8,
+    /// Workspace-relative path of the search root; empty at the workspace root.
+    prefix: []const u8,
+    found: std.ArrayList([]u8) = .empty,
+    visited: usize = 0,
+    stopped: bool = false,
+
+    fn deinit(self: *GlobWalk) void {
+        for (self.found.items) |p| self.gpa.free(p);
+        self.found.deinit(self.gpa);
+    }
+
+    fn join(self: *GlobWalk, a: []const u8, b: []const u8) OpsError![]u8 {
+        if (a.len == 0) return self.gpa.dupe(u8, b) catch error.OutOfMemory;
+        return std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ a, b }) catch error.OutOfMemory;
+    }
+
+    fn record(self: *GlobWalk, rel: []const u8) OpsError!void {
+        if (!globMatch(self.pattern, rel)) return;
+        const full = try self.join(self.prefix, rel);
+        errdefer self.gpa.free(full);
+        self.found.append(self.gpa, full) catch return error.OutOfMemory;
+    }
+
+    /// What `name` under `abs` is when the directory entry does not say.
+    fn probe(self: *GlobWalk, abs: []const u8, name: []const u8) OpsError!u8 {
+        const full = try self.join(abs, name);
+        defer self.gpa.free(full);
+        const z = self.gpa.dupeZ(u8, full) catch return error.OutOfMemory;
+        defer self.gpa.free(z);
+        // Never through a link, never waiting on a FIFO.
+        const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true });
+        if (fd < 0) return c.DT.LNK;
+        defer _ = c.close(fd);
+        const mode = fdstat.modeOfFd(fd) orelse return c.DT.LNK;
+        if (fdstat.isRegular(mode)) return c.DT.REG;
+        if ((mode & 0o170000) == 0o040000) return c.DT.DIR;
+        return c.DT.LNK;
+    }
+
+    fn walk(self: *GlobWalk, abs: []const u8, rel: []const u8, depth: usize) OpsError!void {
+        if (depth > glob_depth_cap) {
+            self.stopped = true;
+            return;
+        }
+        const abs_z = self.gpa.dupeZ(u8, abs) catch return error.OutOfMemory;
+        defer self.gpa.free(abs_z);
+        const dir = c.opendir(abs_z) orelse return; // unreadable: nothing to list
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |entry| {
+            const name = std.mem.sliceTo(&entry.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            self.visited += 1;
+            if (self.visited > glob_visit_cap) {
+                self.stopped = true;
+                return;
+            }
+            var kind: u8 = entry.type;
+            if (kind == c.DT.UNKNOWN) kind = try self.probe(abs, name);
+            if (kind != c.DT.REG and kind != c.DT.DIR) continue; // links, FIFOs, devices, sockets
+            if (kind == c.DT.DIR and std.mem.eql(u8, name, ".git")) continue;
+            const child_rel = try self.join(rel, name);
+            defer self.gpa.free(child_rel);
+            if (kind == c.DT.REG) {
+                try self.record(child_rel);
+            } else {
+                const child_abs = try self.join(abs, name);
+                defer self.gpa.free(child_abs);
+                try self.walk(child_abs, child_rel, depth + 1);
+                if (self.stopped) return;
+            }
+        }
+    }
+};
+
+fn pathLess(_: void, a: []u8, b: []u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// The reply text for a sorted list of workspace-relative paths: up to
+/// `glob_entry_cap` lines, a count of the rest, or a plain "no match" line.
+/// `shown` names the search root in the empty message.
+pub fn shapeGlob(gpa: std.mem.Allocator, paths: []const []const u8, pattern: []const u8, shown: []const u8, stopped_early: bool) OpsError![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (paths.len == 0) {
+        out.print(gpa, "No files match \"{s}\" under {s}", .{ pattern, shown }) catch return error.OutOfMemory;
+    }
+    for (paths[0..@min(paths.len, glob_entry_cap)]) |p| {
+        out.appendSlice(gpa, p) catch return error.OutOfMemory;
+        out.append(gpa, '\n') catch return error.OutOfMemory;
+    }
+    if (paths.len > glob_entry_cap) {
+        out.print(gpa, "[... {d} more not shown; narrow the pattern or path ...]", .{paths.len - glob_entry_cap}) catch return error.OutOfMemory;
+    }
+    if (stopped_early) {
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(gpa, '\n') catch return error.OutOfMemory;
+        out.appendSlice(gpa, "[... the search stopped early; narrow \"path\" ...]") catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice(gpa) catch error.OutOfMemory;
+}
+
+/// Regular files under `path` (default the workspace root) whose path relative
+/// to `path` matches `pattern`, as `shapeGlob` text. Symbolic links are not
+/// followed or listed; `.git` directories are skipped.
+pub fn glob(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: ?[]const u8) OpsError!TextOutcome {
+    if (pattern.len == 0 or std.mem.indexOfScalar(u8, pattern, 0) != null)
+        return rejectText(gpa, "\"pattern\" must be a non-empty glob such as \"src/**/*.zig\".", .{});
+    var rel_path: []const u8 = ".";
+    if (path) |p| if (p.len > 0) {
+        rel_path = p;
+    };
+    const target = try resolveContained(gpa, ws, rel_path, .must_exist);
+    defer gpa.free(target.path);
+    const prefix = std.mem.trim(u8, target.path[target.root_len..], "/");
+
+    var walk: GlobWalk = .{ .gpa = gpa, .pattern = pattern, .prefix = prefix };
+    defer walk.deinit();
+    const z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
+    defer gpa.free(z);
+    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+    if (fd < 0) return failedOpen();
+    const mode = fdstat.modeOfFd(fd) orelse {
+        _ = c.close(fd);
+        return error.OpenFailed;
+    };
+    _ = c.close(fd);
+    if (fdstat.isRegular(mode)) {
+        // A file as the search root is the only candidate, matched by its name.
+        const base = std.fs.path.basename(target.path);
+        if (globMatch(pattern, base)) {
+            const full = gpa.dupe(u8, prefix) catch return error.OutOfMemory;
+            errdefer gpa.free(full);
+            walk.found.append(gpa, full) catch return error.OutOfMemory;
+        }
+    } else if ((mode & 0o170000) == 0o040000) {
+        try walk.walk(target.path, "", 0);
+    }
+    std.mem.sort([]u8, walk.found.items, {}, pathLess);
+    return .{ .text = try shapeGlob(gpa, walk.found.items, pattern, if (prefix.len == 0) "." else prefix, walk.stopped) };
+}
+
+pub const GrepArgs = struct {
+    pattern: []const u8,
+    path: ?[]const u8 = null,
+    include: ?[]const u8 = null,
+    ignore_case: bool = false,
+};
+
+/// grep's output split into the lines that are matches (cut and capped for the
+/// model, paths relative to the workspace) and its own `grep:` diagnostics.
+pub const GrepShape = struct {
+    matches: []u8,
+    diagnostics: []u8,
+
+    pub fn deinit(self: GrepShape, gpa: std.mem.Allocator) void {
+        gpa.free(self.matches);
+        gpa.free(self.diagnostics);
+    }
+};
+
+/// Shape the folded stdout+stderr of a grep run whose paths start with the
+/// absolute `root`. Every match line begins with an absolute path, so a line
+/// beginning `grep: ` is a diagnostic. `capped` says the child's output itself
+/// hit `output_cap`, so the count of omitted lines is a lower bound.
+pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capped: bool) OpsError!GrepShape {
+    const root_slash = std.fmt.allocPrint(gpa, "{s}/", .{root}) catch return error.OutOfMemory;
+    defer gpa.free(root_slash);
+    var matches: std.ArrayList(u8) = .empty;
+    errdefer matches.deinit(gpa);
+    var diag: std.ArrayList(u8) = .empty;
+    defer diag.deinit(gpa);
+    var shown: usize = 0;
+    var omitted: usize = 0;
+    var full = false;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "grep: ")) {
+            const clean = std.mem.replaceOwned(u8, gpa, line, root_slash, "") catch return error.OutOfMemory;
+            defer gpa.free(clean);
+            if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
+            diag.appendSlice(gpa, clean) catch return error.OutOfMemory;
+            continue;
+        }
+        const rel = if (std.mem.startsWith(u8, line, root_slash)) line[root_slash.len..] else line;
+        const kept = utf8Prefix(rel, grep_line_cap);
+        const cut_note = " [... line cut ...]";
+        const need = kept.len + (if (kept.len < rel.len) cut_note.len else 0) + 1;
+        if (full or shown >= grep_line_limit or matches.items.len + need > grep_byte_limit) {
+            full = true; // keep the order: nothing after the first omitted line is shown
+            omitted += 1;
+            continue;
+        }
+        matches.appendSlice(gpa, kept) catch return error.OutOfMemory;
+        if (kept.len < rel.len) matches.appendSlice(gpa, cut_note) catch return error.OutOfMemory;
+        matches.append(gpa, '\n') catch return error.OutOfMemory;
+        shown += 1;
+    }
+    if (omitted > 0) {
+        matches.print(gpa, "[... {d}{s} more matching lines not shown; narrow with path, include or a more specific pattern ...]", .{
+            omitted, if (capped) " or" else "",
+        }) catch return error.OutOfMemory;
+    }
+    const diag_text = std.mem.trim(u8, utf8Prefix(diag.items, grep_diag_cap), " \n");
+    const diag_owned = gpa.dupe(u8, diag_text) catch return error.OutOfMemory;
+    errdefer gpa.free(diag_owned);
+    return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned };
+}
+
+/// The system grep, at a fixed absolute path.
+fn grepBinary() ?[*:0]const u8 {
+    const candidates = [_][*:0]const u8{ "/usr/bin/grep", "/bin/grep" };
+    for (candidates) |p| if (c.access(p, 1) == 0) return p; // X_OK
+    return null;
+}
+
+/// Search file contents with the system grep, no shell. The argv is fixed:
+/// `grep -rnIEH [-i] [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH`
+/// (docs/specs/file-tools.md). `path` is held to the same containment as
+/// `read_file`; the reply's paths are workspace-relative.
+pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!TextOutcome {
+    if (args.pattern.len == 0) return rejectText(gpa, "\"pattern\" must not be empty.", .{});
+    if (std.mem.indexOfScalar(u8, args.pattern, 0) != null)
+        return rejectText(gpa, "\"pattern\" must not be empty and cannot contain a NUL byte.", .{});
+    const include: ?[]const u8 = if (args.include) |i| (if (i.len == 0) null else i) else null;
+    if (include) |i| if (std.mem.indexOfScalar(u8, i, 0) != null)
+        return rejectText(gpa, "\"include\" must not contain a NUL byte.", .{});
+    var rel_path: []const u8 = ".";
+    if (args.path) |p| if (p.len > 0) {
+        rel_path = p;
+    };
+    const target = try resolveContained(gpa, ws, rel_path, .must_exist);
+    defer gpa.free(target.path);
+    const root = target.path[0..target.root_len];
+    const shown = if (target.path.len == target.root_len) "." else target.path[target.root_len + 1 ..];
+
+    const exe = grepBinary() orelse return rejectText(gpa, "grep is not installed (looked for /usr/bin/grep and /bin/grep).", .{});
+
+    var strings: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (strings.items) |s| gpa.free(s);
+        strings.deinit(gpa);
+    }
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    defer argv.deinit(gpa);
+    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH" };
+    for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
+    if (include) |i| {
+        const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
+        strings.append(gpa, flag) catch {
+            gpa.free(flag);
+            return error.OutOfMemory;
+        };
+        argv.append(gpa, flag.ptr) catch return error.OutOfMemory;
+    }
+    argv.append(gpa, "--exclude-dir=.git") catch return error.OutOfMemory;
+    argv.append(gpa, "-e") catch return error.OutOfMemory;
+    const pattern_z = gpa.dupeZ(u8, args.pattern) catch return error.OutOfMemory;
+    strings.append(gpa, pattern_z) catch {
+        gpa.free(pattern_z);
+        return error.OutOfMemory;
+    };
+    argv.append(gpa, pattern_z.ptr) catch return error.OutOfMemory;
+    argv.append(gpa, "--") catch return error.OutOfMemory;
+    const path_z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
+    strings.append(gpa, path_z) catch {
+        gpa.free(path_z);
+        return error.OutOfMemory;
+    };
+    argv.append(gpa, path_z.ptr) catch return error.OutOfMemory;
+    argv.append(gpa, null) catch return error.OutOfMemory;
+    const root_z = gpa.dupeZ(u8, ws.root) catch return error.OutOfMemory;
+    defer gpa.free(root_z);
+
+    const limit = @min(ws.shell_timeout_ms, grep_timeout_ms);
+    const ran = runCapture(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit) catch |err| switch (err) {
+        error.ExecFailed => {
+            if (limit % 1000 == 0)
+                return rejectText(gpa, "grep timed out after {d} s; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit / 1000});
+            return rejectText(gpa, "grep timed out after {d} ms; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit});
+        },
+        else => return err,
+    };
+    defer gpa.free(ran.output);
+
+    const shape = try shapeGrep(gpa, ran.output, root, ran.output.len >= output_cap);
+    defer shape.deinit(gpa);
+    if (ran.exit_code == 0 or ran.exit_code == 1) {
+        if (shape.matches.len == 0)
+            return .{ .text = std.fmt.allocPrint(gpa, "No matches for \"{s}\" in {s}", .{ args.pattern, shown }) catch return error.OutOfMemory };
+        const sep: []const u8 = if (shape.matches[shape.matches.len - 1] == '\n') "" else "\n";
+        if (shape.diagnostics.len > 0)
+            return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: {s} ...]", .{ shape.matches, sep, shape.diagnostics }) catch return error.OutOfMemory };
+        return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
+    }
+    if (shape.matches.len > 0) {
+        const sep: []const u8 = if (shape.matches[shape.matches.len - 1] == '\n') "" else "\n";
+        return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep reported errors: {s} ...]", .{ shape.matches, sep, shape.diagnostics }) catch return error.OutOfMemory };
+    }
+    if (shape.diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
+    return rejectText(gpa, "grep failed: {s}", .{shape.diagnostics});
 }
 
 // ===========================================================================
@@ -1723,4 +2217,363 @@ test "readNumbered: a protected folder can still be read" {
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("     1\torig\n", out);
     try testing.expectError(error.ProtectedPath, writeFileContained(testing.allocator, guarded, ".planning/control.jsonl", "x"));
+}
+
+// ---------------------------------------------------------------------------
+// glob and grep (Build Plan 7)
+// ---------------------------------------------------------------------------
+
+fn expectGlob(pattern: []const u8, path: []const u8, want: bool) !void {
+    testing.expectEqual(want, globMatch(pattern, path)) catch |e| {
+        std.debug.print("globMatch(\"{s}\", \"{s}\") should be {}\n", .{ pattern, path, want });
+        return e;
+    };
+}
+
+test "globMatch: * stops at a slash, ** crosses directories" {
+    try expectGlob("*.zig", "a.zig", true);
+    try expectGlob("*.zig", "src/a.zig", false);
+    try expectGlob("src/*.zig", "src/a.zig", true);
+    try expectGlob("src/*.zig", "src/x/a.zig", false);
+    try expectGlob("a*b", "ab", true);
+    try expectGlob("a*b", "axxb", true);
+    try expectGlob("a*b", "a/b", false);
+    try expectGlob("*", ".hidden", true);
+    try expectGlob("**/*.zig", "a.zig", true);
+    try expectGlob("**/*.zig", "src/x/a.zig", true);
+    try expectGlob("src/**/*.zig", "src/a.zig", true);
+    try expectGlob("src/**/*.zig", "src/x/y/a.zig", true);
+    try expectGlob("src/**/*.zig", "lib/a.zig", false);
+    try expectGlob("src/**/*.zig", "src/a.txt", false);
+    try expectGlob("**", "a", true);
+    try expectGlob("**", "a/b/c", true);
+    // A trailing ** needs something to match: the directory itself is not listed.
+    try expectGlob("src/**", "src/a/b.txt", true);
+    try expectGlob("src/**", "src", false);
+    // Inside a component ** is an ordinary *.
+    try expectGlob("a**b", "axb", true);
+    try expectGlob("a**b", "a/b", false);
+    try expectGlob("src/a.zig", "src/a.zig", true);
+    try expectGlob("A.zig", "a.zig", false);
+}
+
+test "globMatch: ? and classes match one character, never a slash" {
+    try expectGlob("a?c", "abc", true);
+    try expectGlob("a?c", "ac", false);
+    try expectGlob("a?c", "a/c", false);
+    try expectGlob("?", "\u{e9}", true); // one UTF-8 character, two bytes
+    try expectGlob("??", "\u{e9}", false);
+    try expectGlob("[abc].txt", "b.txt", true);
+    try expectGlob("[abc].txt", "d.txt", false);
+    try expectGlob("[a-c]x", "bx", true);
+    try expectGlob("[a-c]x", "dx", false);
+    try expectGlob("[!a-c]x", "dx", true);
+    try expectGlob("[!a-c]x", "ax", false);
+    try expectGlob("[!a]", "/", false);
+    // A ] right after [ or [! is a member; an unterminated [ is itself.
+    try expectGlob("[]]x", "]x", true);
+    try expectGlob("[!]]x", "ax", true);
+    try expectGlob("[!]]x", "]x", false);
+    try expectGlob("[ab", "[ab", true);
+    try expectGlob("[ab", "a", false);
+}
+
+test "shapeGlob: the first glob_entry_cap paths, a count for the rest, and a clear empty result" {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |n| testing.allocator.free(n);
+        names.deinit(testing.allocator);
+    }
+    for (0..glob_entry_cap + 2) |i| try names.append(testing.allocator, try std.fmt.allocPrint(testing.allocator, "f{d:0>4}", .{i}));
+
+    const out = try shapeGlob(testing.allocator, names.items, "**", ".", false);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, glob_entry_cap + 1), std.mem.count(u8, out, "\n") + 1);
+    try testing.expect(std.mem.startsWith(u8, out, "f0000\nf0001\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "f0499\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "f0500") == null);
+    try testing.expect(std.mem.endsWith(u8, out, "[... 2 more not shown; narrow the pattern or path ...]"));
+
+    const few = try shapeGlob(testing.allocator, names.items[0..2], "**", ".", false);
+    defer testing.allocator.free(few);
+    try testing.expectEqualStrings("f0000\nf0001\n", few);
+
+    const none = try shapeGlob(testing.allocator, &.{}, "*.zig", "src", false);
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("No files match \"*.zig\" under src", none);
+
+    const early = try shapeGlob(testing.allocator, names.items[0..1], "**", ".", true);
+    defer testing.allocator.free(early);
+    try testing.expect(std.mem.startsWith(u8, early, "f0000\n"));
+    try testing.expect(std.mem.endsWith(u8, early, "[... the search stopped early; narrow \"path\" ...]"));
+}
+
+fn expectGlobText(ws: Workspace, pattern: []const u8, path: ?[]const u8, want: []const u8) !void {
+    const out = try glob(testing.allocator, ws, pattern, path);
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings(want, text);
+        },
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("glob rejected: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectRejectedText(out: TextOutcome, want_prefix: []const u8) !void {
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            std.debug.print("expected a rejection, got text: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        },
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            testing.expect(std.mem.startsWith(u8, msg, want_prefix)) catch |e| {
+                std.debug.print("rejection was: {s}\n", .{msg});
+                return e;
+            };
+        },
+    }
+}
+
+test "glob: sorted workspace-relative regular files; .git, symlinks and FIFOs are never listed" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    var o = try Outside.init();
+    defer o.deinit();
+    const out = try o.path();
+    try writeOutside(out, "secret.zig", "x\n");
+
+    for ([_][]const u8{ "src/b.zig", "src/a.zig", "src/deep/c.zig", "src/readme.md", ".git/x.zig", "top.zig", "src/.git/y.zig" }) |p|
+        try writeFile(testing.allocator, ws, p, "x\n");
+    try linkInto(ws, "src/linkdir", out);
+    const secret = try std.fmt.allocPrint(testing.allocator, "{s}/secret.zig", .{out});
+    defer testing.allocator.free(secret);
+    try linkInto(ws, "src/out.zig", secret);
+    try linkInto(ws, "src/self.zig", "a.zig"); // a link that stays inside is not listed either
+    const fifo = try std.fmt.allocPrint(testing.allocator, "{s}/src/pipe.zig", .{ws.root});
+    defer testing.allocator.free(fifo);
+    const fifo_z = try testing.allocator.dupeZ(u8, fifo);
+    defer testing.allocator.free(fifo_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
+
+    try expectGlobText(ws, "src/**/*.zig", null, "src/a.zig\nsrc/b.zig\nsrc/deep/c.zig\n");
+    try expectGlobText(ws, "**/*.zig", null, "src/a.zig\nsrc/b.zig\nsrc/deep/c.zig\ntop.zig\n");
+    // The pattern is relative to `path`; the output is relative to the workspace.
+    try expectGlobText(ws, "*.zig", "src", "src/a.zig\nsrc/b.zig\n");
+    try expectGlobText(ws, "**/*.zig", "src/", "src/a.zig\nsrc/b.zig\nsrc/deep/c.zig\n");
+    try expectGlobText(ws, "a.zig", "src/a.zig", "src/a.zig\n");
+    try expectGlobText(ws, "*.rs", null, "No files match \"*.rs\" under .");
+}
+
+test "glob: a path outside the workspace, through a link, or missing is refused" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    var o = try Outside.init();
+    defer o.deinit();
+    const out = try o.path();
+    try writeFile(testing.allocator, ws, "src/a.zig", "x\n");
+    try linkInto(ws, "escape", out);
+
+    try testing.expectError(error.PathEscapesWorkspace, glob(testing.allocator, ws, "*", "../x"));
+    try testing.expectError(error.PathEscapesWorkspace, glob(testing.allocator, ws, "*", "/etc"));
+    try testing.expectError(error.PathEscapesWorkspace, glob(testing.allocator, ws, "*", "src\x00/../.."));
+    try testing.expectError(error.OutsideWorkspace, glob(testing.allocator, ws, "*", "escape"));
+    try testing.expectError(error.NotFound, glob(testing.allocator, ws, "*", "nope"));
+    // An empty path is the root.
+    try expectGlobText(ws, "src/*", "", "src/a.zig\n");
+
+    try expectRejectedText(try glob(testing.allocator, ws, "", null), "\"pattern\" must be a non-empty glob");
+    try expectRejectedText(try glob(testing.allocator, ws, "a\x00b", null), "\"pattern\" must be a non-empty glob");
+}
+
+fn grepIn(ws: Workspace, args: GrepArgs) !TextOutcome {
+    return grep(testing.allocator, ws, args);
+}
+
+fn expectGrepText(ws: Workspace, args: GrepArgs, want: []const u8) !void {
+    const out = try grepIn(ws, args);
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings(want, text);
+        },
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("grep rejected: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+/// The text of a successful grep. Caller frees.
+fn grepText(ws: Workspace, args: GrepArgs) ![]u8 {
+    const out = try grepIn(ws, args);
+    switch (out) {
+        .text => |text| return text,
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("grep rejected: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "grep: relative matches, include, ignore_case, a dash pattern, .git and binary files skipped" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "src/a.zig", "const x = 1;\nfoo bar\n");
+    try writeFile(testing.allocator, ws, "src/b.txt", "Foo upper\n-v flag\n");
+    try writeFile(testing.allocator, ws, ".git/config", "foo in git\n");
+    try writeFile(testing.allocator, ws, "bin.dat", "foo\x00\n");
+
+    const plain = try grepText(ws, .{ .pattern = "foo" });
+    defer testing.allocator.free(plain);
+    try testing.expectEqualStrings("src/a.zig:2:foo bar\n", plain);
+
+    const any_case = try grepText(ws, .{ .pattern = "foo", .ignore_case = true });
+    defer testing.allocator.free(any_case);
+    try testing.expect(std.mem.indexOf(u8, any_case, "src/a.zig:2:foo bar\n") != null);
+    try testing.expect(std.mem.indexOf(u8, any_case, "src/b.txt:1:Foo upper\n") != null);
+    try testing.expect(std.mem.indexOf(u8, any_case, ".git") == null);
+    try testing.expect(std.mem.indexOf(u8, any_case, "bin.dat") == null);
+
+    try expectGrepText(ws, .{ .pattern = "foo", .ignore_case = true, .include = "*.txt" }, "src/b.txt:1:Foo upper\n");
+    // ERE: alternation works.
+    const alt = try grepText(ws, .{ .pattern = "bar|upper" });
+    defer testing.allocator.free(alt);
+    try testing.expect(std.mem.indexOf(u8, alt, "src/a.zig:2:foo bar\n") != null);
+    try testing.expect(std.mem.indexOf(u8, alt, "src/b.txt:1:Foo upper\n") != null);
+    // A pattern that looks like a flag is a pattern.
+    try expectGrepText(ws, .{ .pattern = "-v flag" }, "src/b.txt:2:-v flag\n");
+    try expectGrepText(ws, .{ .pattern = "--include=x" }, "No matches for \"--include=x\" in .");
+    // A path scopes the search and a file path works; an empty include is none.
+    try expectGrepText(ws, .{ .pattern = "foo", .path = "src", .include = "" }, "src/a.zig:2:foo bar\n");
+    try expectGrepText(ws, .{ .pattern = "foo", .path = "src/a.zig" }, "src/a.zig:2:foo bar\n");
+    try expectGrepText(ws, .{ .pattern = "zzz", .path = "src" }, "No matches for \"zzz\" in src");
+}
+
+test "grep: a bad regex, an empty pattern and a missing grep are errors the model can read" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x\n");
+
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "(" }), "grep failed: grep: ");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "" }), "\"pattern\" must not be empty.");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "a\x00b" }), "\"pattern\" must not be empty");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x", .include = "*.t\x00xt" }), "\"include\" must not contain");
+    // The error text never carries the workspace's absolute path.
+    const bad = try grepIn(ws, .{ .pattern = "x", .path = "a.txt", .include = "[" });
+    switch (bad) {
+        .text => |s| testing.allocator.free(s),
+        .rejected => |s| {
+            defer testing.allocator.free(s);
+            try testing.expect(std.mem.indexOf(u8, s, ws.root) == null);
+        },
+    }
+}
+
+test "grep: paths that escape the workspace, directly or through a link, are refused; links in the tree are not followed" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    var o = try Outside.init();
+    defer o.deinit();
+    const out = try o.path();
+    try writeOutside(out, "secret.txt", "secret-word\n");
+    try writeFile(testing.allocator, ws, "src/a.txt", "plain\n");
+    try linkInto(ws, "escape", out);
+    const secret = try std.fmt.allocPrint(testing.allocator, "{s}/secret.txt", .{out});
+    defer testing.allocator.free(secret);
+    try linkInto(ws, "src/leak.txt", secret);
+    try linkInto(ws, "src/leakdir", out);
+    try linkInto(ws, "src/up", ".."); // a loop: must not hang or list the parent
+
+    try testing.expectError(error.PathEscapesWorkspace, grepIn(ws, .{ .pattern = "x", .path = "../x" }));
+    try testing.expectError(error.PathEscapesWorkspace, grepIn(ws, .{ .pattern = "x", .path = "/etc" }));
+    try testing.expectError(error.PathEscapesWorkspace, grepIn(ws, .{ .pattern = "x", .path = "a\x00/.." }));
+    try testing.expectError(error.OutsideWorkspace, grepIn(ws, .{ .pattern = "secret", .path = "escape" }));
+    try testing.expectError(error.OutsideWorkspace, grepIn(ws, .{ .pattern = "secret", .path = "src/leak.txt" }));
+    try testing.expectError(error.NotFound, grepIn(ws, .{ .pattern = "x", .path = "nope" }));
+    // Searching the whole workspace never reads through the links.
+    try expectGrepText(ws, .{ .pattern = "secret-word" }, "No matches for \"secret-word\" in .");
+    try expectGrepText(ws, .{ .pattern = "plain" }, "src/a.txt:1:plain\n");
+}
+
+test "grep: a search that does not finish is killed at the time limit" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    var ws = try t.workspace();
+    // Reading a FIFO nobody writes to blocks for ever.
+    const fifo = try std.fmt.allocPrint(testing.allocator, "{s}/pipe", .{ws.root});
+    defer testing.allocator.free(fifo);
+    const fifo_z = try testing.allocator.dupeZ(u8, fifo);
+    defer testing.allocator.free(fifo_z);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o600));
+    ws.shell_timeout_ms = 300;
+    const started = clock.monotonicMs();
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "x", .path = "pipe" }), "grep timed out after 300 ms");
+    try testing.expect(clock.monotonicMs() - started < 5000);
+}
+
+test "shapeGrep: strips the root, cuts long lines, caps lines and bytes, splits diagnostics" {
+    const raw = "/r/src/a.zig:1:x\n/r/src/b.zig:2:y\ngrep: /r/src/c: Permission denied\n";
+    const s = try shapeGrep(testing.allocator, raw, "/r", false);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqualStrings("src/a.zig:1:x\nsrc/b.zig:2:y\n", s.matches);
+    try testing.expectEqualStrings("grep: src/c: Permission denied", s.diagnostics);
+
+    // A line over grep_line_cap is cut on a character boundary.
+    const long = "/r/m.js:1:" ++ "\u{e9}" ** 400 ++ "\n";
+    const cut = try shapeGrep(testing.allocator, long, "/r", false);
+    defer cut.deinit(testing.allocator);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut.matches));
+    try testing.expect(std.mem.endsWith(u8, cut.matches, " [... line cut ...]\n"));
+    try testing.expect(cut.matches.len <= grep_line_cap + " [... line cut ...]\n".len);
+
+    // More than grep_line_limit lines.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    for (0..grep_line_limit + 50) |i| try many.print(testing.allocator, "/r/f.txt:{d}:hit\n", .{i + 1});
+    const lines = try shapeGrep(testing.allocator, many.items, "/r", false);
+    defer lines.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, grep_line_limit + 1), std.mem.count(u8, lines.matches, "\n") + 1);
+    try testing.expect(std.mem.endsWith(u8, lines.matches, "[... 50 more matching lines not shown; narrow with path, include or a more specific pattern ...]"));
+    const capped = try shapeGrep(testing.allocator, many.items, "/r", true);
+    defer capped.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, capped.matches, "[... 50 or more matching lines not shown") != null);
+
+    // More than grep_byte_limit bytes, in lines under the line cap.
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(testing.allocator);
+    for (0..150) |i| try wide.print(testing.allocator, "/r/f.txt:{d}:{s}\n", .{ i + 1, "w" ** 400 });
+    const bytes = try shapeGrep(testing.allocator, wide.items, "/r", false);
+    defer bytes.deinit(testing.allocator);
+    try testing.expect(bytes.matches.len < grep_byte_limit + 200);
+    try testing.expect(std.mem.indexOf(u8, bytes.matches, " more matching lines not shown;") != null);
+
+    const empty = try shapeGrep(testing.allocator, "", "/r", false);
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), empty.matches.len);
+}
+
+test "grep: a result past the line limit says how many lines were left out" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..grep_line_limit + 7) |_| try body.appendSlice(testing.allocator, "hit\n");
+    try writeFile(testing.allocator, ws, "many.txt", body.items);
+    const text = try grepText(ws, .{ .pattern = "hit" });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.endsWith(u8, text, "[... 7 more matching lines not shown; narrow with path, include or a more specific pattern ...]"));
 }

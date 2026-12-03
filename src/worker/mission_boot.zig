@@ -649,7 +649,7 @@ test "policySeed: destructive bash asks first, then base tools + mcp tools all a
     const mcp = [_][]const u8{ "tessera_orient", "tessera_capture" };
     const rules = try policySeed(t.allocator, &mcp);
     defer t.allocator.free(rules);
-    try t.expectEqual(@as(usize, 10), rules.len);
+    try t.expectEqual(@as(usize, 12), rules.len);
     try t.expectEqualStrings("bash", rules[0].tool);
     try t.expectEqual(policy.Verdict.ask, rules[0].verdict);
     try t.expectEqual(policy.Risk.destructive, rules[0].risk.?);
@@ -657,11 +657,13 @@ test "policySeed: destructive bash asks first, then base tools + mcp tools all a
     try t.expectEqualStrings("read_file", rules[2].tool);
     try t.expectEqualStrings("write_file", rules[3].tool);
     try t.expectEqualStrings("edit_file", rules[4].tool);
-    try t.expectEqualStrings("web_fetch", rules[5].tool);
-    try t.expectEqualStrings("web_search", rules[6].tool);
-    try t.expectEqualStrings("output_recall", rules[7].tool);
-    try t.expectEqualStrings("tessera_orient", rules[8].tool);
-    try t.expectEqualStrings("tessera_capture", rules[9].tool);
+    try t.expectEqualStrings("grep", rules[5].tool);
+    try t.expectEqualStrings("glob", rules[6].tool);
+    try t.expectEqualStrings("web_fetch", rules[7].tool);
+    try t.expectEqualStrings("web_search", rules[8].tool);
+    try t.expectEqualStrings("output_recall", rules[9].tool);
+    try t.expectEqualStrings("tessera_orient", rules[10].tool);
+    try t.expectEqualStrings("tessera_capture", rules[11].tool);
     for (rules[1..]) |r| {
         try t.expectEqual(policy.Verdict.allow, r.verdict);
         try t.expect(r.risk == null);

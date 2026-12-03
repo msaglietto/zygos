@@ -146,7 +146,7 @@ changed file on disk").
 
 ## `grep` and `glob` (Build Plan 7)
 
-Status: specified for 8.1.0. Owner: the same modules as above
+Status: implemented (8.1.0). Owner: the same modules as above
 (`tools_ops.zig` for the pure parts and the grep spawn, `tools.zig` for the
 bus handlers, `mission/start.zig` for the tool list, `policy_config.zig` for
 `base_offered` and the seed).
@@ -188,7 +188,7 @@ Pattern syntax, matched against the path with `/` separators:
   never `/`. `[abc]`, `[a-z]`, `[!abc]` match one character in or out of the set;
   a `]` right after `[` or `[!` is a member; an unterminated `[` is a literal `[`.
 - `**` as a whole path component matches zero or more directories
-  (`src/**/*.zig` matches `src/a.zig` and `src/x/y/a.zig`). Inside a component
+  (`src/**/*.zig` matches `src/a.zig` and `src/x/y/a.zig`); a trailing `**` needs at least one component (`src/**` matches what is under `src`, not `src`). Inside a component
   it is the same as `*`.
 - Anything else matches itself. There is no brace expansion and no escaping. A
   pattern has no implicit depth: `*.zig` matches only files directly under
@@ -211,9 +211,9 @@ The walk is pure Zig (libc `opendir`/`readdir`, no child process):
   base name.
 
 Reply caps: at most `glob_entry_cap` (500) paths. When there are more the
-reply ends `[... N more not shown; narrow the pattern or path ...]` (N exact
-unless the walk stopped early, then the sentence is "more than N").
-No match: `No files match "PATTERN" under PATH.` (`PATH` is `.` for the root).
+reply ends `[... N more not shown; narrow the pattern or path ...]`.
+When the walk stopped early N is a lower bound and the stop note follows it.
+No match: `No files match "PATTERN" under PATH` (`PATH` is `.` for the root; no final period).
 
 ### `grep`
 
@@ -256,7 +256,7 @@ Exit status:
 | grep exit | Reply |
 |---|---|
 | 0 | the matches, shaped as below |
-| 1 | `{"content":"No matches for \"PATTERN\" in PATH."}` (not an error) |
+| 1 | `{"content":"No matches for \"PATTERN\" in PATH"}` (not an error; `PATH` is `.` for the root) |
 | 2, or a signal | `{"error":"grep failed: STDERR"}`; if matches were also printed (grep exits 2 when it could not read one file) the reply is the matches followed by `[... grep reported errors: STDERR ...]` |
 
 STDERR is the `grep:` lines with the real workspace root removed from paths,
