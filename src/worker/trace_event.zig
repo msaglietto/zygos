@@ -69,6 +69,8 @@ pub const TraceEvent = union(enum) {
         tool: []const u8 = "?",
         verdict: []const u8 = "?",
         step: ?[]const u8 = null,
+        /// Set only on a rule that matches by command risk (`"destructive"`).
+        risk: ?[]const u8 = null,
     };
     /// Emitted by the approval worker when it parks a request, before the
     /// reply (docs/specs/approval.md, "Audit trail"). `step` is the pipeline
@@ -277,10 +279,13 @@ fn policyBody(arena: std.mem.Allocator, p: TraceEvent.Policy) error{OutOfMemory}
         if (i > 0) try w.append(arena, ',');
         const entry = try std.fmt.allocPrint(
             arena,
-            "{{\"tool\":{f},\"verdict\":{f},\"step\":{f}}}",
+            "{{\"tool\":{f},\"verdict\":{f},\"step\":{f}",
             .{ json.fmt(r.tool, .{}), json.fmt(r.verdict, .{}), json.fmt(r.step, .{}) },
         );
         try w.appendSlice(arena, entry);
+        // Only a rule with a risk carries the key, so a risk-less list keeps its bytes.
+        if (r.risk) |risk| try w.appendSlice(arena, try std.fmt.allocPrint(arena, ",\"risk\":{f}", .{json.fmt(risk, .{})}));
+        try w.append(arena, '}');
     }
     try w.append(arena, ']');
     return w.items;
@@ -414,6 +419,7 @@ fn parsePolicyRules(arena: std.mem.Allocator, obj: json.ObjectMap) []const Trace
             .tool = str(item.object, "tool") orelse "?",
             .verdict = str(item.object, "verdict") orelse "?",
             .step = str(item.object, "step"),
+            .risk = str(item.object, "risk"),
         }) catch return &.{};
     }
     return list.items;
@@ -687,4 +693,18 @@ test "parse: malformed approval events read tolerant defaults" {
     try testing.expectEqualStrings("novel", decided.event.approval_decided.outcome);
     const none = parse(arena, "{\"event\":\"approval_decided\"}") orelse return error.ParseFailed;
     try testing.expectEqualStrings("?", none.event.approval_decided.outcome);
+}
+
+test "policy event: a rule's risk rides the line and round-trips" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ev: TraceEvent = .{ .policy = .{ .source = "config", .rules = &.{
+        .{ .tool = "bash", .verdict = "ask", .risk = "destructive" },
+        .{ .tool = "bash", .verdict = "allow" },
+    } } };
+    const text = try body(arena, ev);
+    try testing.expect(std.mem.indexOf(u8, text, "{\"tool\":\"bash\",\"verdict\":\"ask\",\"step\":null,\"risk\":\"destructive\"},{\"tool\":\"bash\",\"verdict\":\"allow\",\"step\":null}]") != null);
+    const parsed = parse(arena, try std.fmt.allocPrint(arena, "{{\"ts\":1,{s}}}", .{text})) orelse return error.ParseFailed;
+    try testing.expectEqualDeep(ev, parsed.event);
 }

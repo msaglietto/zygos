@@ -66,9 +66,10 @@ zygos mission trace <planning-dir> --transcript <turn_id>
 
 turn orchestrator, `CatalogBoot` provider instances, agent-tools, web-tools,
 policy (fail-closed; rules from `.policy` when the file has one, else the
-seed: as built **bash boots as `allow`**, not `ask` — the per-tool ask
-deferral is noted in `cli/mission.zig`; web_fetch/web_search and configured
-MCP tools also boot `allow`), approval worker in `.manual`
+seed: **bash boots as `allow`, except a destructive command, which asks**
+(10b, ratified 2026-11-30;
+`docs/specs/command-risk.md`); web_fetch/web_search and configured
+MCP tools boot `allow`), approval worker in `.manual`
 mode, router, budget, trim, mission orchestrator, MCP clients for any
 `.mcp_servers` entries in `zygos.zon` (a broken server refuses the run at
 boot). Missing pieces at boot are exit-2 errors, never silent omissions.

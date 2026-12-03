@@ -30,8 +30,13 @@ tuple of rules:
 ```
 
 - **Entry keys:** `.tool` (required string), `.verdict` (required enum
-  literal: `.allow`, `.deny` or `.ask`), `.step` (optional string). No other
-  key is accepted.
+  literal: `.allow`, `.deny` or `.ask`), `.step` (optional string), `.risk`
+  (optional enum literal, `.destructive` only). No other key is accepted.
+- **`.risk = .destructive`** limits the rule to bash calls whose command
+  classifies destructive (`docs/specs/command-risk.md`,
+  `docs/specs/policy.md` "`risk`"). A rule without `.risk` matches as
+  before. The unscoped `.{ .tool = "*", .verdict = .allow }` after it keeps
+  every other call allowed.
 - **`.tool`** is a `policy.Rule.tool` pattern: an exact name, or a prefix
   ending in one trailing `*`. As today, the worker tries it against both the
   request's `tool` (the model-facing name) and its `function_id`. A bare
@@ -52,13 +57,17 @@ tuple of rules:
 
 ## Absent config
 
-No `.policy` key ⇒ the CLI seeds exactly what it
-seeds today: `policySeed(mcp_names)`, which is `bash`, `read_file`,
+No `.policy` key ⇒ the CLI seeds `policySeed(mcp_names)`. Since 10b
+(ratified 2026-11-30) its first rule is
+`.{ .tool = "bash", .risk = .destructive, .verdict = .ask }`
+(`docs/specs/command-risk.md`, "Built-in default"; the allow-all
+`.policy` restores the old behavior). The rest is what it always was: `bash`, `read_file`,
 `write_file`, `edit_file` (added in 7.0.0), `web_fetch`,
 `web_search`, `output_recall` (added in 5.9.0), then each MCP tool's model-facing name, all `.allow`, none
-step-scoped. No new trace event is written, the start request is unchanged,
-and every existing test stays green. An absent block changes nothing, byte
-for byte.
+step-scoped. No new trace event is written and the start request is
+unchanged. An absent block no longer means every bash call is allowed: a
+destructive one asks, and an unanswered ask is a denial after
+`ZYGOS_APPROVAL_TIMEOUT_MS`.
 
 ## Present config: it replaces the seed
 
@@ -87,9 +96,14 @@ To rebuild today's seed and add one per-step restriction:
 ```zig
 .policy = .{
     .{ .tool = "bash", .verdict = .deny, .step = "architect" },
+    .{ .tool = "bash", .risk = .destructive, .verdict = .ask },
     .{ .tool = "bash", .verdict = .allow },
+    .{ .tool = "read_file", .verdict = .allow },
+    .{ .tool = "write_file", .verdict = .allow },
+    .{ .tool = "edit_file", .verdict = .allow },
     .{ .tool = "web_fetch", .verdict = .allow },
     .{ .tool = "web_search", .verdict = .allow },
+    .{ .tool = "output_recall", .verdict = .allow },
     .{ .tool = "zygos::mcp::*", .verdict = .allow }, // only with .mcp_servers, see below
 },
 ```
@@ -106,12 +120,14 @@ to the seed and never boots with a partial list.
 | `.policy` is not a tuple, or the file fails to parse as ZON | `policy: malformed` | before kernel boot |
 | `.policy = .{}` | `policy: empty` | before kernel boot |
 | an entry is not a struct literal | `policy[i]: malformed` | before kernel boot |
-| an entry has a key other than `tool`, `verdict`, `step` | `policy[i]: unknown key "<k>"` | before kernel boot |
+| an entry has a key other than `tool`, `verdict`, `step`, `risk` | `policy[i]: unknown key "<k>"` | before kernel boot |
 | no `.tool` | `policy[i]: missing tool` | before kernel boot |
 | `.tool = ""` | `policy[i]: empty tool` | before kernel boot |
 | `.tool` not a string, or with a `*` anywhere but the last character | `policy[i]: bad tool pattern` | before kernel boot |
 | no `.verdict` | `policy[i]: missing verdict` | before kernel boot |
 | `.verdict` not one of `.allow`, `.deny`, `.ask` (a string `"allow"` included) | `policy[i]: bad verdict` | before kernel boot |
+| `.risk` not the enum literal `.destructive` (`.safe`, a string or a number included) | `policy[i]: bad risk` | before kernel boot |
+| `.risk` on a `.tool` pattern that matches neither `bash` nor `zygos::tools::bash` (the rule could never match) | `policy[i]: risk applies to bash only` | before kernel boot |
 | `.step` not a string; empty; a `*` anywhere but last; or the part before an optional trailing `*` not matching `[a-z0-9-]{1,32}` (`[a-z0-9-]{0,32}` when a `*` follows) | `policy[i]: bad step pattern` | before kernel boot |
 | `.step` matches no step id of the pinned pipeline (`.steps`, or the default four when absent) | `policy[i]: step "<p>" matches no configured step` | before kernel boot |
 | `.tool` matches no offered tool's name or function id | `policy[i]: tool "<p>" matches no offered tool` | after the MCP handshake, before the mission starts |
@@ -201,7 +217,10 @@ Known limits, out of scope here:
 - In console mode, policy asks and the completion gate read the same stdin
   lines. A configured `ask` changes how many answers a run needs; a script
   that pipes a fixed number of `y` lines (as `test/e2e/m45/run.sh` does) must
-  account for it. Absent `.policy` is unaffected.
+  account for it. Since 8.0.0 this includes an absent `.policy`: the seed asks
+  before a destructive bash command, and that ask reads the next stdin line
+  ahead of the completion gate, so a piped `y` meant for the gate can approve
+  the command instead.
 - Each headless `ask` costs `ZYGOS_APPROVAL_TIMEOUT_MS` of wall clock and
   one tool step before the denial. A step that keeps asking spends its
   `role_max_steps` and the mission timeout.
@@ -234,6 +253,9 @@ resume; a terminal or refused resume writes neither):
           {"tool":"bash","verdict":"allow","step":null}]}
 ```
 
+- **`risk`.** A rule that has one carries `"risk":"destructive"` after
+  `"step"`; a rule without one keeps the bytes above. The text render appends
+  `?destructive` (`bash=ask?destructive`).
 - **How it gets there.** The CLI passes the effective list on the
   `zygos::missions::start` request as an optional
   `"policy":{"source":"config","rules":[...]}`, built from the same slice it
@@ -276,8 +298,9 @@ one is the recorded problem `policy event missing`. An arm without
 
 ## Version impact
 
-Minor: `5.0.0` → `5.1.0`, section `Added`. It is a new capability, and a
-file without `.policy` behaves exactly as before.
+Minor: `5.0.0` → `5.1.0`, section `Added`. It is a new capability, and at
+5.1.0 a file without `.policy` behaved exactly as before (history: since 8.0.0
+the seed asks on destructive bash, so an absent `.policy` no longer allows it).
 
 The one compatibility edge: a `zygos.zon` that already carried some
 unrelated `.policy` key booted before (the key was ignored) and will now
@@ -308,8 +331,9 @@ contract depended on it. That is a minor bump, not a major one.
 Config module (`src/worker/policy_config.zig`, pure, `std.testing.allocator`):
 
 1. `absent policy yields today's seed`: no `.policy` key ⇒ resolve returns
-   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow;
-   no step), equal to what the CLI seeds on `master`.
+   the `policySeed` list (bash, read_file, write_file, edit_file, web_fetch, web_search, output_recall, MCP names; all allow
+   except the leading destructive-bash ask; no step), equal to what the CLI
+   seeds on `master`.
 2. `present policy replaces the seed in file order`
 3. `step pattern round-trips into Rule.step and absent step is null`
 4. `other top-level keys are ignored by the policy parser`
@@ -373,12 +397,14 @@ End to end (not `zig build test`):
 
 ## Out of scope
 
-- Argument-aware rules (matching the bash command, the URL or a path). The
-  matcher stays tool name and function id, plus step.
+- Argument-aware rules beyond `.risk` (matching a URL, a path, or a bash
+  command by pattern). The matcher stays tool name and function id, plus
+  step, plus the one command-risk class for bash.
 - Forwarding the step or matched rule to the approval prompt (see the `ask`
   known limits).
 - Policy for `zygos task` (the ADR-001 allowlist stays fixed).
-- Changing the seed itself. The absent-config default stays today's
+- Changing the seed beyond the one destructive-bash ask (10b, ratified
+  2026-11-30, shipped in 8.0.0). The rest of the absent-config default stays the
   allow list; changing it is the maintainer decision recorded in
   `documentation/permissions.md`.
 - Per-occurrence rules for repeated step ids: a `step` pattern matches the

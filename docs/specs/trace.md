@@ -82,7 +82,8 @@ Variants: `mission`, `pipeline`, `policy`, `approval_asked`, `approval_decided`,
   (`[step - #4]` at gating), the `pipeline` line lists
   `id[+tools][@hash8]` per step, and the `policy` line reads
   `policy (config, 3 rules): bash=deny@architect bash=allow web_*=ask@research*`
-  (`tool=verdict[@step]` per rule, in order). The approval pair renders as
+  (`tool=verdict[@step][?risk]` per rule, in order; `?destructive` marks a
+  rule that matches by command risk). The approval pair renders as
   `? approval a-1: bash [step executor] {"command":"ls"}` (the ` [step ...]`
   part is omitted when `step` is null) and `✓ approval a-1: allowed_once`,
   or `✗ approval a-1: <outcome>` for any other outcome.

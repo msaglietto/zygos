@@ -198,6 +198,7 @@ fn renderLine(
             for (p.rules) |r| {
                 try appendFmt(gpa, &w, " {s}={s}", .{ try safe(arena, r.tool), try safe(arena, r.verdict) });
                 if (r.step) |st| try appendFmt(gpa, &w, "@{s}", .{try safe(arena, st)});
+                if (r.risk) |risk| try appendFmt(gpa, &w, "?{s}", .{try safe(arena, risk)});
             }
         },
         .approval_asked => |ap| {
@@ -374,6 +375,16 @@ test "trace text renders the policy line" {
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "policy (config, 3 rules): bash=deny@architect bash=allow web_*=ask@research*\n") != null);
     try testing.expect(std.mem.indexOf(u8, out, "policy (config, 0 rules):\n") != null);
+}
+
+test "trace text renders a rule's risk after its step" {
+    const jsonl =
+        \\{"ts":1752200000000,"event":"policy","source":"config","rules":[{"tool":"bash","verdict":"ask","step":null,"risk":"destructive"},{"tool":"bash","verdict":"deny","step":"architect","risk":"destructive"},{"tool":"*","verdict":"allow","step":null}]}
+        \\
+    ;
+    const out = try render(testing.allocator, jsonl);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "policy (config, 3 rules): bash=ask?destructive bash=deny@architect?destructive *=allow\n") != null);
 }
 
 test "render shows both approval lines" {

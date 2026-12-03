@@ -5,7 +5,7 @@ A local agent harness in one Zig binary. You give it a brief. Four roles — pro
 Workers, models, policy, and tools all sit on one message bus. The same bus speaks the [iii](https://iii.dev) wire protocol, so an existing iii SDK can register functions on a Zygos kernel.
 
 > [!WARNING]
-> Zygos is experimental software for a trusted local operator. A mission runs bash as your OS user, with the workspace as its working directory, an environment allowlist, and a two-minute process-group deadline. Default policy allows bash, web search, and web fetch. Text the executor fetches can ask for a shell command, and the process will run it. The executor can also append an approval to the mission control file. Read [SECURITY.md](SECURITY.md) and [permissions](documentation/permissions.md) before you point a run at a real workspace or a real key.
+> Zygos is experimental software for a trusted local operator. A mission runs bash as your OS user, with the workspace as its working directory, an environment allowlist, and a two-minute process-group deadline. Default policy allows bash (a destructive command asks first), web search, and web fetch. Text the executor fetches can ask for a shell command, and the process will run it. The executor can also append an approval to the mission control file. Read [SECURITY.md](SECURITY.md) and [permissions](documentation/permissions.md) before you point a run at a real workspace or a real key.
 
 ## What you get
 
@@ -174,7 +174,7 @@ To add MCP tools, list servers in the same file. Zygos spawns each one over stdi
 
 ### Policy
 
-Without a `.policy` key, a mission allows `bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 7.0.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). A name glob you wrote already allows the new tools when it matches their names (`write_*`, meant for an MCP tool such as `write_log`, now also allows `write_file`), so review your rules. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
+Without a `.policy` key, a mission allows `bash` (a destructive command, such as `git reset --hard` or `sudo`, asks first, and an unanswered ask is denied after `ZYGOS_APPROVAL_TIMEOUT_MS`), `read_file`, `write_file`, `edit_file`, `web_fetch`, `web_search`, `output_recall`, and every MCP tool. A `.policy` you wrote before 7.0.0 does not list the three file tools, so it denies them, even when it allows `zygos::tools::*`: add a rule for each (or `*`). A name glob you wrote already allows the new tools when it matches their names (`write_*`, meant for an MCP tool such as `write_log`, now also allows `write_file`), so review your rules. Add `.policy` to the same file to decide per tool, and per pipeline step, what the model may call. Rules are checked in file order, the first match wins, and a tool no rule matches is denied. A present `.policy` replaces the default allow list; it is not added to it.
 
 ```zon
 .policy = .{

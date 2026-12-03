@@ -6,6 +6,16 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.0.0] - 2026-12-03
+
+### Added
+
+- A `.policy` rule can match on what a bash command does. `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` matches only a bash call whose command writes or deletes outside the workspace, is on the short irreversible list (`dd`, `shred`, `mkfs*`, `sudo`, `doas`, `git push --force`, `git reset --hard`, `git clean`, `rm` of the workspace root or `.git`), or cannot be read (`eval`, `$(...)`, backticks, `sh -c`, piping into `sh`, an unbalanced quote). Quoted text is not a command: `echo "rm -rf /"` is safe, `ls; rm -rf /` is not. A rule without `.risk` matches as before, `.risk` on a rule that cannot match bash refuses the config, and the trace's `policy` line shows `?destructive`. The check is lexical, so a path is outside when it is absolute or climbs out with `..`; it is a prompt aid, not a sandbox. The built-in default that uses it is in Breaking. See `docs/specs/command-risk.md` and `docs/specs/policy-config.md`.
+
+### Breaking
+
+- With no `.policy`, a destructive bash command now asks first. The built-in seed starts with `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` and allows everything else as before. An ask waits `ZYGOS_APPROVAL_TIMEOUT_MS` (default 300 s) and then counts as a denial, so an unattended run (cron, a campaign) that reaches a destructive command waits and is refused; ship a `.policy` for it. A run with piped stdin is not unattended: the console loop (`consoleLoop` in `src/cli/mission.zig`) answers each ask with the next stdin line, so a `y` meant for the completion gate can approve a destructive command instead. `.policy = .{ .{ .tool = "*", .verdict = .allow } }` restores the old behavior. `zygos task run` keeps its fixed `benchRules()` allowlist.
+
 ## [7.3.0] - 2026-12-03
 
 ### Added

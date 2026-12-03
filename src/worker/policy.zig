@@ -8,8 +8,16 @@ const jsonx = @import("jsonx.zig");
 const json = std.json;
 const actor_mod = @import("../kernel/actor.zig");
 const inproc = @import("../kernel/inproc.zig");
+const command_risk = @import("command_risk.zig");
 
 pub const Verdict = enum { allow, deny, ask };
+
+/// What `Rule.risk` can ask for: the classifier's verdict on a bash command.
+pub const Risk = command_risk.Risk;
+
+/// The built-in bash tool, by model-facing name and by bus function id.
+const bash_name = "bash";
+const bash_function_id = "zygos::tools::bash";
 
 pub const Rule = struct {
     /// Matched against the request's `tool` name and `function_id`; a
@@ -20,6 +28,11 @@ pub const Rule = struct {
     /// `tool`. Null matches every step; non-null never matches a request
     /// whose `step_id` is absent or empty.
     step: ?[]const u8 = null,
+    /// Null matches every call. Non-null matches only a bash call whose
+    /// command classifies as this risk (`command_risk.classify`); any other
+    /// tool never matches it. A bash call with no string `command` classifies
+    /// destructive, so it matches a `.destructive` rule.
+    risk: ?Risk = null,
 };
 
 pub const PolicyWorker = struct {
@@ -44,7 +57,7 @@ pub const PolicyWorker = struct {
             const tool = try gpa.dupe(u8, r.tool);
             errdefer gpa.free(tool);
             const step: ?[]const u8 = if (r.step) |s| try gpa.dupe(u8, s) else null;
-            owned[i] = .{ .tool = tool, .verdict = r.verdict, .step = step };
+            owned[i] = .{ .tool = tool, .verdict = r.verdict, .step = step, .risk = r.risk };
             copied += 1;
         }
         self.* = .{
@@ -84,7 +97,8 @@ pub const PolicyWorker = struct {
 
         const step_id = strField(root.object, "step_id") orelse "";
 
-        if (firstMatch(self.rules, tool, function_id, step_id)) |r| return replyRule(arena, r.verdict, r.tool);
+        const risk = if (hasRiskRule(self.rules)) callRisk(arena, root.object, tool, function_id) else null;
+        if (firstMatchRisk(self.rules, tool, function_id, step_id, risk)) |r| return replyRule(arena, r, risk);
         return reply(arena, .deny, "no rule matched");
     }
 
@@ -94,20 +108,46 @@ pub const PolicyWorker = struct {
         });
     }
 
-    fn replyRule(arena: std.mem.Allocator, verdict: Verdict, pattern: []const u8) error{OutOfMemory}![]const u8 {
-        const reason = try std.fmt.allocPrint(arena, "rule: {s}", .{pattern});
-        return reply(arena, verdict, reason);
+    fn replyRule(arena: std.mem.Allocator, r: Rule, risk: ?Risk) error{OutOfMemory}![]const u8 {
+        const reason = if (r.risk) |want|
+            try std.fmt.allocPrint(arena, "rule: {s} ({t})", .{ r.tool, risk orelse want })
+        else
+            try std.fmt.allocPrint(arena, "rule: {s}", .{r.tool});
+        return reply(arena, r.verdict, reason);
     }
 };
 
 /// The rule a request meets first (file order), or null: no rule matched,
 /// which the worker answers with a deny.
+/// A rule with `risk` never matches here: there is no command to classify.
 pub fn firstMatch(rules: []const Rule, tool: []const u8, function_id: []const u8, step_id: []const u8) ?Rule {
+    return firstMatchRisk(rules, tool, function_id, step_id, null);
+}
+
+/// `firstMatch` for a call whose bash command classified as `risk` (null:
+/// not a bash call). A rule with `risk` matches only when it equals `risk`.
+pub fn firstMatchRisk(rules: []const Rule, tool: []const u8, function_id: []const u8, step_id: []const u8, risk: ?Risk) ?Rule {
     for (rules) |r| {
+        if (r.risk) |want| if (risk == null or risk.? != want) continue;
         if (r.step) |sp| if (!matches(sp, step_id)) continue;
         if (matches(r.tool, tool) or matches(r.tool, function_id)) return r;
     }
     return null;
+}
+
+fn hasRiskRule(rules: []const Rule) bool {
+    for (rules) |r| if (r.risk != null) return true;
+    return false;
+}
+
+/// The risk of a bash call's command; null for any other tool. A bash call
+/// whose input has no string `command` is destructive: it cannot be read.
+fn callRisk(arena: std.mem.Allocator, req: json.ObjectMap, tool: []const u8, function_id: []const u8) ?Risk {
+    if (!std.mem.eql(u8, tool, bash_name) and !std.mem.eql(u8, function_id, bash_function_id)) return null;
+    const input = req.get("input") orelse return .destructive;
+    if (input != .object) return .destructive;
+    const command = strField(input.object, "command") orelse return .destructive;
+    return command_risk.classify(arena, command);
 }
 
 /// The one pattern matcher for `Rule.tool` and `Rule.step`: an exact name or
@@ -344,4 +384,103 @@ test "step-scoped rule does not match a request without step_id" {
         defer testing.allocator.free(r.reason);
         try testing.expectEqualStrings("deny", r.verdict);
     }
+}
+
+fn checkBash(h: *Harness, command: []const u8) ![]u8 {
+    const req = try std.fmt.allocPrint(testing.allocator, "{{\"tool\":\"bash\",\"function_id\":\"zygos::tools::bash\",\"step_id\":\"executor\",\"input\":{{\"command\":{f}}}}}", .{json.fmt(command, .{})});
+    defer testing.allocator.free(req);
+    const r = try check(h, req);
+    defer testing.allocator.free(r.reason);
+    return r.verdict;
+}
+
+test "a risk rule matches only a bash call whose command classifies destructive" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const pw = try PolicyWorker.start(testing.allocator, &h.actor, &h.registry, &.{
+        .{ .tool = "bash", .risk = .destructive, .verdict = .ask },
+        .{ .tool = "*", .verdict = .allow },
+    });
+    defer pw.stop();
+
+    for ([_]struct { cmd: []const u8, want: []const u8 }{
+        .{ .cmd = "ls", .want = "allow" },
+        .{ .cmd = "git reset --hard", .want = "ask" },
+        .{ .cmd = "echo \"rm -rf /\"", .want = "allow" },
+        .{ .cmd = "ls; rm -rf /", .want = "ask" },
+        .{ .cmd = "echo $(whoami)", .want = "ask" },
+    }) |row| {
+        const verdict = try checkBash(h, row.cmd);
+        defer testing.allocator.free(verdict);
+        try testing.expectEqualStrings(row.want, verdict);
+    }
+
+    // Not a bash call: the risk rule is skipped, the allow-all rule answers.
+    const other = try check(h, "{\"tool\":\"write_file\",\"function_id\":\"zygos::files::write_file\",\"input\":{\"path\":\"a\"}}");
+    defer testing.allocator.free(other.verdict);
+    defer testing.allocator.free(other.reason);
+    try testing.expectEqualStrings("allow", other.verdict);
+}
+
+test "a bash call without a readable command is destructive for a risk rule" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const pw = try PolicyWorker.start(testing.allocator, &h.actor, &h.registry, &.{
+        .{ .tool = "bash", .risk = .destructive, .verdict = .deny },
+        .{ .tool = "bash", .verdict = .allow },
+    });
+    defer pw.stop();
+
+    inline for (.{
+        "{\"tool\":\"bash\",\"function_id\":\"zygos::tools::bash\"}",
+        "{\"tool\":\"bash\",\"function_id\":\"zygos::tools::bash\",\"input\":[]}",
+        "{\"tool\":\"bash\",\"function_id\":\"zygos::tools::bash\",\"input\":{\"command\":7}}",
+    }) |request| {
+        const r = try check(h, request);
+        defer testing.allocator.free(r.verdict);
+        defer testing.allocator.free(r.reason);
+        try testing.expectEqualStrings("deny", r.verdict);
+    }
+}
+
+test "a risk rule keeps its step scope and a plain rule still matches every command" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const pw = try PolicyWorker.start(testing.allocator, &h.actor, &h.registry, &.{
+        .{ .tool = "bash", .risk = .destructive, .step = "architect", .verdict = .deny },
+        .{ .tool = "bash", .verdict = .allow },
+    });
+    defer pw.stop();
+
+    // The request's step is "executor": the architect-scoped rule is skipped.
+    const v = try checkBash(h, "git reset --hard");
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("allow", v);
+}
+
+test "firstMatch never matches a rule that has a risk" {
+    const rules = [_]Rule{.{ .tool = "bash", .risk = .destructive, .verdict = .allow }};
+    try testing.expect(firstMatch(&rules, "bash", "zygos::tools::bash", "executor") == null);
+    try testing.expect(firstMatchRisk(&rules, "bash", "zygos::tools::bash", "executor", .destructive) != null);
+    try testing.expect(firstMatchRisk(&rules, "bash", "zygos::tools::bash", "executor", .safe) == null);
+    try testing.expect(firstMatchRisk(&rules, "bash", "zygos::tools::bash", "executor", null) == null);
+}
+
+test "a risk rule on every tool still never matches a call that is not bash" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const pw = try PolicyWorker.start(testing.allocator, &h.actor, &h.registry, &.{
+        .{ .tool = "*", .risk = .destructive, .verdict = .deny },
+        .{ .tool = "*", .verdict = .allow },
+    });
+    defer pw.stop();
+
+    const other = try check(h, "{\"tool\":\"write_file\",\"function_id\":\"zygos::files::write_file\",\"input\":{\"path\":\"a\"}}");
+    defer testing.allocator.free(other.verdict);
+    defer testing.allocator.free(other.reason);
+    try testing.expectEqualStrings("allow", other.verdict);
+
+    const v = try checkBash(h, "rm -rf /");
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("deny", v);
 }

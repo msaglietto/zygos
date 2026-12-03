@@ -4204,6 +4204,61 @@ test "configured ask with an unanswered approval denies and the turn continues" 
     try expectSeq(&.{ "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
 }
 
+const bash_ls =
+    \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_ls","name":"bash","input":{"command":"ls"}}]}
+;
+const bash_reset =
+    \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_rs","name":"bash","input":{"command":"git reset --hard"}}]}
+;
+
+/// A mission whose executor runs `ls` and then `git reset --hard` under
+/// `rules`, with an approver nobody answers: `ls` runs, the reset parks as
+/// an ask and times out to a denial, and the mission carries on.
+fn expectResetAsksAndLsDoesNot(rules: []const policy_mod.Rule) !void {
+    var h = try Harness.init(testing.allocator, &.{ bash_ls, bash_reset, exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .{ .manual = .{ .timeout_ms = 20 } });
+    defer approvals.stop();
+    const gate_worker = try FakeGate.start(testing.allocator, &h.actor, &h.registry, &.{"{\"approved\":true}"});
+    defer gate_worker.stop();
+    const bash = try FakeBash.start(testing.allocator, &h.actor, &h.registry);
+    defer bash.stop();
+    const pw = try policy_mod.PolicyWorker.start(testing.allocator, &h.actor, &h.registry, rules);
+    defer pw.stop();
+
+    var tr = try runTraced(h, ",\"objective\":\"seed: gizmo\",\"gate_function\":\"test::gate::request\"" ++
+        bash_tools ++
+        ",\"policy_function\":\"zygos::policy::check\",\"approval_function\":\"zygos::approvals::request\"" ++
+        ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"verifier\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+
+    try testing.expectEqual(@as(usize, 1), bash.callCount()); // ls ran; the reset never did
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked_inputs = try traceField(arena, tr.trace, "approval_asked", "input");
+    try testing.expectEqual(@as(usize, 1), asked_inputs.len);
+    try testing.expect(std.mem.indexOf(u8, asked_inputs[0], "git reset --hard") != null);
+    const outputs = try traceField(arena, tr.trace, "tool_result", "output");
+    try testing.expectEqual(@as(usize, 2), outputs.len);
+    try testing.expectEqualStrings("{\"output\":\"ran\"}", outputs[0]);
+    try testing.expectEqualStrings("approval_denied", outputs[1]);
+}
+
+test "the built-in seed asks for git reset --hard and not for ls" {
+    const rules = try policy_config_mod.seed(testing.allocator, &.{});
+    defer testing.allocator.free(rules);
+    try expectResetAsksAndLsDoesNot(rules);
+}
+
+test "a .policy risk rule asks for git reset --hard and not for ls" {
+    try expectResetAsksAndLsDoesNot(&.{
+        .{ .tool = "bash", .risk = .destructive, .verdict = .ask },
+        .{ .tool = "*", .verdict = .allow },
+    });
+}
+
 const tools_mod = @import("tools.zig");
 const tools_ops_mod = @import("tools_ops.zig");
 const policy_config_mod = @import("policy_config.zig");

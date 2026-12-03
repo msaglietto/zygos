@@ -85,6 +85,9 @@ env-gated manual smoke (`OPENAI_API_KEY`), never by `zig build test`.
 Amended 2026-10-19 (issue #12, **ratified by Mauricio 2026-10-19**): U1 above —
 see Amendments.
 
+Amended 2026-11-30 (operator decision 2026-11-30, **ratified by Mauricio 2026-11-30**): U1
+above — see Amendments.
+
 ## Success criteria — milestone M3 (mission loop)
 
 M2 ratified and closed 2026-07-07 (all U1–U6 green; see README). M3 criteria
@@ -277,3 +280,27 @@ Append-only. Human-written.
     note** — the command is operator config, never model-supplied; it makes no policy or
     approval call and is not jailed. Verified by `zig build test` (pipeline + driver tests:
     fail once → fix task → pass → gate; always-fail → `failed`; misspelled key refuses).
+- 2026-11-30 (drafted by an agent, **ratified by Mauricio 2026-11-30**, operator decision):
+  command risk in policy rules. Contract: `docs/specs/policy.md`, `docs/specs/policy-config.md`.
+  Extends, not contradicts:
+  - **U1** — A rule may carry `.risk = .destructive`, so the shape is
+    `{tool, verdict, step?, risk?}`. The policy worker classifies each `bash` command: split on
+    `;`, `&&`, `||`, `|` respecting quotes; a piece is destructive when it writes or deletes
+    outside the workspace or is on the spec's fixed irreversible list. A command the classifier
+    cannot read (`eval`, `$(…)`, piping into a shell, an unbalanced quote) is destructive, never
+    benign. A `risk` rule matches only a `bash` request classified destructive; one whose tool
+    pattern cannot match `bash` refuses boot. The classifier is triage, not a jail: "not
+    destructive" proves nothing, and `ask` is still no boundary against the executor
+    (`documentation/permissions.md`). Absent ⇒ the built-in seed, unchanged. Verified by
+    `zig build test` (a ~30-command classifier table + a mission driver test where a configured
+    rule asks on `git reset --hard` and not on `ls`).
+- 2026-11-30 (drafted by an agent, **ratified by Mauricio 2026-11-30**, operator decision):
+  the built-in seed asks on destructive bash. Requires the risk amendment above. Supersedes
+  the "Absent ⇒ the built-in seed, unchanged" clause there and in the 2026-10-14 amendment:
+  - **U1** — With no `.policy` key the seed puts
+    `.{ .tool = "bash", .risk = .destructive, .verdict = .ask }` ahead of its allow rules; the
+    rest of the seed is unchanged. An unanswered ask denies (U2): a run with stdin closed waits
+    `ZYGOS_APPROVAL_TIMEOUT_MS` (CLI default 300 s) per destructive command, then denies it,
+    and never self-approves. Writing the old seed as `.policy` restores allow-all. `zygos task`
+    (ADR-001 allowlist) is unaffected. Verified by `zig build test` (seed test + an
+    absent-config mission driver test where `git reset --hard` asks and `ls` dispatches).

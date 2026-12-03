@@ -27,7 +27,9 @@ fail-closed decision lives here, tested:
   over an existing `mission.json` refuses instead of clobbering;
   `--run-stamp` suffixes the planning root per scheduled invocation (Y3).
 - **Policy seeding** — `policySeed`: bash/read_file/write_file/edit_file/web_fetch/web_search/output_recall + configured
-  MCP tools, all `.allow` (the console gate is the human boundary). The
+  MCP tools, all `.allow` (the console gate is the human boundary), behind a
+  first rule that asks for a destructive bash command (10b, ratified 2026-11-30;
+  `docs/specs/command-risk.md`). The
   seed applies only when `zygos.zon` has no `.policy`; a present `.policy`
   is parsed by `policy_config.zig` and replaces it wholesale
   (`docs/specs/policy-config.md`).
