@@ -87,6 +87,6 @@ Driver-side fail-closed tests live in `turn.zig` (see turn spec § policy),
 including `the policy request carries step_id`.
 
 The mission CLI builds the rule list from the operator's `zygos.zon`
-`.policy` when present, else from its hard-coded allow seed
-(`mission_boot.policySeed`); see `docs/specs/policy-config.md`. The worker is
+`.policy` when present, else from its hard-coded seed, which asks on
+destructive bash before its allow rules (`mission_boot.policySeed`); see `docs/specs/policy-config.md`. The worker is
 the same either way.

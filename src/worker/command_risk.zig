@@ -35,9 +35,22 @@ pub fn classify(arena: std.mem.Allocator, command: []const u8) Risk {
             st.broken = false;
         }
         if (pieceDestructive(&st, p, next_or)) return .destructive;
-        if (p.ends_pipe or p.ends_bg or p.amp_redir or next_or) breakChain(&st);
+        // A `|` breaks the chain only for a `cd` that is itself a stage of the
+        // pipeline: a pipeline after a completed `cd` inherits its directory.
+        const pipe_cd = p.ends_pipe and (isCdPiece(p) or (idx + 1 < pieces.len and isCdPiece(pieces[idx + 1])));
+        if (pipe_cd or p.ends_bg or p.amp_redir or next_or) breakChain(&st);
     }
     return .safe;
+}
+
+/// Whether the piece runs `cd` or `pushd` (after assignments and `!`).
+fn isCdPiece(p: Piece) bool {
+    for (p.words) |w| {
+        if (isAssignment(w) or in(&prefix_words, w)) continue;
+        const b = basename(w);
+        return std.mem.eql(u8, b, "cd") or std.mem.eql(u8, b, "pushd");
+    }
+    return false;
 }
 
 /// A `|`, a `&`, a `||` or a `&>` (dash reads it as `&` then `>`) ends the
@@ -882,6 +895,8 @@ const rsync_long_arg = [_][]const u8{
     "--iconv",      "--modify-window", "--checksum-choice",  "--compress-level", "--compress-choice", "--protocol",
     "--stop-after", "--stop-at",       "--only-write-batch",
 };
+/// rsync options whose argument is a file rsync writes.
+const rsync_long_write = [_][]const u8{ "--log-file", "--write-batch", "--only-write-batch" };
 /// Whole rsync options that take no argument but start a longer one that does.
 const rsync_long_plain = [_][]const u8{ "--compress", "--partial", "--backup", "--checksum" };
 
@@ -928,6 +943,13 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
         if (ops.items.len > 0) every = true;
         if (w[1] == '-') {
             if (is_install and lp(w, "--directory")) every = true;
+            if (std.mem.eql(u8, cmd, "rsync") and longIn(w, &rsync_long_write)) {
+                // The log and batch files rsync writes are targets of their own.
+                const value = if (std.mem.indexOfScalar(u8, w, '=')) |eq|
+                    w[eq + 1 ..]
+                else if (k + 1 < args.len) args[k + 1] else return true;
+                if (writeBad(st, value)) return true;
+            }
             if (destLongArg(cmd, w)) k += 1;
             continue;
         }
@@ -1121,7 +1143,7 @@ fn xargsOption(a: []const u8) XargsOption {
 }
 
 /// `xargs CMD`: it appends operands CMD sees only at run time, so only a
-/// reader is left alone.
+/// reader is left alone. With no CMD after its options it runs `echo`.
 fn xargsDestructive(args: []const []const u8) bool {
     var k: usize = 0;
     while (k < args.len) : (k += 1) {
@@ -1142,7 +1164,7 @@ fn xargsDestructive(args: []const []const u8) bool {
         }
         return !isReader(a);
     }
-    return true;
+    return false;
 }
 
 fn isReader(word: []const u8) bool {
@@ -1672,10 +1694,33 @@ const table = [_]Row{
     .{ .cmd = "cd sub && npm run dev & touch ../outside", .want = bad },
     .{ .cmd = "cd sub && a | b & rm -rf *", .want = bad },
     .{ .cmd = "cd sub && a | b &>log && rm -rf *", .want = bad },
+    // final check: a `|` breaks the chain only when the cd is itself a stage of
+    // the pipeline; a pipeline after a completed cd inherits its directory
+    .{ .cmd = "cd docs && make 2>&1 | tee ../build.log", .want = ok },
+    .{ .cmd = "cd sub && make | tee log; touch ../x", .want = ok },
+    .{ .cmd = "cd sub && make | tee log && touch ../x", .want = ok },
+    .{ .cmd = "cd web && npm test 2>&1 | head -50", .want = ok },
+    .{ .cmd = "cd sub | true; rm -rf *", .want = bad },
+    .{ .cmd = "cd src | true; touch ../example", .want = bad },
+    .{ .cmd = "cd docs && make | tee ../../x.log", .want = bad },
+    // rsync --log-file and the batch files are write targets
+    .{ .cmd = "rsync -a --log-file=../rsync.log src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --log-file ../rsync.log src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --log-f=../rsync.log src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --log-file=.git/x src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --write-batch=../b src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --only-write-batch ../b src/ backup/", .want = bad },
+    .{ .cmd = "rsync -a --log-file=rsync.log src/ backup/", .want = ok },
+    .{ .cmd = "rsync -a --write-batch=b src/ backup/", .want = ok },
+    // xargs with no utility runs echo
+    .{ .cmd = "git diff --name-only | xargs", .want = ok },
+    .{ .cmd = "ls | xargs -n 1", .want = ok },
+    .{ .cmd = "ls | xargs rm", .want = bad },
+    .{ .cmd = "ls | xargs --bogus", .want = bad },
     .{ .cmd = "cd sub && make || rm -rf *", .want = bad },
     .{ .cmd = "cd sub && make || rm -rf ../x", .want = bad },
     .{ .cmd = "cd build && make & rm -rf *", .want = bad },
-    .{ .cmd = "cd sub && a | b && rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && a | b && rm -rf *", .want = ok }, // the pipeline runs in sub, so does the rm
     .{ .cmd = "cd sub && make; rm -rf ../x", .want = ok },
     .{ .cmd = "cd sub && make &>build.log", .want = ok },
     .{ .cmd = "cd web && npm ci &>/dev/null && npm run build", .want = ok },

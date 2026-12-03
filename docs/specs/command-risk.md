@@ -112,11 +112,16 @@ to a `||`, a `cd` after a `!`, a `cd` in a pipeline
 
 One rule covers the rest: a `cd` or `pushd` deepens the tracked directory only
 for the later pieces of the same `&&` chain (`cd sub && make`, `make && cd dist
-&& cp app ../bin/`), and only while nothing breaks that chain. A `||`, a `|`, a
-`&` or a piece with `&>` breaks it. Once a list that holds a `cd` is broken
-(`cd sub && make || rm -rf *`, `cd sub && sleep 1 & rm -rf *`, `cd sub && a | b
-&& rm -rf *`), every later piece sits at the depth the list began at, and a
-later `..` is outside. A `cd` after a `&&` also ends with its list
+&& cp app ../bin/`), and only while nothing breaks that chain. A `||`, a `&`
+or a piece with `&>` breaks it, and so does a `|` when the `cd` or `pushd` is
+itself a stage of that pipeline (the piece right before or right after the
+`|`). A pipeline that runs after a completed `cd` in the same `&&` chain
+inherits the directory in every stage and breaks nothing (`cd docs && make
+2>&1 | tee ../build.log`, `cd sub && make | tee log && touch ../x`; but `cd
+docs && make | tee ../../x.log` writes outside). Once a list that holds a `cd`
+is broken (`cd sub && make || rm -rf *`, `cd sub && sleep 1 & rm -rf *`, `cd
+sub | true; rm -rf *`, `cd sub && a | b & rm -rf *`), every later piece sits at
+the depth the list began at, and a later `..` is outside. A `cd` after a `&&` also ends with its list
 (`false && cd sub; touch ../x`). The targets of a piece with `&>` are judged at
 the depth the list began at too: dash opens them in the parent shell, which the
 `cd` never moved (`cd build && make &> ../build.log`). A `cd` that is the first
@@ -146,7 +151,10 @@ A piece is destructive when any of these holds.
   options are read in order, so an option's argument (`-S .bak`, `-m 755`,
   `--exclude PAT`; short options `tS` for cp/ln, `tSmogBf` for install,
   `eBMTf@` for rsync, and a known list of rsync long ones) is not an operand;
-  install's `--strip` takes none, only `--strip-program` does.
+  install's `--strip` takes none, only `--strip-program` does. rsync's
+  `--log-file`, `--write-batch` and `--only-write-batch` (`=PATH` or the next
+  word; abbreviations too) name a file rsync writes: outside or in `.git` is
+  destructive (`rsync -a --log-file=../rsync.log src/ backup/`).
   When an option follows the first operand (GNU permutation, rsync's trailing
   options), or the command is `install -d`/`--directory`, every operand is a
   possible target and each is judged. `mv`
@@ -212,7 +220,9 @@ A piece is destructive when any of these holds.
   `--delimiter`, `--arg-file`, `--max-args`, `--max-procs`, `--max-chars` and
   `--process-slot-var` take the next word, and `--replace`, `--eof` and
   `--max-lines` only `=value` (GNU: their argument is optional). `--` ends the
-  options. An option not on these lists is destructive.
+  options. An option not on these lists is destructive. With no utility
+  after the options, `xargs` runs `echo`: `git diff --name-only | xargs` is
+  fine.
   `find` with `-delete`, `-fprint*`, or `-exec`/`-execdir`/`-ok`/`-okdir`
   running a non-reader.
 
