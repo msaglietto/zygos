@@ -878,16 +878,19 @@ mutate "file tools: a NUL byte in a path is refused" "$OPS" \
   "s|if \(std\.mem\.indexOfScalar\(u8, rel_path, 0\) != null\) return|if (false and std.mem.indexOfScalar(u8, rel_path, 0) != null) return|"
 
 mutate "file tools: a write or edit under the planning folder is refused" "$OPS" \
-  "s|if \(hit\) return error\.ProtectedPath;|if (hit and false) return error.ProtectedPath;|"
+  "s|if \(isInside\(p, real\)\) return error\.ProtectedPath;|if (false and isInside(p, real)) return error.ProtectedPath;|"
 
-mutate "file tools: a queue's planning family (base-*) is refused by prefix" "$OPS" \
-  "s|if \(p\.prefix\) std\.mem\.startsWith\(u8, real, p\.path\) else|if (p.prefix) false else|"
+mutate "file tools: a queue protects every item's folder" "$TL" \
+  "s|if \(queue_mode\) return self\.protectAll\(queue_roots\);|if (queue_mode) return;|"
 
-mutate "file tools: a queue protects its whole planning family, not only the base" "$TL" \
-  "s|if \(queue_mode\) return self\.protectFamily\(planning_base\);|if (queue_mode) return self.protect(planning_base);|"
+mutate "file tools: a queue protects all its folders, not only the first" "$TL" \
+  "s#for \(roots\) \|r\| try self\.protect\(r\);#for (roots[0..\@min(roots.len, 1)]) |r| try self.protect(r);#"
 
 mutate "file tools: a single mission protects its planning folder" "$TL" \
   "s|        return self\.protect\(planning\);|        _ = planning;|"
+
+mutate "file tools: a planning folder that cannot be made real is an error" "$TL" \
+  "s|const real = try ops\.realPath\(self\.gpa, planning_root\);|const real = ops.realPath(self.gpa, planning_root) catch return;|"
 
 mutate "file tools: a read of a FIFO or directory is refused" "$OPS" \
   "s|\n    if \(!fdstat\.isRegular\(mode\)\) return error\.NotRegular;\n|\n|"
@@ -899,7 +902,7 @@ mutate "file tools: edit_file renames the temp file over the original" "$OPS" \
   "s|        if \(c\.rename\(tmp, real_z\) != 0\) return error\.AccessDenied;\n||"
 
 mutate "file tools: edit_file keeps the original's mode" "$OPS" \
-  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) return error\.AccessDenied;\n|            _ = mode;\n|"
+  "s|            if \(c\.fchmod\(fd, \@intCast\(mode\)\) != 0\) break :blk error\.AccessDenied;\n|            _ = mode;\n|"
 
 mutate "file tools: a failed edit removes its temp file" "$OPS" \
   "s|_ = c\.unlink\(tmp\);|_ = &tmp;|"

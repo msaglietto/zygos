@@ -25,7 +25,7 @@ pub const ToolsWorker = struct {
     lines_read: u64 = 0,
     /// Real paths of mission planning folders inside the workspace. Guarded by
     /// `mutex`; the mission write and edit handlers hold it for the call.
-    protected: std.ArrayList(ops.Protected) = .empty,
+    protected: std.ArrayList([]const u8) = .empty,
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -55,7 +55,7 @@ pub const ToolsWorker = struct {
     pub fn stop(self: *ToolsWorker) void {
         self.worker.stop();
         self.mutex.deinit();
-        for (self.protected.items) |p| self.gpa.free(p.path);
+        for (self.protected.items) |p| self.gpa.free(p);
         self.protected.deinit(self.gpa);
         self.gpa.free(self.root);
         const gpa = self.gpa;
@@ -64,55 +64,43 @@ pub const ToolsWorker = struct {
 
     /// Make the mission file tools refuse to write or edit anything under
     /// `planning_root` (a mission's planning folder holds the control channel
-    /// the attach commands arrive on). Stored as a real path, so a symlink
-    /// into it is refused too, and a folder that does not exist yet is stored
-    /// in the same real form. A folder outside the workspace is not stored:
-    /// the containment check already keeps the tools out of it. Read stays open.
-    pub fn protect(self: *ToolsWorker, planning_root: []const u8) error{OutOfMemory}!void {
-        const root_real = try ops.realPathOr(self.gpa, self.root);
+    /// the attach commands arrive on). The folder must exist: it is stored as
+    /// its real path (symlinks followed; case, `.`, `//` and a trailing slash
+    /// normalized), so every name for it is refused, and a folder that cannot
+    /// be made real is `NotFound` (the caller refuses to start). A folder
+    /// outside the workspace is not stored: the containment check already
+    /// keeps the tools out of it. Read stays open.
+    pub fn protect(self: *ToolsWorker, planning_root: []const u8) error{ OutOfMemory, NotFound }!void {
+        const root_real = try ops.realPath(self.gpa, self.root);
         defer self.gpa.free(root_real);
-        const real = try ops.realPathOr(self.gpa, planning_root);
+        const real = try ops.realPath(self.gpa, planning_root);
         if (!ops.isInside(root_real, real)) {
             self.gpa.free(real);
             return;
         }
-        try self.store(.{ .path = real });
+        try self.store(real);
     }
 
-    /// Protect a queue's whole planning family: the base folder and every
-    /// sibling whose real path starts with `<base>-` (the dash included), so
-    /// an item that has not started yet cannot be seeded by an earlier one.
-    /// The prefix is skipped when the workspace itself sits inside the family
-    /// (a worktree under an item's root); it would refuse every write.
-    pub fn protectFamily(self: *ToolsWorker, planning_base: []const u8) error{OutOfMemory}!void {
-        try self.protect(planning_base);
-        const root_real = try ops.realPathOr(self.gpa, self.root);
-        defer self.gpa.free(root_real);
-        const base_real = try ops.realPathOr(self.gpa, planning_base);
-        defer self.gpa.free(base_real);
-        const prefix = try std.fmt.allocPrint(self.gpa, "{s}-", .{base_real});
-        if (!ops.isInside(root_real, prefix)) {
-            self.gpa.free(prefix);
-            return;
-        }
-        try self.store(.{ .path = prefix, .prefix = true });
+    /// Protect each of `roots` exactly (see `protect`). Stops at the first error.
+    pub fn protectAll(self: *ToolsWorker, roots: []const []const u8) error{ OutOfMemory, NotFound }!void {
+        for (roots) |r| try self.protect(r);
     }
 
     /// What a mission protects, given how it was started. One mission: its
-    /// planning folder, exactly. A queue: the base's whole family, before any
-    /// item runs. `planning` is the one-mission folder; `planning_base` is the
-    /// queue's base.
-    pub fn protectMission(self: *ToolsWorker, queue_mode: bool, planning: []const u8, planning_base: []const u8) error{OutOfMemory}!void {
-        if (queue_mode) return self.protectFamily(planning_base);
+    /// planning folder, exactly. A queue: every item's folder (`queue_roots`,
+    /// created by the caller before any item runs). A folder inside the
+    /// workspace (a worktree under an item's root) is skipped by `protect`.
+    pub fn protectMission(self: *ToolsWorker, queue_mode: bool, planning: []const u8, queue_roots: []const []const u8) error{ OutOfMemory, NotFound }!void {
+        if (queue_mode) return self.protectAll(queue_roots);
         return self.protect(planning);
     }
 
-    /// Take ownership of `entry.path`.
-    fn store(self: *ToolsWorker, entry: ops.Protected) error{OutOfMemory}!void {
-        errdefer self.gpa.free(entry.path);
+    /// Take ownership of `real`.
+    fn store(self: *ToolsWorker, real: []u8) error{OutOfMemory}!void {
+        errdefer self.gpa.free(real);
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.protected.append(self.gpa, entry);
+        try self.protected.append(self.gpa, real);
     }
 
     /// The workspace as the mission write and edit handlers see it. Caller
@@ -696,52 +684,125 @@ fn expectWriteAllowed(h: *Harness, path: []const u8) !void {
     try testing.expect(r.value.object.get("ok").?.bool);
 }
 
-test "protectMission queue: the base and every base-* sibling are refused before they exist; look-alikes are not" {
+extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
+
+/// `<root>/<rel>` as a fresh owned string; creates it as a directory when `make`.
+fn rootPath(h: *Harness, rel: []const u8, make: bool) ![]u8 {
+    const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ h.tools.root, rel });
+    errdefer testing.allocator.free(p);
+    if (make) {
+        const z = try testing.allocator.dupeZ(u8, p);
+        defer testing.allocator.free(z);
+        try testing.expectEqual(@as(c_int, 0), mkdir(z, 0o700));
+    }
+    return p;
+}
+
+test "protectAll: every item folder is refused before its executor runs; look-alikes are not" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
-    try writeVia(h, ".planning-x-123/mission.json", "{}");
-    const base = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
-    defer testing.allocator.free(base);
-    const item = try std.fmt.allocPrint(testing.allocator, "{s}/.planning-a", .{h.tools.root});
-    defer testing.allocator.free(item);
-    try h.tools.protectMission(true, item, base);
+    const a = try rootPath(h, ".planning-a", true);
+    defer testing.allocator.free(a);
+    const b = try rootPath(h, ".planning-b", true);
+    defer testing.allocator.free(b);
+    try h.tools.protectMission(true, "", &.{ a, b });
 
-    // Item b has not started: its folder does not exist yet.
+    try writeVia(h, ".planning-a/control.jsonl", "orig\n");
     try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning-b/mission.json\",\"content\":\"{}\"}", ".planning-b/mission.json");
-    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning-b/control.jsonl\",\"content\":\"x\"}", ".planning-b/control.jsonl");
-    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}", ".planning/control.jsonl");
-    try expectPlanningRefused(h, ops.edit_function, "{\"path\":\".planning-x-123/mission.json\",\"old\":\"{}\",\"new\":\"[]\"}", ".planning-x-123/mission.json");
-    // A dash is required: these are not in the family (`.planningx` is a choice: allowed).
+    try expectPlanningRefused(h, ops.edit_function, "{\"path\":\".planning-a/control.jsonl\",\"old\":\"orig\",\"new\":\"x\"}", ".planning-a/control.jsonl");
     try expectWriteAllowed(h, "planner.py");
+    try expectWriteAllowed(h, ".planning-c/x");
     try expectWriteAllowed(h, ".planningx/a");
+}
+
+/// Does `<root>/CASE` open when only `<root>/case` was created?
+fn caseInsensitive(h: *Harness) !bool {
+    const lower = try rootPath(h, "cs-probe", true);
+    defer testing.allocator.free(lower);
+    const upper = try rootPath(h, "CS-PROBE", false);
+    defer testing.allocator.free(upper);
+    const z = try testing.allocator.dupeZ(u8, upper);
+    defer testing.allocator.free(z);
+    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return false;
+    _ = std.c.close(fd);
+    return true;
+}
+
+test "protectAll: a differently-cased name for an item folder is refused on a case-insensitive volume" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    if (!try caseInsensitive(h)) return error.SkipZigTest;
+    const b = try rootPath(h, ".planning-b", true);
+    defer testing.allocator.free(b);
+    try h.tools.protectAll(&.{b});
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".PLANNING-B/mission.json\",\"content\":\"{}\"}", ".PLANNING-B/mission.json");
+}
+
+test "protect: a trailing slash and a dotted path name the canonical folder" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const plan = try rootPath(h, ".planning", true);
+    defer testing.allocator.free(plan);
+    const slashed = try std.fmt.allocPrint(testing.allocator, "{s}/", .{plan});
+    defer testing.allocator.free(slashed);
+    try h.tools.protect(slashed);
+    const runs = try rootPath(h, "runs", true);
+    defer testing.allocator.free(runs);
+    const inner = try rootPath(h, "runs/plan", true);
+    defer testing.allocator.free(inner);
+    const dotted = try std.fmt.allocPrint(testing.allocator, "{s}/./plan", .{runs});
+    defer testing.allocator.free(dotted);
+    try h.tools.protect(dotted);
+    const doubled = try std.fmt.allocPrint(testing.allocator, "{s}//plan", .{runs});
+    defer testing.allocator.free(doubled);
+    try h.tools.protect(doubled);
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning/control.jsonl\",\"content\":\"x\"}", ".planning/control.jsonl");
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"runs/plan/control.jsonl\",\"content\":\"x\"}", "runs/plan/control.jsonl");
+    try expectWriteAllowed(h, "runs/other.txt");
+}
+
+test "protectAll: item roots built from a symlinked base are protected" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const real = try rootPath(h, "real", true);
+    defer testing.allocator.free(real);
+    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/plan", .{h.tools.root}, 0);
+    defer testing.allocator.free(link);
+    const real_z = try testing.allocator.dupeZ(u8, real);
+    defer testing.allocator.free(real_z);
+    try testing.expectEqual(@as(c_int, 0), symlink(real_z, link));
+    // The roots are named from the typed base `<ws>/plan`, not its target.
+    const item = try rootPath(h, "plan-a", true);
+    defer testing.allocator.free(item);
+    try h.tools.protectAll(&.{item});
+
+    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan-a/mission.json\",\"content\":\"{}\"}", "plan-a/mission.json");
+    try expectWriteAllowed(h, "real/x.txt");
+}
+
+test "protect: a folder that does not exist is an error, and nothing is stored" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const missing = try rootPath(h, ".planning-nope", false);
+    defer testing.allocator.free(missing);
+    try testing.expectError(error.NotFound, h.tools.protect(missing));
+    const via_missing = try rootPath(h, "runs/plan", false);
+    defer testing.allocator.free(via_missing);
+    try testing.expectError(error.NotFound, h.tools.protect(via_missing));
+    try testing.expectError(error.NotFound, h.tools.protectAll(&.{missing}));
+    try expectWriteAllowed(h, ".planning-nope/x");
 }
 
 test "protectMission single: only the planning directory itself, never a bare string prefix" {
     var h = try Harness.init(testing.allocator);
     defer h.deinit();
-    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/plan", .{h.tools.root});
+    const plan = try rootPath(h, "plan", true);
     defer testing.allocator.free(plan);
-    const base = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{h.tools.root});
-    defer testing.allocator.free(base);
-    try h.tools.protectMission(false, plan, base);
+    try h.tools.protectMission(false, plan, &.{});
 
     try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\"plan/control.jsonl\",\"content\":\"x\"}", "plan/control.jsonl");
     try expectWriteAllowed(h, "planner.py");
     try expectWriteAllowed(h, "plan-b/x");
-    try expectWriteAllowed(h, ".planning-b/x");
-}
-
-test "protect: a planning folder that does not exist yet, named through a symlink, is still protected" {
-    var h = try Harness.init(testing.allocator);
-    defer h.deinit();
-    const target = try std.fmt.allocPrintSentinel(testing.allocator, "{s}", .{h.tools.root}, 0);
-    defer testing.allocator.free(target);
-    const link = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/alias", .{h.tools.root}, 0);
-    defer testing.allocator.free(link);
-    try testing.expectEqual(@as(c_int, 0), symlink(target, link));
-    const plan = try std.fmt.allocPrint(testing.allocator, "{s}/alias/.planning2", .{h.tools.root});
-    defer testing.allocator.free(plan);
-    try h.tools.protect(plan);
-
-    try expectPlanningRefused(h, ops.write_contained_function, "{\"path\":\".planning2/control.jsonl\",\"content\":\"x\"}", ".planning2/control.jsonl");
 }

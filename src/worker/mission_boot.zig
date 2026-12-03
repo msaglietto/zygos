@@ -254,6 +254,27 @@ pub fn planningRoot(
     return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, stamp });
 }
 
+/// A queue item's planning root: `<base>-<mid>`, plus `-<stamp>` for
+/// `--run-stamp`. The caller passes one stamp for the whole queue.
+pub fn queueItemRoot(
+    gpa: std.mem.Allocator,
+    base: []const u8,
+    mission_id: []const u8,
+    stamp: ?[]const u8,
+) error{OutOfMemory}![]u8 {
+    if (stamp) |st| return std.fmt.allocPrint(gpa, "{s}-{s}-{s}", .{ base, mission_id, st });
+    return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, mission_id });
+}
+
+test "queueItemRoot: <base>-<mid>, with the queue's one stamp appended on --run-stamp" {
+    const a = try queueItemRoot(std.testing.allocator, "/ws/.planning", "a", null);
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqualStrings("/ws/.planning-a", a);
+    const b = try queueItemRoot(std.testing.allocator, "/ws/.planning", "b", "20260101-000000-P1");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("/ws/.planning-b-20260101-000000-P1", b);
+}
+
 // ---------------------------------------------------------------------------
 // planning-root claim (exclusive run)
 // ---------------------------------------------------------------------------

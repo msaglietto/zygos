@@ -79,21 +79,13 @@ pub fn countLines(text: []const u8) u64 {
     return n;
 }
 
-/// A real path the mission write and edit refuse. `prefix` false: the folder
-/// itself and everything under it. `prefix` true: any real path that starts
-/// with `path` as a plain string (a queue's `<base>-` family).
-pub const Protected = struct {
-    path: []const u8,
-    prefix: bool = false,
-};
-
 pub const Workspace = struct {
     /// Absolute, canonical workspace root, no trailing slash.
     root: []const u8,
     shell_timeout_ms: u32 = 120_000,
-    /// Real paths the mission write and edit refuse to touch (see
+    /// Real paths of folders the mission write and edit refuse to touch (see
     /// `refuseProtected`). The bench tools never look at it.
-    protected: []const Protected = &.{},
+    protected: []const []const u8 = &.{},
 
     pub fn init(root: []const u8) Workspace {
         std.debug.assert(root.len > 1 and root[0] == '/');
@@ -242,29 +234,21 @@ pub fn isInside(root: []const u8, path: []const u8) bool {
     return std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/');
 }
 
-/// `path` made real (symlinks resolved). A path that does not exist yet keeps
-/// its missing tail: the nearest existing ancestor is made real and the rest
-/// appended, so the result is in the same form as a real path. Owned.
-pub fn realPathOr(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]u8 {
-    var end = path.len;
-    while (true) {
-        const z = try gpa.dupeZ(u8, path[0..end]);
-        defer gpa.free(z);
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (end > 0) if (realpath(z, &buf)) |p| {
-            return std.fmt.allocPrint(gpa, "{s}{s}", .{ std.mem.span(p), path[end..] });
-        };
-        end = std.mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return gpa.dupe(u8, path);
-        if (end == 0) return gpa.dupe(u8, path);
-    }
+/// `path` made real: symlinks followed, `.`, `//`, trailing slashes and (on a
+/// case-insensitive volume) letter case normalized. The path must exist:
+/// `NotFound` otherwise. Owned.
+pub fn realPath(gpa: std.mem.Allocator, path: []const u8) error{ OutOfMemory, NotFound }![]u8 {
+    const z = try gpa.dupeZ(u8, path);
+    defer gpa.free(z);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = realpath(z, &buf) orelse return error.NotFound;
+    return gpa.dupe(u8, std.mem.span(p));
 }
 
-/// `ProtectedPath` when the real path `real` is under a protected folder or
-/// starts with a protected prefix.
+/// `ProtectedPath` when the real path `real` is a protected folder or under one.
 fn refuseProtected(ws: Workspace, real: []const u8) OpsError!void {
     for (ws.protected) |p| {
-        const hit = if (p.prefix) std.mem.startsWith(u8, real, p.path) else isInside(p.path, real);
-        if (hit) return error.ProtectedPath;
+        if (isInside(p, real)) return error.ProtectedPath;
     }
 }
 
@@ -599,11 +583,15 @@ fn replaceAtomically(gpa: std.mem.Allocator, real: []const u8, mode: u32, conten
         defer if (!ok) {
             _ = c.unlink(tmp);
         };
-        {
-            defer _ = c.close(fd);
-            try writeAll(fd, content);
-            if (c.fchmod(fd, @intCast(mode)) != 0) return error.AccessDenied;
-        }
+        // Closed exactly once, and checked: a deferred write error (EIO) can
+        // surface only at close, and must not rename a bad temp over `real`.
+        const written: OpsError!void = blk: {
+            writeAll(fd, content) catch |e| break :blk e;
+            if (c.fchmod(fd, @intCast(mode)) != 0) break :blk error.AccessDenied;
+        };
+        const closed = c.close(fd) == 0;
+        try written;
+        if (!closed) return error.AccessDenied;
         const real_z = gpa.dupeZ(u8, real) catch return error.OutOfMemory;
         defer gpa.free(real_z);
         if (c.rename(tmp, real_z) != 0) return error.AccessDenied;
@@ -1701,7 +1689,7 @@ test "readNumbered: a protected folder can still be read" {
     try writeFile(testing.allocator, ws, ".planning/control.jsonl", "orig\n");
     const plan = try std.fmt.allocPrint(testing.allocator, "{s}/.planning", .{ws.root});
     defer testing.allocator.free(plan);
-    const guards = [_]Protected{.{ .path = plan }};
+    const guards = [_][]const u8{plan};
     var guarded = ws;
     guarded.protected = &guards;
 
