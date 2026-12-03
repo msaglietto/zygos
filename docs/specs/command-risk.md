@@ -106,16 +106,24 @@ relative path outside, and so does a `cd` into a `.git` path (`cd .git &&
 touch config`). A `cd` that may not have happened never deepens the tracked
 directory (the shallower of before and after is kept, so the root and
 bare-glob `rm` checks still apply) and any later `..` is outside: a `cd` next
-to a `||`, a `cd` after a `&&` once the `&&` list ends (`false && cd sub;
-...`, below), a `cd` in a pipeline
+to a `||`, a `cd` after a `!`, a `cd` in a pipeline
 (`cd src | true`), a backgrounded `cd` (`cd sub &`) and a `cd` in a piece with
 `&>` (dash reads it as `&` and `>`; each runs in a subshell or conditionally).
-`cd sub && ...` is not uncertain: what follows runs only if the `cd` worked.
-That holds for a `cd` that follows a `&&` as well (`make && cd dist && cp app
-../bin/`): the pieces joined to it by `&&` (or a `|` inside that list) keep the
-deeper depth, and the uncertainty and the shallower depth apply only from the
-next `;`, newline, `||` or `&` (`false && cd sub; touch ../x`, `a && cd sub &&
-b || rm -rf *`).
+
+One rule covers the rest: a `cd` or `pushd` deepens the tracked directory only
+for the later pieces of the same `&&` chain (`cd sub && make`, `make && cd dist
+&& cp app ../bin/`), and only while nothing breaks that chain. A `||`, a `|`, a
+`&` or a piece with `&>` breaks it. Once a list that holds a `cd` is broken
+(`cd sub && make || rm -rf *`, `cd sub && sleep 1 & rm -rf *`, `cd sub && a | b
+&& rm -rf *`), every later piece sits at the depth the list began at, and a
+later `..` is outside. A `cd` after a `&&` also ends with its list
+(`false && cd sub; touch ../x`). The targets of a piece with `&>` are judged at
+the depth the list began at too: dash opens them in the parent shell, which the
+`cd` never moved (`cd build && make &> ../build.log`). A `cd` that is the first
+piece of its list is assumed to have worked when the list ends with `;` or a
+newline (`cd sub; rm -rf build/`). A list without a `cd` is never uncertain: a
+`&>` or `|` in it changes no directory (`cd sub; make && npm test &>log && cp a
+../b`).
 A path with a `.git` component, in
 any letter case, or a brace-led glob, or a dot-led glob that could expand to
 `.git` (`.g*`, `.gi?`, `.[g]it`, `.*`, `{.git,x}`), is treated like an outside
@@ -225,9 +233,8 @@ Not caught, by choice or for lack of a parser:
 - `mkdir -p src/{a,b}` asks: a brace operand is read as a possible `.git`
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
-- `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked: only a
-  `cd` after a `&&` (from the next `;`, newline, `||` or `&`), next to a `||`,
-  in a pipeline, before a `&` or in a piece with `&>` is uncertain. A `cd` that fails under `;` (not `||`) is not
+- `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked (see
+  "Paths are lexical"). A `cd` that fails under `;` (not `||`) is not
   modelled either: `cd missing; rm -rf ../x`.
 - `rsync --list-only REMOTE` asks (false positive), and so does `touch -r
   ../ref f`.
@@ -235,8 +242,10 @@ Not caught, by choice or for lack of a parser:
 - `chmod -R 777 .?` is not caught: old bash expands `.?` to `..`.
 - A symlink into `.git` or outside (`ln -s .git/hooks`) is not followed by
   later writes through it.
-- A `cd` after `!` (`! cd d && ...`) is uncertain, and a piece with `&>` ends
-  its `&&` list like a `&`.
+- A `cd` after `!` (`! cd d && ...`) is uncertain.
+- A quoted literal `[` or `{` in a single-operand `ln -s` target asks (false
+  positive): `ln -s "../My Folder [old]"`.
+- `if ! cd sub; then exit 1; fi; rm -rf ../x` asks (false positive).
 - Parse differentials a crafted line can reach, left alone: `$'...'` heredoc
   nuance beyond the delimiter rule (it is unreadable anyway); a quoted
   all-digit word before a redirect (`timeout '5'>/dev/null ...`); `for x do

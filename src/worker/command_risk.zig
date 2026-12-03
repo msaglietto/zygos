@@ -22,17 +22,34 @@ pub fn classify(arena: std.mem.Allocator, command: []const u8) Risk {
     var st: State = .{};
     for (pieces, 0..) |p, idx| {
         const next_or = idx + 1 < pieces.len and pieces[idx + 1].after_or;
-        if (!p.after_and) st.list_start = st.depth;
-        if (pieceDestructive(&st, p, next_or)) return .destructive;
-        // dash reads `&>` as `&` then `>`: it backgrounds the `&&` list it
-        // sits in, so a `cd` earlier in that list never moved this shell.
-        if (p.amp_redir and p.after_and) {
-            st.cond = false;
-            st.uncertain = true;
-            st.depth = @min(st.depth, st.list_start);
+        if (!p.after_and and !p.after_pipe) {
+            // A `cd` after a `&&` ends with its list: from here the directory
+            // is the one the list began at, and a later `..` is outside.
+            if (st.cond) {
+                st.cond = false;
+                st.uncertain = true;
+                st.depth = @min(st.depth, st.cond_before);
+            }
+            st.list_start = st.depth;
+            st.list_cd = false;
+            st.broken = false;
         }
+        if (pieceDestructive(&st, p, next_or)) return .destructive;
+        if (p.ends_pipe or p.ends_bg or p.amp_redir or next_or) breakChain(&st);
     }
     return .safe;
+}
+
+/// A `|`, a `&`, a `||` or a `&>` (dash reads it as `&` then `>`) ends the
+/// `&&` chain a `cd` moves the directory along: the list may run in a subshell
+/// or in part, so what follows sits at the depth the list began at.
+fn breakChain(st: *State) void {
+    st.cond = false;
+    st.broken = true;
+    if (st.list_cd) {
+        st.uncertain = true;
+        st.depth = @min(st.depth, st.list_start);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +365,10 @@ const State = struct {
     cond_before: i32 = 0,
     /// The depth when the current `&&` list began.
     list_start: i32 = 0,
+    /// A `cd` sits in the current list.
+    list_cd: bool = false,
+    /// A `|`, `&`, `||` or `&>` has already ended the chain of the current list.
+    broken: bool = false,
 };
 
 const Walk = struct {
@@ -565,9 +586,11 @@ fn operands(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemor
 }
 
 /// `command`'s leading options hold `v` or `V` (`-v`, `-p -v`, `-pv`): a lookup.
+/// A bare `--` ends the options and keeps any `-v` seen before it.
 fn commandLookup(args: []const []const u8) bool {
     var found = false;
     for (args) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
         if (a.len < 2 or a[0] != '-') break;
         if (std.mem.indexOfNone(u8, a[1..], "pvV") != null) return false;
         if (std.mem.indexOfAny(u8, a, "vV") != null) found = true;
@@ -576,13 +599,11 @@ fn commandLookup(args: []const []const u8) bool {
 }
 
 fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
-    // This piece is not part of the `&&` list a conditional `cd` sits in.
-    if (st.cond and !piece.after_and and !piece.after_pipe) {
-        st.cond = false;
-        st.uncertain = true;
-        st.depth = @min(st.depth, st.cond_before);
-    }
-    for (piece.targets) |t| if (writeBad(st, t)) return true;
+    // dash opens the targets of a `&>` piece in the parent shell, which a `cd`
+    // earlier in the list never moved.
+    var tst = st.*;
+    if (piece.amp_redir) tst.depth = @min(tst.depth, tst.list_start);
+    for (piece.targets) |t| if (writeBad(&tst, t)) return true;
 
     var ws = piece.words;
     var name_buf: [128]u8 = undefined;
@@ -602,7 +623,10 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
             if (std.mem.indexOfScalar(u8, w, '$') != null or patternWord(w)) return true;
             // `command -v NAME` only looks NAME up; its redirects are judged above.
             if (std.mem.eql(u8, lw, "command") and commandLookup(ws[1..])) return false;
-            ws = afterWrapper(lw, ws[1..]) orelse return true;
+            const rest = afterWrapper(lw, ws[1..]) orelse return true;
+            // `command -- -v rm` runs a command named `-v`: not a lookup.
+            if (std.mem.eql(u8, lw, "command") and rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') return true;
+            ws = rest;
         } else break;
     }
     if (ws.len == 0) return false;
@@ -631,10 +655,11 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
     if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
         const before = st.depth;
         cd(st, ops);
+        st.list_cd = true;
         // A `cd` that is conditional, piped or backgrounded may not move us:
         // it never deepens the tracked directory, and a later `..` is outside.
         if (next_or or piece.after_or or piece.after_pipe or negated or
-            piece.ends_pipe or piece.ends_bg or piece.amp_redir)
+            piece.ends_pipe or piece.ends_bg or piece.amp_redir or st.broken)
         {
             st.uncertain = true;
             st.depth = @min(st.depth, before);
@@ -1636,6 +1661,33 @@ const table = [_]Row{
     .{ .cmd = "cd sub || true; rm -rf *", .want = bad },
     .{ .cmd = "cd sub &>/dev/null && rm -rf *", .want = bad },
     .{ .cmd = "a && cd sub && cd .. && rm -rf *", .want = bad },
+    // a cd moves the directory only along an unbroken && chain: a `||`, `|`,
+    // `&` or a piece with `&>` breaks it, and what follows sits at the depth the
+    // list began at (dash opens a `&>` target in the parent shell's directory)
+    .{ .cmd = "cd frontend && npm run build &>../build.log", .want = bad },
+    .{ .cmd = "cd build && make &> ../build.log", .want = bad },
+    .{ .cmd = "cd sub && make 2>&1 | tee log &>/dev/null && rm -rf ../y", .want = bad },
+    .{ .cmd = "cd sub && sleep 1 & rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && ./server & rm -rf ../x", .want = bad },
+    .{ .cmd = "cd sub && npm run dev & touch ../outside", .want = bad },
+    .{ .cmd = "cd sub && a | b & rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && a | b &>log && rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && make || rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && make || rm -rf ../x", .want = bad },
+    .{ .cmd = "cd build && make & rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && a | b && rm -rf *", .want = bad },
+    .{ .cmd = "cd sub && make; rm -rf ../x", .want = ok },
+    .{ .cmd = "cd sub && make &>build.log", .want = ok },
+    .{ .cmd = "cd web && npm ci &>/dev/null && npm run build", .want = ok },
+    .{ .cmd = "make &>log && cd sub && ls", .want = ok },
+    .{ .cmd = "cd src && ls", .want = ok },
+    .{ .cmd = "cd sub; make && npm test &>test.log && cp a ../b", .want = ok },
+    .{ .cmd = "cd sub; make &>../test.log", .want = ok },
+    // `command -v` after `--` still looks a name up; `--` ends command's options
+    .{ .cmd = "command -v -- sudo", .want = ok },
+    .{ .cmd = "command -p -v -- sudo", .want = ok },
+    .{ .cmd = "command -- -v rm", .want = bad },
+    .{ .cmd = "command -- sudo ls", .want = bad },
     // install --strip takes no argument; --strip-program does
     .{ .cmd = "install --strip -d /tmp/evil local", .want = bad },
     .{ .cmd = "install --strip --directory /tmp/evil local", .want = bad },

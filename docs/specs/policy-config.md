@@ -298,8 +298,9 @@ one is the recorded problem `policy event missing`. An arm without
 
 ## Version impact
 
-Minor: `5.0.0` → `5.1.0`, section `Added`. It is a new capability, and a
-file without `.policy` behaves exactly as before.
+Minor: `5.0.0` → `5.1.0`, section `Added`. It is a new capability, and at
+5.1.0 a file without `.policy` behaved exactly as before (history: since 8.0.0
+the seed asks on destructive bash, so an absent `.policy` no longer allows it).
 
 The one compatibility edge: a `zygos.zon` that already carried some
 unrelated `.policy` key booted before (the key was ignored) and will now
