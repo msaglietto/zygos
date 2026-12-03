@@ -881,7 +881,7 @@ mutate "file tools: a write or edit under the planning folder is refused" "$OPS"
   "s|if \(isInside\(p, real\)\) return error\.ProtectedPath;|if (false and isInside(p, real)) return error.ProtectedPath;|"
 
 mutate "file tools: a queue protects every item's folder" "$TL" \
-  "s|if \(queue_mode\) return self\.protectAll\(queue_roots\);|if (queue_mode) return;|"
+  "s|if \(queue_mode\) return self\.protectAll\(queue_roots\);|if (queue_mode) { _ = queue_roots; return; }|"
 
 mutate "file tools: a queue protects all its folders, not only the first" "$TL" \
   "s#for \(roots\) \|r\| try self\.protect\(r\);#for (roots[0..\@min(roots.len, 1)]) |r| try self.protect(r);#"

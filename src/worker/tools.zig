@@ -88,7 +88,7 @@ pub const ToolsWorker = struct {
 
     /// What a mission protects, given how it was started. One mission: its
     /// planning folder, exactly. A queue: every item's folder (`queue_roots`,
-    /// created by the caller before any item runs). A folder inside the
+    /// created by the caller before any item runs). A folder outside the
     /// workspace (a worktree under an item's root) is skipped by `protect`.
     pub fn protectMission(self: *ToolsWorker, queue_mode: bool, planning: []const u8, queue_roots: []const []const u8) error{ OutOfMemory, NotFound }!void {
         if (queue_mode) return self.protectAll(queue_roots);
