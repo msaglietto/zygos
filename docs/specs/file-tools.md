@@ -337,9 +337,18 @@ directory order (not sorted).
 - On a timeout the matches already read are discarded, not returned (follow-up).
 - A filename containing a newline is shown split across lines by both tools,
   since the reply is one path per line.
-- `glob` skips a directory it cannot open or read and says how many in a final
-  `[... N directories could not be read ...]` line; `grep` reports its own
+- `glob` skips a directory it cannot open or read, when its pattern could reach
+  it, and says how many in a final line, `[... 1 directory could not be read;
+  the list may be incomplete ...]` (`[... N directories could not be read; the
+  list may be incomplete ...]` for N other than 1). An entry whose type the
+  filesystem does not report is probed with a no-follow open; a permission
+  failure there counts as unreadable too. `grep` reports its own
   `Permission denied` diagnostics.
+- Through a workspace symlink to an outside directory, the error for an existing
+  outside child ("resolves outside the workspace") differs from the one for a
+  missing child ("not found"), so the reply reveals whether an outside path
+  exists. `read_file` shares this and it predates 8.1.0; `bash` can list
+  outside paths anyway.
 
 ### Policy
 

@@ -1004,6 +1004,10 @@ fn dirCanLead(pattern: []const u8, dir: []const u8) bool {
     return pit.next() != null;
 }
 
+/// What `GlobWalk.probe` returns for an entry it was not allowed to open.
+/// Not a `DT` value.
+const probe_unreadable: u8 = 0xff;
+
 const GlobWalk = struct {
     gpa: std.mem.Allocator,
     pattern: []const u8,
@@ -1041,7 +1045,12 @@ const GlobWalk = struct {
         defer self.gpa.free(z);
         // Never through a link, never waiting on a FIFO.
         const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true });
-        if (fd < 0) return c.DT.LNK;
+        if (fd < 0) {
+            // A link (ELOOP), a vanished entry or a socket is skipped; a
+            // permission failure is something the walk must report.
+            if (errnoIs(.ACCES) or errnoIs(.PERM)) return probe_unreadable;
+            return c.DT.LNK;
+        }
         defer _ = c.close(fd);
         const mode = fdstat.modeOfFd(fd) orelse return c.DT.LNK;
         if (fdstat.isRegular(mode)) return c.DT.REG;
@@ -1076,11 +1085,15 @@ const GlobWalk = struct {
             }
             var kind: u8 = entry.type;
             if (kind == c.DT.UNKNOWN) kind = try self.probe(abs, name);
-            if (kind != c.DT.REG and kind != c.DT.DIR) continue; // links, FIFOs, devices, sockets
+            if (kind != c.DT.REG and kind != c.DT.DIR and kind != probe_unreadable) continue; // links, FIFOs, devices, sockets
             // `.git` is a directory, or a file in a linked worktree; any letter case.
             if (std.ascii.eqlIgnoreCase(name, ".git")) continue;
             const child_rel = try self.join(rel, name);
             defer self.gpa.free(child_rel);
+            if (kind == probe_unreadable) {
+                if (dirCanLead(self.pattern, child_rel)) self.unreadable += 1;
+                continue;
+            }
             if (kind == c.DT.REG) {
                 try self.record(child_rel);
             } else {
@@ -1200,7 +1213,8 @@ fn globCapped(gpa: std.mem.Allocator, ws: Workspace, pattern: []const u8, path: 
     if (walk.unreadable == 0) return .{ .text = shaped };
     defer gpa.free(shaped);
     const sep: []const u8 = if (shaped.len > 0 and shaped[shaped.len - 1] != '\n') "\n" else "";
-    const text = std.fmt.allocPrint(gpa, "{s}{s}[... {d} directories could not be read; the list may be incomplete ...]", .{ shaped, sep, walk.unreadable }) catch return error.OutOfMemory;
+    const noun: []const u8 = if (walk.unreadable == 1) "directory" else "directories";
+    const text = std.fmt.allocPrint(gpa, "{s}{s}[... {d} {s} could not be read; the list may be incomplete ...]", .{ shaped, sep, walk.unreadable, noun }) catch return error.OutOfMemory;
     return .{ .text = text };
 }
 
@@ -2550,11 +2564,32 @@ test "glob: a directory that cannot be read is counted in a note, on matches and
     try testing.expectEqual(@as(c_int, 0), c.chmod(abs_z, 0o000));
     defer _ = c.chmod(abs_z, 0o755);
 
-    const note = "[... 1 directories could not be read; the list may be incomplete ...]";
+    const note = "[... 1 directory could not be read; the list may be incomplete ...]";
     try expectGlobText(ws, "**/data.txt", null, "open/data.txt\n" ++ note);
     try expectGlobText(ws, "**/none.txt", null, "No files match \"**/none.txt\" under .\n" ++ note);
     // A directory the pattern cannot reach is not counted.
     try expectGlobText(ws, "open/*.txt", null, "open/data.txt\n");
+}
+
+test "glob probe: an entry it may not open is unreadable, not a link" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "locked/data.txt", "x\n");
+    const root = try ws.resolve(testing.allocator, ".");
+    defer testing.allocator.free(root);
+    const locked = try ws.resolve(testing.allocator, "locked");
+    defer testing.allocator.free(locked);
+    const locked_z = try testing.allocator.dupeZ(u8, locked);
+    defer testing.allocator.free(locked_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(locked_z, 0o000));
+    defer _ = c.chmod(locked_z, 0o755);
+
+    var walk = GlobWalk{ .gpa = testing.allocator, .pattern = "**/*.txt", .prefix = "" };
+    defer walk.deinit();
+    try testing.expectEqual(probe_unreadable, try walk.probe(root, "locked"));
+    try testing.expectEqual(c.DT.LNK, try walk.probe(root, "missing"));
 }
 
 test "glob: a path outside the workspace, through a link, or missing is refused" {
