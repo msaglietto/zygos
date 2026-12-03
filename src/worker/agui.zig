@@ -498,11 +498,14 @@ fn isValueEnd(c: u8) bool {
     return std.ascii.isWhitespace(c) or std.mem.indexOfScalar(u8, "\"'\\,;&})]<>", c) != null;
 }
 
-/// The quote opening at `j`: `\"` inside a serialized payload, else `"`
-/// or `'`. Empty when there is none.
+/// The quote opening at `j`: `"` behind any number of backslashes (a payload
+/// serialized once per nesting level escapes it `\"`, `\\\"`, ...), else `'`.
+/// Empty when there is none.
 fn quoteAt(s: []const u8, j: usize) []const u8 {
-    if (std.mem.startsWith(u8, s[j..], "\\\"")) return "\\\"";
-    if (j < s.len and (s[j] == '"' or s[j] == '\'')) return s[j .. j + 1];
+    var k = j;
+    while (k < s.len and s[k] == '\\') k += 1;
+    if (k < s.len and s[k] == '"') return s[j .. k + 1];
+    if (k == j and j < s.len and s[j] == '\'') return s[j .. j + 1];
     return "";
 }
 
@@ -538,22 +541,67 @@ fn skipSpaces(s: []const u8, j: usize) usize {
     return k;
 }
 
+/// `skipSpaces`, and also line breaks: any JSON whitespace between a key and
+/// its colon or value, as a byte or as the escape a serialized payload holds.
+fn skipJsonSpace(s: []const u8, j: usize) usize {
+    var k = j;
+    while (k < s.len) {
+        if (std.mem.indexOfScalar(u8, " \t\r\n", s[k]) != null) {
+            k += 1;
+        } else if (k + 1 < s.len and s[k] == '\\' and std.mem.indexOfScalar(u8, "nrt", s[k + 1]) != null) {
+            k += 2;
+        } else break;
+    }
+    return k;
+}
+
+/// The identifier byte a `\uXXXX` escape at `k` spells, if it spells one.
+fn escapedIdent(s: []const u8, k: usize) ?u8 {
+    if (k + 6 > s.len or s[k] != '\\' or s[k + 1] != 'u') return null;
+    const code = std.fmt.parseInt(u16, s[k + 2 .. k + 6], 16) catch return null;
+    if (code >= 0x80 or !isIdent(@intCast(code))) return null;
+    return @intCast(code);
+}
+
+/// The identifier run at `i` with `\uXXXX` escapes decoded into `buf`, and
+/// where it ends in `s`. A run longer than `buf` is cut in the copy only.
+fn identRun(s: []const u8, i: usize, buf: []u8) struct { name: []const u8, end: usize } {
+    var k = i;
+    var n: usize = 0;
+    while (k < s.len) {
+        var ch: u8 = undefined;
+        var width: usize = 1;
+        if (isIdent(s[k])) {
+            ch = s[k];
+        } else if (escapedIdent(s, k)) |decoded| {
+            ch = decoded;
+            width = 6;
+        } else break;
+        if (n < buf.len) {
+            buf[n] = ch;
+            n += 1;
+        }
+        k += width;
+    }
+    return .{ .name = buf[0..n], .end = k };
+}
+
 /// The value span of `NAME<sep>value` when an identifier starts at `i`,
 /// its name looks secret, and the value is long enough to be one. All-digit
 /// values (`max_tokens=4096`) are counts, not secrets. A quoted value runs
 /// to its closing quote, spaces included.
 fn namedValue(s: []const u8, i: usize) ?Span {
-    if (!isIdent(s[i]) or (i > 0 and isIdent(s[i - 1]))) return null;
-    var name_end = i;
-    while (name_end < s.len and isIdent(s[name_end])) name_end += 1;
-    const name = s[i..name_end];
+    if ((!isIdent(s[i]) and escapedIdent(s, i) == null) or (i > 0 and isIdent(s[i - 1]))) return null;
+    var name_buf: [256]u8 = undefined;
+    const run = identRun(s, i, &name_buf);
     for (secret_names) |kw| {
-        if (std.ascii.indexOfIgnoreCase(name, kw) != null) break;
+        if (std.ascii.indexOfIgnoreCase(run.name, kw) != null) break;
     } else return null;
 
-    var j = skipSpaces(s, skipQuote(s, name_end));
+    var j = skipJsonSpace(s, skipQuote(s, run.end));
     if (j >= s.len or (s[j] != '=' and s[j] != ':')) return null;
-    j = skipSpaces(s, j + 1);
+    // A line break after `=` ends an empty value; after `:` it is JSON layout.
+    j = if (s[j] == ':') skipJsonSpace(s, j + 1) else skipSpaces(s, j + 1);
     const quote = quoteAt(s, j);
     j += quote.len;
     const closed = if (quote.len != 0) closingQuote(s, j, quote) else null;
@@ -991,6 +1039,68 @@ test "project: a key printed by bash does not reach the AG-UI output" {
         \\
     , "t");
     try testing.expect(std.mem.indexOf(u8, out, "abcdefghijklmnop") == null);
+}
+
+test "redact: a secret name spelled with \\u escapes is still a secret name" {
+    try expectRedacted(
+        \\{"to\u006ben":"[REDACTED]"}
+    ,
+        \\{"to\u006ben":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"pass\u0077ord":"[REDACTED]"}
+    ,
+        \\{"pass\u0077ord":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"api\u005fkey":"[REDACTED]"}
+    ,
+        \\{"api\u005fkey":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"\u0053ECRET":"[REDACTED]"}
+    ,
+        \\{"\u0053ECRET":"abcd1234efgh"}
+    );
+    // Inside a serialized payload the quotes are escaped too.
+    try expectRedacted(
+        \\{"output":"{\"to\u006ben\":\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"to\u006ben\":\"abcd1234efgh\"}"}
+    );
+    // A name that is not secret stays, however it is spelled.
+    const benign =
+        \\{"\u006eame":"abcd1234efgh"}
+    ;
+    try expectRedacted(benign, benign);
+}
+
+test "redact: newlines around the colon do not hide the value" {
+    try expectRedacted("{\"password\"\n:\n\"[REDACTED]\"}", "{\"password\"\n:\n\"hunter2hunter2\"}");
+    try expectRedacted("{\"password\"\r\n:\r\n\"[REDACTED]\"}", "{\"password\"\r\n:\r\n\"hunter2hunter2\"}");
+    try expectRedacted("API_KEY\n: [REDACTED]", "API_KEY\n: abcdefgh12345678");
+    // An empty `KEY=` line does not swallow the next line.
+    const empty = "API_KEY=\nHOME=/home/someone";
+    try expectRedacted(empty, empty);
+    // The same, spelled as escapes inside a serialized payload.
+    try expectRedacted(
+        \\{"output":"{\"password\"\n:\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"password\"\n:\n\"hunter2hunter2\"}"}
+    );
+}
+
+test "redact: a quote escaped more than once still opens and closes a value" {
+    try expectRedacted(
+        \\{\\\"password\\\":\\\"[REDACTED]\\\"}
+    ,
+        \\{\\\"password\\\":\\\"hunter2hunter2\\\"}
+    );
+    try expectRedacted(
+        \\{\\\"password\\\": \\\"[REDACTED]\\\", \\\"user\\\": \\\"bob\\\"}
+    ,
+        \\{\\\"password\\\": \\\"correct horse battery\\\", \\\"user\\\": \\\"bob\\\"}
+    );
 }
 
 test "redact: token counts and short values survive, a token value does not" {

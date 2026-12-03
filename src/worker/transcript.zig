@@ -700,6 +700,57 @@ test "writer: secrets in quotes, in nested JSON and under secret-named keys are 
     while (lines.next()) |l| _ = try json.parseFromSliceLeaky(json.Value, arena, l, .{});
 }
 
+/// What one `note` of `text` leaves in a fresh transcript.
+fn noteOnDisk(arena: std.mem.Allocator, dir: []const u8, id: []const u8, text: []const u8) ![]u8 {
+    var w: Writer = .{ .path = try pathFor(arena, dir, id) };
+    try w.note(arena, 1, text);
+    return read(testing.allocator, dir, id);
+}
+
+test "writer: tool output that starts like JSON but is not one value still hides its secrets" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const nested = "{\"out\":\"{\\\"log\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"deepsecret12345\\\\\\\"}\\\"}\"}";
+    const cases = [_][]const u8{
+        "{\"a\":1}\n{\"password\":\"twoobjects12345\"}",
+        "{\"password\":\"thenprose123456\"} and then some prose",
+        "{\"a\":1}\n" ++ nested,
+        "{\"a\":1} {\"to\\u006ben\":\"escapedname12345\"}",
+        "{\"a\":1,\"a\":2,\"password\"\n:\n\"newlinesecret123\"}",
+    };
+    const secrets = [_][]const u8{ "twoobjects12345", "thenprose123456", "deepsecret12345", "escapedname12345", "newlinesecret123" };
+    for (cases, secrets, 0..) |text, secret, n| {
+        const on_disk = try noteOnDisk(arena, dir, try std.fmt.allocPrint(arena, "ndjson{d}", .{n}), text);
+        defer testing.allocator.free(on_disk);
+        try testing.expect(std.mem.indexOf(u8, on_disk, secret) == null);
+    }
+}
+
+test "writer: a line that is not JSON falls back to rules that see escaped names and newlines" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A raw message that is not valid JSON makes the whole line unparseable.
+    var w: Writer = .{ .path = try pathFor(arena, dir, "badline") };
+    try w.message(arena, 1, null, "{\"pass\\u0077ord\":\"escapedbad12345\",\"x\"\n:\n\"y\"} junk");
+    try w.message(arena, 2, null, "{\"password\"\n:\n\"newlinebad12345\"} junk");
+    const text = try read(testing.allocator, dir, "badline");
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "escapedbad12345") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "newlinebad12345") == null);
+}
+
 test "writer: a line with nothing to hide stays byte-identical" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
