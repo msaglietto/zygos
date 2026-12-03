@@ -143,3 +143,147 @@ pinned, numbered read, edit over the bus), `trim.zig` / `trim/text.zig`
 (numbered reads), `mission/start.zig` (tool list), `policy_config.zig`, and
 `mission.zig` ("an executor that calls read_file then edit_file leaves the
 changed file on disk").
+
+## `grep` and `glob` (Build Plan 7)
+
+Status: specified for 8.1.0. Owner: the same modules as above
+(`tools_ops.zig` for the pure parts and the grep spawn, `tools.zig` for the
+bus handlers, `mission/start.zig` for the tool list, `policy_config.zig` for
+`base_offered` and the seed).
+
+Operator decision 2026-12-03: missions only. `zygos task run` and the bench
+`zygos::tools::*` functions are unchanged (`docs/adr/001-bench-allowlist.md`).
+The verifier step gets no tools, as before.
+
+| Model-facing name | Bus function | Offered to |
+|---|---|---|
+| `glob` | `zygos::files::glob` | mission steps with tools |
+| `grep` | `zygos::files::grep` | mission steps with tools |
+
+Both are read-only. Each call goes through `checkPolicy` like every other tool;
+there is no carve-out. Both reply `{"content": TEXT}` for a result (including
+"no match") and `{"error": MESSAGE}` for a refusal or a failure.
+
+### Path rules
+
+The optional `path` input is resolved exactly as `read_file`'s path: `Workspace.resolve`
+(lexical; absolute, empty-after-trim and `..` escapes are `PathEscapesWorkspace`),
+then the mission realpath containment (`resolveContained`, `must_exist`): a path
+whose symlinks lead outside the workspace is `<path>: path resolves outside the
+workspace (through a symbolic link).`, a missing one is `<path> does not exist.`.
+An absent or empty `path` means the workspace root. A NUL byte in `path` is
+`PathEscapesWorkspace`. Every path in a reply is relative to the workspace root
+(the real root, symlinks resolved), never absolute.
+
+### `glob`
+
+Input `{pattern, path?}`. Lists the regular files under `path` (default the
+workspace root) whose path relative to `path` matches `pattern`. Reply text is
+the workspace-relative paths, sorted bytewise, one per line.
+
+Pattern syntax, matched against the path with `/` separators:
+
+- `*` matches any run of characters except `/` (including none; a leading `.`
+  is not special). `?` matches one character (a UTF-8 character, not a byte),
+  never `/`. `[abc]`, `[a-z]`, `[!abc]` match one character in or out of the set;
+  a `]` right after `[` or `[!` is a member; an unterminated `[` is a literal `[`.
+- `**` as a whole path component matches zero or more directories
+  (`src/**/*.zig` matches `src/a.zig` and `src/x/y/a.zig`). Inside a component
+  it is the same as `*`.
+- Anything else matches itself. There is no brace expansion and no escaping. A
+  pattern has no implicit depth: `*.zig` matches only files directly under
+  `path`; use `**/*.zig` for any depth.
+- An empty pattern, or one with a NUL byte, is
+  `"pattern" must be a non-empty glob such as "src/**/*.zig".`
+
+The walk is pure Zig (libc `opendir`/`readdir`, no child process):
+
+- It starts at the real path of `path` and never leaves it. Symbolic links are
+  not followed and are not listed (neither a link to a directory nor one to a
+  file), so there are no escapes and no loops. FIFOs, devices and sockets are
+  not listed.
+- A directory named `.git` is skipped wherever it appears. Nothing else is
+  ignored (`.gitignore` is not read).
+- The walk gives up after `glob_visit_cap` (200 000) directory entries or
+  depth `glob_depth_cap` (64); the reply then ends `[... the search stopped
+  early; narrow "path" ...]`.
+- If `path` names a regular file, it is the only candidate, matched by its
+  base name.
+
+Reply caps: at most `glob_entry_cap` (500) paths. When there are more the
+reply ends `[... N more not shown; narrow the pattern or path ...]` (N exact
+unless the walk stopped early, then the sentence is "more than N").
+No match: `No files match "PATTERN" under PATH.` (`PATH` is `.` for the root).
+
+### `grep`
+
+Input `{pattern, path?, include?, ignore_case?}`. `pattern` is an extended
+regular expression (`grep -E`). `path` is a directory or a file. `include` is a
+file-name glob such as `*.zig` (`grep --include`, matched against base names).
+`ignore_case` is a boolean, default false.
+
+The system grep is spawned directly, with no shell and no expansion. Its path is
+`/usr/bin/grep`, else `/bin/grep`, else the call fails `grep is not installed
+(looked for /usr/bin/grep and /bin/grep).`. The argv is fixed:
+
+```
+grep -rnIEH [-i] [--include=GLOB] --exclude-dir=.git -e PATTERN -- REAL_PATH
+```
+
+`REAL_PATH` is the realpath from the containment check. `-e` makes a pattern
+that starts with `-` safe, and `--` does the same for the path. `-H` is added
+to the brief's flag set so a search of a single file prints the file name like a
+directory search does (both GNU and BSD grep have it); that uniformity is what
+lets the output be shaped (below). `-r` (never `-R`) does not follow symbolic
+links met while walking, in GNU and BSD grep alike, so a link inside the
+workspace cannot lead the search out of it; `REAL_PATH` itself was made real
+and checked first. `-I` skips binary files. An empty pattern, one with a NUL
+byte or a `include` with a NUL byte is refused (`"pattern" must not be empty.`),
+and an empty `include` means none.
+
+Process: the environment is the bash tool's allowlist (`keepEnvName`), stdin is
+`/dev/null`, `cwd` is the workspace root, and the child runs in its own process
+group that is killed on every return. This is the machinery `bash` uses
+(`runCapture`), not a second one. stderr is folded into stdout, as for bash;
+`grep:`-prefixed lines are diagnostics, since every match line starts with the
+absolute `REAL_PATH`. The time limit is `grep_timeout_ms` (30 s) or the
+workspace shell limit when that is shorter; on expiry the reply is `grep timed
+out after N s; narrow "path" or "include", or use a more specific pattern.`
+Child output is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
+
+Exit status:
+
+| grep exit | Reply |
+|---|---|
+| 0 | the matches, shaped as below |
+| 1 | `{"content":"No matches for \"PATTERN\" in PATH."}` (not an error) |
+| 2, or a signal | `{"error":"grep failed: STDERR"}`; if matches were also printed (grep exits 2 when it could not read one file) the reply is the matches followed by `[... grep reported errors: STDERR ...]` |
+
+STDERR is the `grep:` lines with the real workspace root removed from paths,
+trimmed, at most 500 bytes.
+
+Output shaping: each line is `PATH:LINE:TEXT` with `PATH` relative to the
+workspace root; a line over `grep_line_cap` (500) bytes is cut on a UTF-8
+boundary and ends ` [... line cut ...]`. At most `grep_line_limit` (200) lines
+and `grep_byte_limit` (48 KiB) bytes are returned; beyond that the reply ends
+`[... N more matching lines not shown; narrow with path, include or a more
+specific pattern ...]` ("N or more" when the child's output itself hit
+`output_cap`). Invalid UTF-8 bytes are replaced by U+FFFD so the reply stays
+JSON text. Order is grep's directory order (not sorted).
+
+### Policy
+
+Both are in `base_offered`, so the absent-config seed allows them: they sit
+right after `edit_file`, and after the destructive-bash ask rule, which stays the
+first rule. An existing `.policy` replaces the seed and denies anything it does
+not list, exactly as in 7.0.0: add a rule for `grep` and `glob`, or `*`, or
+`zygos::files::*`. A glob on the model-facing name matches too (`gr*` allows
+`grep`). README "### Policy" and the 8.1.0 CHANGELOG entry say so.
+
+### Tests
+
+`tools_ops.zig` (`globMatch:`, `glob:`, `grep:` shaping and spawn),
+`tools.zig` (bus: matches, no matches, `../x` refused, symlink out refused,
+`include`, `ignore_case`, a `-` pattern, `.git` skipped, caps),
+`mission/start.zig` (tool list), `policy_config.zig` and `mission_boot.zig`
+(`base_offered`, seed order).
