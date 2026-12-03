@@ -431,7 +431,7 @@ whole". Earlier messages stay byte-identical.
   with the next results, worded with the number left then (`4 steps left. ...`).
 - **Repeats.** A step's identity is every call in it (tool name and input
   JSON, compared after re-serialization: whitespace is normalized, key order
-  kept) plus every result's raw text, byte for byte (before the output seam, whose recall ids differ on every
+  kept) plus every result's raw text, all compared by a 64-bit hash of their exact bytes (before the output seam, whose recall ids differ on every
   call), in order. A step identical to the step before it extends a run;
   anything else (a different call, a different result, a reply without calls,
   a step with a malformed call whose input is stored as `{}`, a step the

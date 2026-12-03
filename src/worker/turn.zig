@@ -888,6 +888,10 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                         break :turn;
                     }
 
+                    // A malformed call is never part of a repeat, whether or not
+                    // the tool exists: its input is stored as {}, not comparable.
+                    if (invalidWhy(invalid_calls, tool_id) != null) results.sig.broken = true;
+
                     const route = routes.get(tool_name) orelse {
                         try traceToolResult(arena, trace_path, steps, tool_name, "unknown tool", true);
                         try results.result(arena, tool_id, "unknown tool", true);
@@ -898,7 +902,6 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                     // runs, and the model is told why so it can send the call
                     // again. (An unknown tool is reported as that, above.)
                     if (invalidWhy(invalid_calls, tool_id)) |why| {
-                        results.sig.broken = true; // its input is stored as {}: not comparable
                         const text = try invalidArgsText(arena, tool_name, why);
                         try traceToolResult(arena, trace_path, steps, tool_name, text, true);
                         try results.result(arena, tool_id, text, true);
@@ -4103,6 +4106,46 @@ test "pacing: a call whose arguments were malformed is never part of a repeat" {
     try testing.expectEqual(@as(i64, 9), out.steps);
     try testing.expectEqual(@as(usize, 0), countIn(res.ok, "times with the same result"));
     try testing.expectEqual(@as(usize, 0), countIn(res.ok, "\"cause\""));
+}
+
+test "pacing: a malformed call to an unknown tool is never part of a repeat" {
+    const bad =
+        \\{"stop_reason":"tool_use","invalid_tool_calls":[{"id":"toolu_x","why":"not_json"}],"content":[
+        \\ {"type":"tool_use","id":"toolu_x","name":"nonesuch","input":{}}]}
+    ;
+    var h = try Harness.init(testing.allocator, &.{bad});
+    defer h.deinit();
+    const res = try h.runTurnCall(paceRequest("9"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 9), out.steps);
+    try testing.expectEqual(@as(usize, 0), countIn(res.ok, "\"cause\""));
+}
+
+var recall_counter: usize = 0;
+
+/// Answers every call with a fresh recall id, as the real seam does.
+fn freshRecallCompressor(_: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+    const root = json.parseFromSliceLeaky(json.Value, arena, request_json, .{}) catch return error.Failed;
+    const content = root.object.get("content").?.string;
+    recall_counter += 1;
+    return std.fmt.allocPrint(arena, "{{\"content\":{f},\"recall_id\":\"r{d}\",\"recall_bytes\":3}}", .{ json.fmt(content, .{}), recall_counter });
+}
+
+test "pacing: the repeat signature uses the raw result, not the seamed text with its changing recall id" {
+    recall_counter = 0;
+    var h = try Harness.init(testing.allocator, &.{runnerStep("{\"command\":\"echo hi\"}")});
+    defer h.deinit();
+    const compressor = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "compressor");
+    defer compressor.stop();
+    try compressor.registerFunction("zygos::output::compress", null, &freshRecallCompressor);
+    const res = try h.runTurnCall(paceRequest("60"));
+    defer res.deinit(testing.allocator);
+    const out = try stopOf(res.ok);
+    try testing.expectEqualStrings("max_steps", out.stop);
+    try testing.expectEqual(@as(i64, 6), out.steps);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"cause\":\"repeat\"") != null);
 }
 
 test "pacing: operator steering resets the repeat count" {
