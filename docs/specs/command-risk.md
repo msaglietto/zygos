@@ -31,11 +31,33 @@ and newline. Single quotes, double quotes and backslash escapes are
 respected: `echo "rm -rf /"` is one `echo` with one argument. Quotes are
 removed from words before they are judged.
 
+A backslash-newline is a line splice. It is joined before anything is
+scanned, outside single quotes and inside double quotes, so `"$\<newline>(`
+is the substitution `$(` and `$\<newline>'...'` is the ANSI-C form `$'...'`.
+
+An unquoted `#` at the start of a word opens a comment that runs to the end
+of the line; the newline is not part of it, so the next line is parsed as
+usual. `echo a#b` is one word and no comment, and a `#` in quotes is text.
+
+A heredoc (`<<WORD`, `<<-WORD`; `<<<` is a here-string and not one) is
+skipped as data: its body lines, up to the delimiter line, are not parsed as
+shell (`<<-` strips leading tabs before the comparison). A delimiter with a
+quote or a backslash (`'EOF'`, `"EOF"`, `\EOF`) makes the body literal. With a
+bare delimiter the shell expands the body, so a body that holds `$(` or a
+backtick is unreadable. A heredoc with no closing delimiter line is
+unreadable. The command that receives the heredoc keeps its own judgement:
+`cat > f <<'EOF'` is judged by its redirect, and `bash <<'EOF'` is a shell
+reading stdin.
+
 Unreadable, so destructive wherever they appear (outside single quotes for
 the first two): `$(`, a backtick, an unquoted `(` or `)` (subshells,
 `<(...)`), `$'...'` (ANSI-C quoting hides a `\'` from the scan), an
-unbalanced quote, a NUL byte, a command word that contains `$`, a `function`
-definition, and the commands `eval`, `source` and `.`.
+unbalanced quote, a NUL byte, a command word that contains `$`, a command
+word that contains `*`, `?`, `[` or `{` (`/bin/r?`, `r[m]`, `{rm,-rf,/}`; the
+test commands `[` and `[[` are exempt), a `function` definition, and the
+commands `eval`, `source`, `.`, `trap`, `setsid`, `coproc`, `busybox`,
+`flock`, `watch`, `chrt` and `taskset` (each runs a command or a string this
+parser does not follow).
 
 Control-flow words (`do`, `then`, `else`, `if`, `while`, `{`, `!`), leading
 `VAR=value` assignments and the wrappers `env`, `command`, `nohup`, `exec`,
@@ -44,6 +66,15 @@ find the command that runs. A wrapper's options are skipped with their
 arguments (`timeout -s KILL 5`, `env -u X`, `nice -n 10`, `time -f %e`,
 `stdbuf -o L`, `ionice -c 3`, `exec -a name`); `env -S` and `env -C` hide
 the command or change the directory, so they are unreadable.
+
+Wrapper options are read left to right inside a cluster: an option that takes
+an argument takes the rest of the cluster (`env -uXu`, `exec -aba`, `time
+-ofoo`), or the next word when it is the cluster's last byte (`env -P /bin`
+too). Long options match by abbreviation (at least three characters after the
+`--`), and `--opt=value` carries its own value; `stdbuf --input/--output/
+--error` and `ionice --class/--classdata` take one. `timeout` always skips its
+duration, the first word that is not an option, in any shape (`.5`, `1e3`,
+`infinity`, `5s`), also after `--`.
 
 ## Paths are lexical
 
@@ -54,11 +85,16 @@ above its starting directory with `..`. Absolute paths count as outside even
 when they point into the workspace: an ask for them is a false positive, not
 a hole. `cd` is tracked: `cd sub` moves the depth down, `cd ..` past the
 root, `cd /abs`, `cd` with no argument, `cd -` and `popd` make every later
-relative path outside. After a `cd` that sits next to a `||` (it may or may
-not have happened) any `..` is outside. A path with a `.git` component, in
+relative path outside, and so does a `cd` into a `.git` path (`cd .git &&
+touch config`). After a `cd` that may not have happened, any `..` is outside:
+a `cd` next to a `||`, a `cd` after a `&&` (`false && cd sub`), a `cd` in a
+pipeline (`cd src | true`) and a backgrounded `cd` (`cd sub &`; each runs in a
+subshell or conditionally). `cd sub && ...` is not uncertain: what follows runs
+only if the `cd` worked. A path with a `.git` component, in
 any letter case, or a dot-led or brace-led glob that could expand to it
 (`.g*`, `.gi?`, `.[g]it`, `{.git,x}`), is treated like an outside path for
-writes and deletes.
+writes and deletes. A write or delete operand that holds `{` and `..`
+(`a{/../..,}`) is outside: a brace expansion can spell a climb.
 
 ## Destructive
 
@@ -69,16 +105,24 @@ A piece is destructive when any of these holds.
   fine. Input redirects are ignored.
 - **Writers.** `rm`, `mv`, `chmod`, `chown`, `chgrp`, `tee`, `touch`,
   `mkdir`, `rmdir`, `truncate`, `unlink`: any operand outside or in `.git`.
-  `cp`, `install`, `ln`, `rsync`: the destination (`-t DIR`, else the last
-  operand) outside or in `.git`; reading from outside is fine.
+  `cp`, `install`, `ln`, `rsync`: the destination (a target directory, else
+  the last operand) outside or in `.git`; reading from outside is fine. `mv`
+  also judges its target directory. A target directory is `-tDIR`, `t` at the
+  end of a short cluster (`-rt DIR`, `-st DIR`), `--target-directory=DIR` or
+  `--target-directory DIR` (abbreviations too); words after `--` are operands,
+  never options. rsync's `-t` is `--times` and names nothing.
 - **`rm` aimed at the workspace.** The workspace root itself (`.`, `./`,
-  `sub/..`), a bare glob in it (`*`, `./*`, `.*`), and anything under `.git`.
-  `rm -rf build/` and `rm build/*` are not.
+  `sub/..`), a bare glob in it (`*`, `./*`, `.*`, `?`, `[a-z]*`, `./?`: a
+  name made only of `*`, `?`, `.` and `[...]` classes, no other character),
+  and anything under `.git`. `rm -rf build/`, `rm build/*` and `rm *.o` are
+  not.
 - **The irreversible list.** `dd`, `shred`, `mkfs*`, `sudo`, `doas`, `su`,
   `wipefs`, `fdisk`, `parted`, `pkexec`, `sudoedit`, `diskutil`, `mke2fs`,
   `mkswap`, `newfs*`.
 - **Git.** `push` with `--force*`, `-f` or `-d` (also in a cluster such as
-  `-fu`), `--delete`, `--mirror`, a `+ref` or `:ref` refspec; `reset --hard`;
+  `-fu`), `--delete`, `--mirror`, `--prune`, a `+ref` or `:ref` refspec (the
+  refspec check goes on after `--`; the option checks stop there);
+  `reset --hard`;
   `clean` unless `-n`/`--dry-run`; `checkout`/`restore` with a whole-tree
   pathspec (`.`, `./`, `*`, `./*`, `:/`) or `checkout -f`; `switch -f` and
   `--discard-changes`; any `-C`, `--git-dir` or `--work-tree` that points
@@ -87,14 +131,33 @@ A piece is destructive when any of these holds.
   `--super-prefix`, `--config-env`, `--attr-source`, `--git-dir`,
   `--work-tree`) are skipped to find the subcommand. `git restore --staged .` is safe.
   `git push origin main`, `git checkout main` and `git checkout -- file` are
-  safe.
-- **Shells.** `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish` with `-c` (or a
-  cluster such as `-lc`), `-s`, a lone `-`, or no script argument (they read
-  stdin, so `cat x | sh` and `curl x | bash -` are destructive). `bash script.sh` is the one shell form left
-  alone: the script is a file the operator can read, and refusing it would
-  ask on every test run.
+  safe. Long options match by unambiguous abbreviation, as git accepts them:
+  a word that is a prefix, at least three characters after the `--`, of a
+  destructive long flag (`--har` for `--hard`, `--del`, `--mir`, `--forc`,
+  `--discard`, `--worktree`...) counts as that flag. `restore` and `checkout`
+  read short clusters (`-qW`) and stop reading flags at `--`
+  (`git restore -- . --staged` restores the worktree).
+- **Shells.** `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish` with `-c` or `-s`
+  (`c` or `s` anywhere in a short cluster: `-lc`, `-ls`, `-es`), a lone `-`,
+  or no script argument (they read stdin, so `cat x | sh` and `curl x | bash
+  -` are destructive). Options are read until the script: `-x` and `+x`
+  clusters of the letters `abehiklmnrtuvxBEHPT`; `-o`/`+o`/`-O`/`+O` last in a
+  cluster skip the next word (`-o pipefail`, `-O extglob`); `--rcfile` and
+  `--init-file` skip the next word; `--login`, `--noprofile`, `--norc`,
+  `--posix`, `--restricted`, `--verbose` and a few more take none; `--` ends
+  the options. Any other option is one this scan does not understand and is
+  destructive. `bash script.sh`, `bash -x script.sh` and `bash -o pipefail
+  script.sh` are the shell forms left alone: the script is a file the
+  operator can read, and refusing it would ask on every test run.
 - **`xargs` and `find`.** `xargs CMD` unless CMD is a reader (`grep`, `cat`,
-  `wc`, `ls`, `head`, `tail`, `echo`, `sort`, `diff` and a few more).
+  `wc`, `ls`, `head`, `tail`, `echo`, `sort`, `diff` and a few more). The
+  options of `xargs` are read first: `-I -J -E -d -a -L -n -P -R -S -s` take
+  an argument (attached, or the next word when last in the cluster), `-e -i
+  -l` only an attached one, `-0 -o -p -r -t -x` none; the long forms
+  `--delimiter`, `--arg-file`, `--max-args`, `--max-procs`, `--max-chars` and
+  `--process-slot-var` take the next word, and `--replace`, `--eof` and
+  `--max-lines` only `=value` (GNU: their argument is optional). `--` ends the
+  options. An option not on these lists is destructive.
   `find` with `-delete`, `-fprint*`, or `-exec`/`-execdir`/`-ok`/`-okdir`
   running a non-reader.
 
@@ -106,6 +169,18 @@ shell variables or aliases, and does not see `sed -i`, `curl -o` or `git
 branch -D`. Quoted text that a later `eval` or `sh` would execute is caught
 only at the `eval`/`sh`. Treat a `safe` verdict as "nothing in the text looks
 destructive", not as a guarantee.
+
+Not caught, by choice or for lack of a parser:
+
+- `git -c KEY=VALUE` with a key that runs a command: `core.fsmonitor`,
+  `core.sshCommand`, `core.pager`, `diff.external` and an `alias.*` without
+  the `!` form. Only a value that holds `!` is seen (follow-up C13).
+- `mkdir -p src/{a,b}` asks: a brace operand is read as a possible `.git`
+  (false positive, left alone).
+- `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
+- `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked: only a
+  `cd` after a `&&`, next to a `||`, in a pipeline or before a `&` is
+  uncertain.
 
 It also fails closed on size: the operands of one command are scanned in a
 4 KiB scratch buffer, so a command with a very long argument list (a few
@@ -152,7 +227,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: about 110 commands in
+1. `table: a command line classifies as expected`: about 300 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,

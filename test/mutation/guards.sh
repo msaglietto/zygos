@@ -1212,7 +1212,7 @@ mutate "command_risk: cp judges its destination" "$CR" \
   "s#return writeBad\\(st, ops\\[ops\\.len - 1\\]\\);#return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
-  "s#            if \\(k \\+ 1 < args\\.len\\) return writeBad\\(st, args\\[k \\+ 1\\]\\);\n##"
+  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\);\n##"
 
 mutate "command_risk: dd is irreversible" "$CR" \
   "s#always_destructive = \\[_\\]\\[\\]const u8\\{ \x22dd\x22, #always_destructive = [_][]const u8{ #"
@@ -1260,10 +1260,10 @@ mutate "command_risk: a shell is judged" "$CR" \
   "s#return shellDestructive\\(args\\);#return false;#"
 
 mutate "command_risk: sh -c is unreadable" "$CR" \
-  "s#std\\.mem\\.indexOfScalar\\(u8, a, \x27c\x27\\) != null\\) return true;#false) return true;#"
+  "s#if \\(b == \x27c\x27 or b == \x27s\x27\\) return true;##; s#= \x22abehiklm#= \x22cabehiklm#"
 
 mutate "command_risk: a shell that reads stdin is unreadable" "$CR" \
-  "s#\\}\n    return true;\n\\}\n\n/// Destination#}\n    return false;\n}\n\n/// Destination#"
+  "s#\\}\n    return true;\n\\}\n\n/// The \x60-t DIR\x60 operand#}\n    return false;\n}\n\n/// The \x60-t DIR\x60 operand#"
 
 mutate "command_risk: cd moves the tracked directory" "$CR" \
   "s#    st\\.depth = w\\.depth;\n##"
@@ -1275,10 +1275,10 @@ mutate "command_risk: a bare cd leaves the workspace" "$CR" \
   "s#st\\.cwd_out = true; // home#// home#"
 
 mutate "command_risk: git push --force is destructive" "$CR" \
-  "s#std\\.mem\\.startsWith\\(u8, a, \x22--force\x22\\) or ##"
+  "s#\x22--force\x22, \x22--force-with-lease\x22, \x22--force-if-includes\x22, ##"
 
 mutate "command_risk: git push -f is destructive" "$CR" \
-  "s#            if \\(isFlag\\(a\\) and a\\[1\\] != \x27-\x27 and std\\.mem\\.indexOfAny\\(u8, a, \x22fd\x22\\) != null\\) return true;\n##"
+  "s#            if \\(opts and isFlag\\(a\\) and a\\[1\\] != \x27-\x27 and std\\.mem\\.indexOfAny\\(u8, a, \x22fd\x22\\) != null\\) return true;\n##"
 
 mutate "command_risk: a +ref push is a force" "$CR" \
   "s#            if \\(a\\.len > 1 and \\(a\\[0\\] == \x27\\+\x27 or a\\[0\\] == \x27:\x27\\)\\) return true;\n##"
@@ -1317,7 +1317,7 @@ mutate "command_risk: find -exec of a writer is destructive" "$CR" \
   "s#            if \\(!in\\(&readers, basename\\(args\\[k \\+ 1\\]\\)\\)\\) return true;\n##"
 
 mutate "command_risk: ANSI-C quoting is unreadable" "$CR" \
-  "s#cmd\\[i \\+ 1\\] == \x27\\\\\x27\x27\\) return error\\.Unreadable;#cmd[i + 1] == \x27\\\\\x27\x27) {}#"
+  "s#nextIs\\(cmd, i \\+ 1, \x27\\\\\x27\x27\\)\\) return error\\.Unreadable;#nextIs(cmd, i + 1, \x27\\\\\x27\x27)) {}#"
 
 mutate "command_risk: a NUL byte is destructive" "$CR" \
   "s#indexOfScalar\\(u8, command, 0\\) != null\\) return \\.destructive;#indexOfScalar(u8, command, 0) != null) return .safe;#"
@@ -1329,10 +1329,10 @@ mutate "command_risk: a shell reading a script from stdin via - is unreadable" "
   "s#        if \\(std\\.mem\\.eql\\(u8, a, \x22-\x22\\)\\) return true;[^\n]*\n##"
 
 mutate "command_risk: env -S and -C hide the command" "$CR" \
-  "s#            if \\(is_env and std\\.mem\\.indexOfAny\\(u8, w\\[1\\.\\.\\], \x22SC\x22\\) != null\\) return null;\n##"
+  "s#                if \\(is_env and \\(w\\[idx\\] == \x27S\x27 or w\\[idx\\] == \x27C\x27\\)\\) return null;\n##"
 
 mutate "command_risk: env --split-string and --chdir hide the command" "$CR" \
-  "s#            if \\(is_env and \\(std\\.mem\\.startsWith\\(u8, w, \x22--split-string\x22\\) or std\\.mem\\.startsWith\\(u8, w, \x22--chdir\x22\\)\\)\\) return null;\n##"
+  "s#            if \\(is_env and \\(lp\\(w, \x22--split-string\x22\\) or lp\\(w, \x22--chdir\x22\\)\\)\\) return null;\n##"
 
 mutate "command_risk: env - is skipped" "$CR" \
   "s#if \\(is_env and std\\.mem\\.eql\\(u8, w, \x22-\x22\\)\\) \\{#if (false and is_env and std.mem.eql(u8, w, \x22-\x22)) {#"
@@ -1347,7 +1347,7 @@ mutate "command_risk: timeout -k takes an argument" "$CR" \
   "s#return c == \x27s\x27 or c == \x27k\x27;#return c == \x27s\x27;#"
 
 mutate "command_risk: env -u takes an argument" "$CR" \
-  "s#return c == \x27u\x27;#return false;#"
+  "s#return c == \x27u\x27 or c == \x27P\x27 or c == \x27a\x27;#return c == \x27P\x27 or c == \x27a\x27;#"
 
 mutate "command_risk: nice -n takes an argument" "$CR" \
   "s#return c == \x27n\x27;#return false;#"
@@ -1368,16 +1368,16 @@ mutate "command_risk: exec -a takes an argument" "$CR" \
   "s#return c == \x27a\x27;#return false;#"
 
 mutate "command_risk: timeout --signal takes an argument" "$CR" \
-  "s#std\\.mem\\.eql\\(u8, flag, \x22--signal\x22\\) or ##"
+  "s#lp\\(flag, \x22--signal\x22\\) or ##"
 
 mutate "command_risk: env --unset takes an argument" "$CR" \
-  "s#return std\\.mem\\.eql\\(u8, flag, \x22--unset\x22\\);#return false;#"
+  "s#return lp\\(flag, \x22--unset\x22\\) or lp\\(flag, \x22--argv0\x22\\);#return lp(flag, \x22--argv0\x22);#"
 
 mutate "command_risk: nice --adjustment takes an argument" "$CR" \
-  "s#return std\\.mem\\.eql\\(u8, flag, \x22--adjustment\x22\\);#return false;#"
+  "s#return lp\\(flag, \x22--adjustment\x22\\);#return false;#"
 
 mutate "command_risk: time --format takes an argument" "$CR" \
-  "s#return std\\.mem\\.eql\\(u8, flag, \x22--format\x22\\) or std\\.mem\\.eql\\(u8, flag, \x22--output\x22\\);#return std.mem.eql(u8, flag, \x22--output\x22);#"
+  "s#return lp\\(flag, \x22--format\x22\\) or lp\\(flag, \x22--output\x22\\);#return lp(flag, \x22--output\x22);#"
 
 mutate "command_risk: time is a wrapper" "$CR" \
   "s#\x22stdbuf\x22, \x22time\x22, #\x22stdbuf\x22, #"
@@ -1452,7 +1452,7 @@ mutate "command_risk: || marks the next piece" "$CR" \
   "s#                    if \\(cmd\\[i\\] == \x27\\|\x27\\) pending_or = true;\n##"
 
 mutate "command_risk: a piece records that it follows ||" "$CR" \
-  "s#, \\.after_or = pending_or\\.\\* \\}#}#"
+  "s#\n        \\.after_or = pending_or\\.\\*,##"
 
 mutate "command_risk: || applies to one piece only" "$CR" \
   "s#    pending_or\\.\\* = false;\n##"
