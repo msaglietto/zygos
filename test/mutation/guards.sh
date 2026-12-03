@@ -1021,7 +1021,7 @@ mutate "pace: a broken step (malformed call, steering) is never a repeat" "$P" \
   "s#if \\(sig\\.calls == 0 or sig\\.broken\\)#if (sig.calls == 0)#"
 
 mutate "turn: a malformed call makes its step incomparable" "$U" \
-  "s#results\\.sig\\.broken = true; // its input[^\\n]*\\n##"
+  "s#if \\(invalidWhy\\(invalid_calls, tool_id\\) != null\\) results\\.sig\\.broken = true;##"
 
 mutate "turn: operator steering makes its step incomparable" "$U" \
   "s#results\\.sig\\.broken = true; // the operator[^\\n]*\\n##"
