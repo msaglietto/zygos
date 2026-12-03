@@ -23,9 +23,10 @@ the `worker/{anthropic,openai}.zig` assemblers (shared core:
 
 Both assemblers validate terminal tool input before materialization, because
 the net renderers embed it raw in the terminal payload. A `max_tokens` reply
-omits its tool blocks and keeps that reason and its usage. Any other non-empty
-tool input that is not a JSON object (truncated, whitespace-only, or a
-different JSON type) stops as `unknown` with no tool blocks; the turn driver
-then fails the turn after usage accounting and without dispatch. In the
+omits its tool blocks, counts them in `dropped_tool_calls`, and keeps that
+reason and its usage. Any other non-empty tool input that is not a JSON object
+(truncated, whitespace-only, or a different JSON type) keeps its block with
+`{}` as input and is listed in `invalid_tool_calls`; the turn driver answers
+it with an error result and does not run it (docs/specs/turn.md). In the
 anthropic dialect, a start-event input survives empty deltas, and a non-empty
 delta sequence replaces it as a whole.

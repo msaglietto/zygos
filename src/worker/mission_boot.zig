@@ -11,6 +11,7 @@ const web_tools = @import("../net/web_tools.zig");
 const policy = @import("policy.zig");
 const policy_config = @import("policy_config.zig");
 const inproc = @import("../kernel/inproc.zig");
+const pipeline = @import("mission/pipeline.zig");
 
 pub const EnvPair = providers.EnvPair;
 
@@ -253,6 +254,27 @@ pub fn planningRoot(
     return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, stamp });
 }
 
+/// A queue item's planning root: `<base>-<mid>`, plus `-<stamp>` for
+/// `--run-stamp`. The caller passes one stamp for the whole queue.
+pub fn queueItemRoot(
+    gpa: std.mem.Allocator,
+    base: []const u8,
+    mission_id: []const u8,
+    stamp: ?[]const u8,
+) error{OutOfMemory}![]u8 {
+    if (stamp) |st| return std.fmt.allocPrint(gpa, "{s}-{s}-{s}", .{ base, mission_id, st });
+    return std.fmt.allocPrint(gpa, "{s}-{s}", .{ base, mission_id });
+}
+
+test "queueItemRoot: <base>-<mid>, with the queue's one stamp appended on --run-stamp" {
+    const a = try queueItemRoot(std.testing.allocator, "/ws/.planning", "a", null);
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqualStrings("/ws/.planning-a", a);
+    const b = try queueItemRoot(std.testing.allocator, "/ws/.planning", "b", "20260101-000000-P1");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("/ws/.planning-b-20260101-000000-P1", b);
+}
+
 // ---------------------------------------------------------------------------
 // planning-root claim (exclusive run)
 // ---------------------------------------------------------------------------
@@ -312,6 +334,16 @@ pub fn policySeed(
     mcp_tools: []const []const u8,
 ) error{OutOfMemory}![]policy.Rule {
     return policy_config.seed(gpa, mcp_tools);
+}
+
+/// Ids of the steps the turn driver hands tools to (`step.tools` and not a
+/// verifier, as in `runRole`). Only these can call `output_recall`, so only
+/// these decide whether recall ids are advertised.
+pub fn toolStepIds(gpa: std.mem.Allocator, steps: []const pipeline.Step) error{OutOfMemory}![][]const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    errdefer ids.deinit(gpa);
+    for (steps) |s| if (s.tools and s.kind != .verifier) try ids.append(gpa, s.id);
+    return ids.toOwnedSlice(gpa);
 }
 
 // ---------------------------------------------------------------------------
@@ -634,4 +666,16 @@ test "checkpointRequest: pre-mission label shape" {
     const req = try checkpointRequest(t.allocator, "brief-2");
     defer t.allocator.free(req);
     try t.expectEqualStrings("{\"label\":\"pre-mission brief-2\"}", req);
+}
+
+test "toolStepIds: a deny scoped to the executor is not masked by a wildcard matching a toolless step" {
+    const ids = try toolStepIds(t.allocator, &pipeline.default_pipeline);
+    defer t.allocator.free(ids);
+    try t.expectEqual(@as(usize, 1), ids.len);
+    try t.expectEqualStrings("executor", ids[0]);
+    const rules = [_]policy.Rule{
+        .{ .step = "executor", .tool = "output_recall", .verdict = .deny },
+        .{ .tool = "*", .verdict = .allow },
+    };
+    try t.expect(!policy_config.recallAllowed(&rules, ids));
 }
