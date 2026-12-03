@@ -13,12 +13,20 @@ const HttpInvocationRef = types.HttpInvocationRef;
 const StreamChannelRef = types.StreamChannelRef;
 const Message = types.Message;
 
+const nesting = @import("../nesting.zig");
+pub const max_nesting = nesting.max_nesting;
+const nestsPast = nesting.nestsPast;
+
 /// Parse one JSON text frame into a `Message`.
 ///
 /// All parsed strings are copied into the returned arena (`.alloc_always`), so the
 /// `Message` is fully owned by the `Parsed` and safe to use until `.deinit()` is
 /// called — it never aliases the caller's input buffer. Callers must `defer p.deinit()`.
 pub fn parseMessage(allocator: Allocator, bytes: []const u8) ProtocolError!std.json.Parsed(Message) {
+    // std.json's writer keeps a fixed 256-level nesting stack and panics past
+    // it, while its parser takes any depth: a frame this deep would parse and
+    // then crash the kernel when it is forwarded. Refuse it here, as malformed.
+    if (nestsPast(bytes, max_nesting)) return error.MalformedJson;
     const arena_ptr = allocator.create(ArenaAllocator) catch return error.OutOfMemory;
     errdefer allocator.destroy(arena_ptr);
     arena_ptr.* = ArenaAllocator.init(allocator);

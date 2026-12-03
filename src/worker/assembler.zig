@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const jsonx = @import("jsonx.zig");
+const nesting = @import("../kernel/nesting.zig");
 const json = std.json;
 
 pub const AssembleError = error{ OutOfMemory, MalformedEvent, ApiError, Incomplete, TooLarge };
@@ -29,6 +30,9 @@ pub const InvalidArgs = enum { truncated, not_object, not_json };
 
 /// Null when `bytes` (already canonicalised) is a JSON object.
 pub fn classifyArgs(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?InvalidArgs {
+    // Too deep to be written back out (std.json's writer panics past 256
+    // levels): never dispatched.
+    if (nesting.nestsPast(bytes, nesting.max_nesting)) return .not_json;
     var value = json.parseFromSlice(json.Value, gpa, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnexpectedEndOfInput => return .truncated,
@@ -122,6 +126,8 @@ pub fn captureUsage(usage: *Usage, u: json.ObjectMap) void {
 /// last-wins (JS JSON.parse semantics). Anything else — valid JSON or
 /// garbage — passes through untouched; best-effort, never fails the stream.
 pub fn canonicalizeDuplicateKeys(gpa: std.mem.Allocator, input: *std.ArrayList(u8)) void {
+    // Too deep for the writer below; classifyArgs marks it invalid.
+    if (nesting.nestsPast(input.items, nesting.max_nesting)) return;
     if (std.json.parseFromSlice(std.json.Value, gpa, input.items, .{})) |ok| {
         ok.deinit();
         return;
@@ -251,6 +257,32 @@ test "canonicalizeDuplicateKeys: valid JSON and garbage pass through untouched" 
     try bad.appendSlice(testing.allocator, "{not json");
     canonicalizeDuplicateKeys(testing.allocator, &bad);
     try testing.expectEqualStrings("{not json", bad.items);
+}
+
+/// `{"k":[[...300 deep...]],"k":1}`: nested past the limit and with a repeated
+/// key, the shape that sends canonicalizeDuplicateKeys to the JSON writer.
+pub fn testDeepDupArgs(alloc: std.mem.Allocator) ![]u8 {
+    const deep = try nesting.testNested(alloc, 300);
+    defer alloc.free(deep);
+    return std.fmt.allocPrint(alloc, "{{\"k\":{s},\"k\":1}}", .{deep});
+}
+
+test "canonicalizeDuplicateKeys: arguments nested past the depth limit are left untouched" {
+    const deep = try testDeepDupArgs(testing.allocator);
+    defer testing.allocator.free(deep);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, deep);
+    canonicalizeDuplicateKeys(testing.allocator, &buf);
+    try testing.expectEqualStrings(deep, buf.items);
+}
+
+test "classifyArgs: arguments nested past the depth limit are invalid, never dispatched" {
+    const deep = try nesting.testNested(testing.allocator, 300);
+    defer testing.allocator.free(deep);
+    const args = try std.fmt.allocPrint(testing.allocator, "{{\"k\":{s}}}", .{deep});
+    defer testing.allocator.free(args);
+    try testing.expectEqual(@as(?InvalidArgs, .not_json), try classifyArgs(testing.allocator, args));
 }
 
 test "classifyArgs: objects pass; truncation, other JSON and garbage are told apart" {

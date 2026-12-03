@@ -236,7 +236,13 @@ const parseFinish = core.parseFinish;
 const objField = core.objField;
 const strField = core.strField;
 const intField = core.intField;
-const rawJson = core.rawJson;
+/// `core.rawJson` with a too-deep value mapped to the translator's malformed path.
+fn rawJson(arena: std.mem.Allocator, v: json.Value) error{ OutOfMemory, MalformedMessage }![]u8 {
+    return core.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.MalformedMessage,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Neutral → chat-completions request translation (pure)
@@ -485,6 +491,26 @@ test "tool_calls stream taps the name and each arguments fragment live" {
     try testing.expectEqual(stream_tap.Kind.tool_args, cap.kinds.items[1]);
     try testing.expectEqualStrings("{\"comm", cap.chunks.items[1]);
     try testing.expectEqualStrings("and\":\"ls\"}", cap.chunks.items[2]);
+}
+
+test "streamed tool arguments nested past the depth limit with a repeated key are flagged invalid" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    const args = try core.testDeepDupArgs(testing.allocator);
+    defer testing.allocator.free(args);
+    var esc: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer esc.deinit();
+    try std.json.Stringify.value(args, .{}, &esc.writer);
+    const ev = try std.fmt.allocPrint(testing.allocator,
+        \\{{"id":"c","model":"m","choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":0,"id":"call_1","function":{{"name":"bash","arguments":{s}}}}}]}},"finish_reason":"tool_calls"}}]}}
+    , .{esc.written()});
+    defer testing.allocator.free(ev);
+    _ = try a.onEvent(ev);
+    _ = try a.onEvent("[DONE]");
+    const msg = try a.message();
+    try testing.expectEqual(@as(usize, 1), msg.content.len);
+    try testing.expect(msg.content[0].tool_use.invalid != null);
+    try testing.expectEqualStrings("{}", msg.content[0].tool_use.input_json);
 }
 
 test "duplicate keys in streamed tool arguments canonicalize last-wins" {

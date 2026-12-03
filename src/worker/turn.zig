@@ -18,6 +18,7 @@ const actor_mod = @import("../kernel/actor.zig");
 const inproc = @import("../kernel/inproc.zig");
 const sync = @import("../kernel/sync.zig");
 const clock = @import("../kernel/clock.zig");
+const nesting = @import("../kernel/nesting.zig");
 const channel_mod = @import("../kernel/channel.zig");
 const trace_mod = @import("trace.zig");
 const transcript_mod = @import("transcript.zig");
@@ -742,6 +743,12 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 const msg = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch
                     return error.Failed;
                 if (msg != .object) return error.Failed;
+                // std.json parses any depth but cannot write past 256 levels
+                // back out; the reply is spliced into the transcript and into
+                // tool requests below. Refuse it as a failed provider call.
+                // A backstop: the bus's parseMessage refuses deep frames
+                // first, so this is unreachable through it.
+                if (nesting.valueDepthExceeds(msg, nesting.max_nesting)) return error.Failed;
                 const stop_reason = strField(msg.object, "stop_reason") orelse "end_turn";
 
                 // Calls the provider worker asked again before this reply came
@@ -1226,7 +1233,16 @@ fn controlTarget(arena: std.mem.Allocator, request_json: []const u8) ?[]const u8
     return jsonx.topStrField(arena, request_json, "turn_id");
 }
 
-const rawJson = jsonx.rawJson;
+/// `jsonx.rawJson` for values taken from a provider reply that `.ok` already
+/// refused when nested past the limit, so the too-deep arm cannot be reached
+/// here (and the bus's parseMessage refuses deep frames before that check is
+/// even reached, so the `.ok` check is itself a backstop). No better error exists in these callers' sets; OutOfMemory stops the
+/// turn rather than writing the value.
+fn rawJson(arena: std.mem.Allocator, v: json.Value) error{OutOfMemory}![]u8 {
+    return jsonx.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory, error.NestingTooDeep => error.OutOfMemory,
+    };
+}
 
 // ===========================================================================
 // Tests (docs/specs/turn.md contract)
@@ -1573,6 +1589,51 @@ test "provider error fails the turn with a failed stop" {
     defer p.deinit();
     try testing.expectEqualStrings("failed", p.value.object.get("stop").?.string);
     try testing.expectEqualStrings("function_not_found", p.value.object.get("error").?.string);
+}
+
+fn nestedReply(arena: std.mem.Allocator, comptime head: []const u8, comptime tail: []const u8, depth: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, head);
+    try out.appendNTimes(arena, '[', depth);
+    try out.appendNTimes(arena, ']', depth);
+    try out.appendSlice(arena, tail);
+    return out.items;
+}
+
+test "a provider reply nested past the depth limit fails the turn instead of panicking" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const content_deep = try nestedReply(
+        arena,
+        "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"x\",\"extra\":",
+        "}]}",
+        300,
+    );
+    const input_deep = try nestedReply(
+        arena,
+        "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"runner\",\"input\":{\"a\":",
+        "}}]}",
+        300,
+    );
+    for ([_][]const u8{ content_deep, input_deep }) |reply| {
+        var h = try Harness.init(testing.allocator, &.{reply});
+        defer h.deinit();
+        const res = try h.runTurnCall(baseRequest(""));
+        defer res.deinit(testing.allocator);
+        // The bus refuses the reply frame, so the turn ends failed with
+        // `invalid_result` before its first step; it never dispatches the
+        // tool or completes as if the reply were sound.
+        try testing.expect(res == .ok);
+        var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings("failed", p.value.object.get("stop").?.string);
+        try testing.expectEqualStrings("invalid_result", p.value.object.get("error").?.string);
+        try testing.expectEqual(@as(i64, 0), p.value.object.get("steps").?.integer);
+        h.tool.mutex.lock();
+        defer h.tool.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), h.tool.calls);
+    }
 }
 
 test "max_steps exhausts cleanly" {

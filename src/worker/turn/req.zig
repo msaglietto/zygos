@@ -8,7 +8,14 @@ const json = std.json;
 const jsonx = @import("../jsonx.zig");
 
 const strField = jsonx.strField;
-const rawJson = jsonx.rawJson;
+
+/// `jsonx.rawJson` with a too-deep value mapped to the malformed-request path.
+fn rawJson(arena: std.mem.Allocator, v: json.Value) error{ OutOfMemory, MalformedRequest }![]u8 {
+    return jsonx.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.MalformedRequest,
+    };
+}
 
 pub const ToolRoute = struct {
     function_id: []const u8,

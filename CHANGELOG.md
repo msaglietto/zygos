@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.2] - 2026-12-03
+
+### Fixed
+
+- JSON nested deeper than 128 levels is now refused cleanly instead of crashing the process. Before, such a value parsed fine and then crashed the writer when it was sent back out (std.json writes at most 256 levels). A worker frame, a provider reply or stream event, an MCP server reply or client line, and JSON carried inside a tool result now fail like any other invalid input: the provider call fails and the turn ends `failed`, a streamed tool call is flagged invalid and not run, the MCP gateway answers a parse error, and output trimming leaves the text as it was.
+
 ## [8.1.1] - 2026-12-03
 
 ### Fixed

@@ -14,7 +14,14 @@ const trace_event = @import("../trace_event.zig");
 
 const strField = jsonx.strField;
 const uintFieldOr = jsonx.uintFieldOr;
-const rawJson = jsonx.rawJson;
+
+/// `jsonx.rawJson` with a too-deep value mapped to the malformed-request path.
+fn rawJson(arena: std.mem.Allocator, v: json.Value) error{ OutOfMemory, MalformedRequest }![]u8 {
+    return jsonx.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.MalformedRequest,
+    };
+}
 
 pub const ParseError = error{ OutOfMemory, MalformedRequest };
 

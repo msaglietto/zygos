@@ -204,13 +204,14 @@ fn f64Field(obj: json.ObjectMap, key: []const u8) ?f64 {
     };
 }
 
-fn rawField(arena: std.mem.Allocator, obj: json.ObjectMap, key: []const u8) error{OutOfMemory}!?[]const u8 {
+/// A request field re-serialized as JSON text. A field nested past the
+/// writer's limit is a failed call, not a crash.
+fn rawField(arena: std.mem.Allocator, obj: json.ObjectMap, key: []const u8) error{ OutOfMemory, Failed }!?[]const u8 {
     const v = obj.get(key) orelse return null;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    errdefer out.deinit();
-    var ws: json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .minified } };
-    ws.write(v) catch return error.OutOfMemory;
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    return jsonx.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.Failed,
+    };
 }
 
 // ===========================================================================
@@ -242,4 +243,15 @@ test "mergeRequestDefaults: max_tokens and temperature request wins / default fi
     try testing.expectError(error.Failed, mergeRequestDefaults("m", null, null, "d", null, null));
     const c = try mergeRequestDefaults("m", 7, null, "d", null, null);
     try testing.expectEqual(@as(?f64, null), c.temperature);
+}
+
+test "rawField: a field nested past the depth limit is refused, not written" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try @import("../kernel/nesting.zig").testNested(arena, 300);
+    const body = try std.fmt.allocPrint(arena, "{{\"messages\":{s},\"ok\":[1]}}", .{deep});
+    const root = try json.parseFromSliceLeaky(json.Value, arena, body, .{});
+    try testing.expectError(error.Failed, rawField(arena, root.object, "messages"));
+    try testing.expectEqualStrings("[1]", (try rawField(arena, root.object, "ok")).?);
 }

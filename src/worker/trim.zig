@@ -22,6 +22,7 @@ pub const trim = text_mod.trim;
 const trimRead = text_mod.trimRead;
 const trimReadNumbered = text_mod.trimReadNumbered;
 
+const nesting = @import("../kernel/nesting.zig");
 const rawJson = jsonx.rawJson;
 const strField = jsonx.strField;
 
@@ -526,6 +527,8 @@ pub const TrimWorker = struct {
     ) error{OutOfMemory}!?[]const u8 {
         const root = json.parseFromSliceLeaky(json.Value, arena, raw, .{}) catch return null;
         if (root != .object) return null;
+        // Too deep to write back out: no trim, the caller keeps the original.
+        if (nesting.valueDepthExceeds(root, nesting.max_nesting)) return null;
 
         var array_key: ?[]const u8 = null;
         var it = root.object.iterator();
@@ -544,7 +547,10 @@ pub const TrimWorker = struct {
         var best: ?[]const u8 = null;
         while (lo < hi) {
             const mid = lo + (hi - lo + 1) / 2;
-            const candidate = try renderPrefix(arena, key, items, mid);
+            const candidate = renderPrefix(arena, key, items, mid) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => return null,
+            };
             if (candidate.len <= max_bytes) {
                 best = candidate;
                 lo = mid;
@@ -553,7 +559,10 @@ pub const TrimWorker = struct {
                 hi = mid - 1;
             }
         }
-        return best orelse try renderPrefix(arena, key, items, 0);
+        return best orelse renderPrefix(arena, key, items, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => return null,
+        };
     }
 
     fn renderPrefix(
@@ -561,7 +570,7 @@ pub const TrimWorker = struct {
         key: []const u8,
         items: []const json.Value,
         keep: usize,
-    ) error{OutOfMemory}![]const u8 {
+    ) error{ OutOfMemory, NestingTooDeep }![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.print(arena, "{{{f}:[", .{json.fmt(key, .{})});
         for (items[0..keep], 0..) |item, i| {
@@ -1285,6 +1294,21 @@ test "M8: multi-array JSON falls back rather than guessing which to cut" {
     // A single array is handled.
     const one = "{\"a\":[1,2,3,4,5,6,7,8,9,10]}";
     try testing.expect(try TrimWorker.truncateJsonArray(arena, one, 20) != null);
+}
+
+test "JSON nested past the depth limit inside a tool reply is left to the generic path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try nesting.testNested(arena, 300);
+
+    // A sibling field of the envelope's payload is too deep to write back.
+    const env = try std.fmt.allocPrint(arena, "{{\"output\":\"hello\",\"extra\":{s}}}", .{deep});
+    try testing.expect(TrimWorker.envelopePayload(arena, env) == null);
+
+    // One array element is too deep to write back.
+    const arr = try std.fmt.allocPrint(arena, "{{\"a\":[1,2,{s},4]}}", .{deep});
+    try testing.expect(try TrimWorker.truncateJsonArray(arena, arr, 10) == null);
 }
 
 test "M8: multibyte text is never cut mid-character" {

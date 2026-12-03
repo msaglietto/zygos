@@ -274,7 +274,8 @@ Append-only. Human-written.
     `.command` next to `.definition` or `.tools`, or any unknown key, refuses boot.
   - Extended, not contradicted: **V5** — a check failure reworks like a verify failure: the
     cursor returns to the last executor before the check with one fix task carrying the last
-    200 output lines, and it counts toward the same consecutive-failure threshold. The gate is
+    200 output lines, and it counts toward the same consecutive-failure threshold.
+    Clarified 2026-12-03 (operator approved): check failures and verify failures share one counter that only a passing verifier resets, so the failures that reach fail_threshold need not be consecutive. The gate is
     unchanged: a mission whose check never passes ends `failed`, never `done`. **V4** — the
     pinned pipeline includes each command, so resume refuses on a changed one. **M3 tools
     note** — the command is operator config, never model-supplied; it makes no policy or

@@ -151,10 +151,14 @@ pub const Writer = struct {
     /// tool input can be) is recorded as a placeholder string.
     pub fn cutOffReply(self: *Writer, arena: std.mem.Allocator, n: usize, content: json.Value, dropped_tool_calls: i64) error{OutOfMemory}!void {
         if (self.path == null) return;
+        const too_deep_note = "\"[content nested too deep to record]\"";
         const raw = if (nestsWithin(content, 0))
-            try jsonx.rawJson(arena, content)
+            jsonx.rawJson(arena, content) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => too_deep_note,
+            }
         else
-            try jsonx.rawJson(arena, .{ .string = "[content nested too deep to record]" });
+            too_deep_note;
         try self.put(arena, false, try std.fmt.allocPrint(
             arena,
             "\"kind\":\"reply\",\"step\":{d},\"stop_reason\":\"max_tokens\",\"dropped_tool_calls\":{d},\"content\":{s}",
@@ -244,7 +248,12 @@ fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]c
     var v = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch return agui.redact(arena, line);
     const changed = try redactValue(arena, &v, 0);
     if (!changed) return line;
-    return jsonx.rawJson(arena, v);
+    // The walk above caps depth far under the writer's limit; a value still
+    // too deep keeps the line as it came, redacted as plain text.
+    return jsonx.rawJson(arena, v) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => agui.redact(arena, line),
+    };
 }
 
 /// Nesting levels redaction follows, counting a string that holds JSON as one
@@ -373,7 +382,10 @@ fn redactString(arena: std.mem.Allocator, s: []const u8, depth: usize) RedactErr
     const lead = std.mem.trimStart(u8, s, " \t\r\n");
     if (lead.len > 0 and (lead[0] == '{' or lead[0] == '[')) nested: {
         var inner = json.parseFromSliceLeaky(json.Value, arena, s, .{}) catch break :nested;
-        if (try redactValue(arena, &inner, depth + 1)) text = try jsonx.rawJson(arena, inner);
+        if (try redactValue(arena, &inner, depth + 1)) text = jsonx.rawJson(arena, inner) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => text,
+        };
     }
     const clean = try agui.redact(arena, text);
     return if (std.mem.eql(u8, clean, s)) null else clean;
