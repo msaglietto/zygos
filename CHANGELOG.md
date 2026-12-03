@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.2] - 2026-12-03
+
+### Fixed
+
+- A worker frame whose JSON nests deeper than 128 levels is now refused as malformed. Before, a provider reply (or any result) nested past 256 levels parsed fine and then crashed the whole process when the kernel forwarded it. A provider call that returns such a reply now fails like any other invalid result, and the turn ends `failed`.
+
 ## [8.1.1] - 2026-12-03
 
 ### Fixed

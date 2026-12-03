@@ -1575,6 +1575,52 @@ test "provider error fails the turn with a failed stop" {
     try testing.expectEqualStrings("function_not_found", p.value.object.get("error").?.string);
 }
 
+fn nestedReply(arena: std.mem.Allocator, comptime head: []const u8, comptime tail: []const u8, depth: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, head);
+    try out.appendNTimes(arena, '[', depth);
+    try out.appendNTimes(arena, ']', depth);
+    try out.appendSlice(arena, tail);
+    return out.items;
+}
+
+test "a provider reply nested past the depth limit fails the turn instead of panicking" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const content_deep = try nestedReply(
+        arena,
+        "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"x\",\"extra\":",
+        "}]}",
+        300,
+    );
+    const input_deep = try nestedReply(
+        arena,
+        "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"runner\",\"input\":{\"a\":",
+        "}}]}",
+        300,
+    );
+    for ([_][]const u8{ content_deep, input_deep }) |reply| {
+        var h = try Harness.init(testing.allocator, &.{reply});
+        defer h.deinit();
+        const res = try h.runTurnCall(baseRequest(""));
+        defer res.deinit(testing.allocator);
+        // Either the call is refused or the turn ends failed; it never
+        // dispatches the tool or completes as if the reply were sound.
+        switch (res) {
+            .ok => |body| {
+                var p = try json.parseFromSlice(json.Value, testing.allocator, body, .{});
+                defer p.deinit();
+                try testing.expectEqualStrings("failed", p.value.object.get("stop").?.string);
+            },
+            else => {},
+        }
+        h.tool.mutex.lock();
+        defer h.tool.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), h.tool.calls);
+    }
+}
+
 test "max_steps exhausts cleanly" {
     // Provider always wants tools → the budget is the only way out.
     var h = try Harness.init(testing.allocator, &.{tool_use_msg});

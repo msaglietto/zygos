@@ -13,12 +13,51 @@ const HttpInvocationRef = types.HttpInvocationRef;
 const StreamChannelRef = types.StreamChannelRef;
 const Message = types.Message;
 
+/// Deepest `[`/`{` nesting a frame may carry. Well under the 256 levels
+/// std.json's writer can emit, leaving room for the frame and message wrappers
+/// that callers add around a forwarded value.
+pub const max_nesting: usize = 128;
+
+/// True when `bytes` opens more than `limit` nested arrays or objects at once.
+/// A lexical scan that skips string contents; it does not validate the JSON.
+fn nestsPast(bytes: []const u8, limit: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes) |c| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > limit) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// Parse one JSON text frame into a `Message`.
 ///
 /// All parsed strings are copied into the returned arena (`.alloc_always`), so the
 /// `Message` is fully owned by the `Parsed` and safe to use until `.deinit()` is
 /// called — it never aliases the caller's input buffer. Callers must `defer p.deinit()`.
 pub fn parseMessage(allocator: Allocator, bytes: []const u8) ProtocolError!std.json.Parsed(Message) {
+    // std.json's writer keeps a fixed 256-level nesting stack and panics past
+    // it, while its parser takes any depth: a frame this deep would parse and
+    // then crash the kernel when it is forwarded. Refuse it here, as malformed.
+    if (nestsPast(bytes, max_nesting)) return error.MalformedJson;
     const arena_ptr = allocator.create(ArenaAllocator) catch return error.OutOfMemory;
     errdefer allocator.destroy(arena_ptr);
     arena_ptr.* = ArenaAllocator.init(allocator);

@@ -364,6 +364,27 @@ test "malformed JSON is rejected" {
     try testing.expectError(error.MalformedJson, parseMessage(testing.allocator, "{not json"));
 }
 
+test "a frame nested past the depth limit is malformed; brackets inside strings do not count" {
+    const open = "{\"type\":\"invocationresult\",\"invocation_id\":\"i\",\"function_id\":\"f\",\"result\":";
+    // Frame object (1) + result array nesting (n): n = 127 is the deepest allowed.
+    inline for (.{ .{ 127, true }, .{ 128, false } }) |c| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.appendSlice(testing.allocator, open);
+        try buf.appendNTimes(testing.allocator, '[', c[0]);
+        try buf.appendNTimes(testing.allocator, ']', c[0]);
+        try buf.append(testing.allocator, '}');
+        if (c[1]) {
+            var p = try parseMessage(testing.allocator, buf.items);
+            p.deinit();
+        } else {
+            try testing.expectError(error.MalformedJson, parseMessage(testing.allocator, buf.items));
+        }
+    }
+    var p = try parseMessage(testing.allocator, "{\"type\":\"invocationresult\",\"invocation_id\":\"i\",\"function_id\":\"f\",\"result\":\"[[[[\\\"[[[[[\"}");
+    p.deinit();
+}
+
 test "missing type tag is rejected" {
     try testing.expectError(error.MalformedJson, parseMessage(testing.allocator, "{\"foo\":1}"));
 }
