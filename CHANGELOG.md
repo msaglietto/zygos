@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [7.1.0] - 2026-12-02
+
+### Changed
+
+- The mission executor's built-in prompt (`src/worker/mission/agents/executor.md`) is now a working prompt instead of two sentences: read before changing (`read_file` with `offset`/`limit`, `rg`/`grep` in `bash`), change with `edit_file`, create with `write_file`, run the tests or build after a change, read the error and change something before retrying a failed command, never sleep or wait, use `output_recall` (when the marker names an id) instead of re-running a shortened command, use `web_search`/`web_fetch` only for outside information, and stop with a summary of what changed and how it was checked. It still says `bash` runs in the workspace and does not claim a sandbox. A step with its own `.definition` (or a `role-executor.md` artifact) replaces this prompt, and MCP tools are not described in it. A test fails if the prompt does not name every built-in tool in `policy_config.base_offered`.
+
 ## [7.0.0] - 2026-12-02
 
 ### Breaking
