@@ -6,6 +6,17 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [7.3.0] - 2026-12-03
+
+### Added
+
+- A `.steps` entry with `.command` is a check that can fail the mission: `.{ .id = "check", .command = "zig build test" }`. It runs the command once in the workspace (the same shell as `bash`: `/bin/sh -c`, the workspace as cwd, scrubbed environment, output cut at 1 MiB), calls no model, and counts no role turn. Exit 0 goes to the next step. Any other exit, a command that is not found, a command that cannot start, or one past its time limit is a failure: the cursor returns to the last executor before the check, with one fix task carrying the last 200 lines of the output. A failed check counts with verify failures toward `fail_threshold`, so a check that never passes ends the mission `failed` (stop `escalated`) and never reaches the gate. The time limit is 10 minutes, or `.timeout_ms` (1 to 3 600 000). The fix task carries at most 32 KiB of those 200 lines. A check must come after an executor (`steps[i]: command before any executor` refuses boot otherwise): there is no earlier executor to send a failure to, and sending it to a later one would let a failing check reach the gate. A check also cannot follow a verifier with no executor between them (`steps[i]: command after a verifier with no executor between`): the verifier's pass would reset the failure count and a check that always fails would never escalate.
+- Every run saves its output to `step-<id>-<n>.md` (for the example, `step-check-1.md`), which every later step reads, the verifier included. The command and the output are redacted like the trace before they are saved or sent to a model.
+- The command is the operator's, from `zygos.zon`: it runs with no policy call and no approval ask, it is not jailed, and no model can change it. `.command` next to `.definition` or `.tools`, before any executor, on a known role id (`executor`, `verifier`, ...), blank, or with a bad `.timeout_ms` refuses boot (exit 2), as does any unknown key in a step, so a misspelled `.comand` cannot silently skip the check.
+- The pin: `mission.json` records the sha256 of each command (`command_sha256`, never the text), and a resume whose command changed is refused with `pipeline_changed`. A file without command steps is written exactly as before. `.timeout_ms` is not pinned.
+- Output with invalid UTF-8 no longer hides the exit code (the bad bytes become U+FFFD). A check has its own bus timeout (its limit plus a margin), so `ZYGOS_INVOKE_TIMEOUT_MS` cannot answer while it runs; abort waits for it to end. An operator steer taken at a check rides the next role turn. The shell wrapper now closes its parenthesis on a new line, so a trailing `# comment` in a command (also for `bash`) no longer breaks it.
+- A new bus function `zygos::checks::run` (`{"command","timeout_ms"}`), registered by the tools worker, runs it. It is in no tool list. Spec: `docs/specs/mission.md`, "Command steps".
+
 ## [7.2.0] - 2026-12-03
 
 ### Changed

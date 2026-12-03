@@ -176,6 +176,9 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     // outlive the actor: function-local.
     const timeout_overrides = [_]zygos.actor.TimeoutOverride{
         .{ .prefix = "zygos::missions::", .timeout_ms = tm.mission_ms },
+        // A command step's own limit decides, not ZYGOS_INVOKE_TIMEOUT_MS: a
+        // shorter bus timeout would answer while the command keeps running.
+        .{ .prefix = "zygos::checks::", .timeout_ms = zygos.mission_boot.check_invoke_timeout_ms },
     };
     var actor = zygos.actor.Actor.init(gpa, .{
         .invoke_timeout_ms = tm.invoke_ms,

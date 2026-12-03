@@ -49,6 +49,7 @@ pub const ToolsWorker = struct {
         try self.worker.registerFunction("zygos::tools::write_file", self, &writeHandler);
         try self.worker.registerFunction(ops.write_contained_function, self, &writeContainedHandler);
         try self.worker.registerFunction(ops.edit_function, self, &editHandler);
+        try self.worker.registerFunction(ops.check_function, self, &checkHandler);
         return self;
     }
 
@@ -142,6 +143,29 @@ pub const ToolsWorker = struct {
         });
     }
 
+    /// The mission's command step: the same shell as `bash` (workspace cwd,
+    /// scrubbed env, output cap), with the operator's time limit instead of
+    /// the model's. No `timeout_ms` is a malformed request: a limit is always set.
+    fn checkHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
+        const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
+        const obj = try parseObject(arena, request_json);
+        const command = strField(obj, "command") orelse return error.Failed;
+        const limit = jsonx.uintField(obj, "timeout_ms") orelse return error.Failed;
+        if (limit == 0 or limit > std.math.maxInt(u32)) return error.Failed;
+        var ws = self.ws;
+        ws.shell_timeout_ms = @intCast(limit);
+
+        const result = ops.bash(self.gpa, ws, command) catch |err| return opError(arena, err);
+        defer self.gpa.free(result.output);
+        // Lossy: the JSON writer sends invalid UTF-8 as a number array, and a
+        // passing check must not turn into an unreadable reply over one stray byte.
+        const text = try lossyUtf8(arena, result.output);
+        return std.fmt.allocPrint(arena, "{{\"exit_code\":{d},\"output\":{f}}}", .{
+            result.exit_code,
+            json.fmt(text, .{}),
+        });
+    }
+
     fn readHandler(ctx: ?*anyopaque, arena: std.mem.Allocator, request_json: []const u8) error{ Failed, OutOfMemory }![]const u8 {
         const self: *ToolsWorker = @ptrCast(@alignCast(ctx.?));
         const obj = try parseObject(arena, request_json);
@@ -217,6 +241,24 @@ pub const ToolsWorker = struct {
 fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemory }![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return std.fmt.allocPrint(arena, "{{\"error\":\"{t}\"}}", .{err});
+}
+
+/// `s` with every invalid UTF-8 byte replaced by U+FFFD.
+fn lossyUtf8(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+            try out.appendSlice(arena, s[i .. i + n]);
+            i += n;
+        } else {
+            try out.appendSlice(arena, "\u{FFFD}");
+            i += 1;
+        }
+    }
+    return out.items;
 }
 
 /// `{"error":"<message>"}` for a failure the model can act on.
@@ -340,6 +382,42 @@ test "bash tool runs over the bus and reports exit code and output" {
     defer p.deinit();
     try testing.expectEqual(@as(i64, 0), p.value.object.get("exit_code").?.integer);
     try testing.expectEqualStrings("bus-hi\n", p.value.object.get("output").?.string);
+}
+
+test "check function: runs the command with the caller's limit, which is required" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const ok = try h.caller.call(ops.check_function, "{\"command\":\"pwd; echo out; echo err >&2; exit 3\",\"timeout_ms\":5000}");
+    defer ok.deinit(testing.allocator);
+    try testing.expect(ok == .ok);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "\"exit_code\":3") != null);
+    // Workspace cwd, stdout and stderr folded together.
+    try testing.expect(std.mem.indexOf(u8, ok.ok, h.tools.ws.root) != null);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "out\\nerr") != null);
+
+    // A short limit ends the command; the worker's own limit is untouched.
+    const started = testClockMs();
+    const slow = try h.caller.call(ops.check_function, "{\"command\":\"sleep 5\",\"timeout_ms\":50}");
+    defer slow.deinit(testing.allocator);
+    try testing.expect(testClockMs() - started < 3000);
+    try testing.expect(std.mem.indexOf(u8, slow.ok, "ExecFailed") != null);
+    try testing.expectEqual(@as(u32, 120_000), h.tools.ws.shell_timeout_ms);
+
+    // No limit, a zero limit and a non-number are malformed, never "no limit".
+    for ([_][]const u8{ "{\"command\":\"true\"}", "{\"command\":\"true\",\"timeout_ms\":0}", "{\"command\":\"true\",\"timeout_ms\":\"9\"}" }) |body| {
+        const bad = try h.caller.call(ops.check_function, body);
+        defer bad.deinit(testing.allocator);
+        try testing.expect(bad == .err);
+    }
+}
+
+test "check function: invalid UTF-8 in the output keeps the exit code readable" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const ok = try h.caller.call(ops.check_function, "{\"command\":\"printf 'ok \\\\377\\\\n'; exit 0\",\"timeout_ms\":5000}");
+    defer ok.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "\"exit_code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "\"output\":\"ok \xEF\xBF\xBD") != null);
 }
 
 test "write then read round-trips over the bus; escapes are structured errors" {

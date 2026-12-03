@@ -122,6 +122,10 @@ pub fn parseArgs(argv: []const []const u8) ArgsError!Args {
 // timeout ceilings
 // ---------------------------------------------------------------------------
 
+/// Bus invoke ceiling for `zygos::checks::*`: the longest configurable check
+/// limit plus a margin, so the command's own time limit always fires first.
+pub const check_invoke_timeout_ms: i64 = @as(i64, pipeline.max_check_timeout_ms) + 60_000;
+
 pub const Timeouts = struct {
     /// Role turns ride bus invocations; real providers and console gates
     /// outlive the 30s kernel default.
@@ -455,6 +459,11 @@ test "parseArgs: attach takes a planning-dir target" {
     const a = try parseArgs(&.{ "attach", ".planning" });
     try t.expectEqual(Verb.attach, a.verb);
     try t.expectEqualStrings(".planning", a.brief_path);
+}
+
+test "check invoke timeout outlasts the longest check limit" {
+    try t.expect(check_invoke_timeout_ms > pipeline.max_check_timeout_ms);
+    try t.expect(check_invoke_timeout_ms > (Timeouts{}).invoke_ms);
 }
 
 test "timeouts: defaults match the shipped ceilings" {

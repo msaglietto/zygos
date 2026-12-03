@@ -1044,6 +1044,115 @@ mutate "role turn: a repeat cause is read from the reply" "src/worker/mission/ro
 mutate "mission: a repeat stop gets its own feedback" "src/worker/mission.zig" \
   "s#the previous attempt repeated the same tool call 6 times#the previous attempt ran out of steps#"
 
+# --- command steps (docs/specs/mission.md "Command steps") ---
+PL=src/worker/mission/pipeline.zig
+MS=src/worker/mission_store.zig
+M=src/worker/mission.zig
+
+mutate "check: only exit 0 passes" "$PL" \
+  "s#if \\(code\\.integer == 0\\) return#if (code.integer >= 0) return#"
+
+mutate "check: a timed-out or unstartable command fails" "$PL" \
+  "s#(parsed\\.object\\.get\\(\x22error\x22\\)\\) \\|e\\| \\{\n        const what = if \\(e == \\.string\\) e\\.string else \x22unknown\x22;\n        return \\.\\{\n            \\.passed = )false#\$1true#"
+
+mutate "check: a failed check does not advance the cursor" "$M" \
+  "s#    if \\(run\\.passed\\) return advanceCursor\\(m\\);#    if (true) return advanceCursor(m);#"
+
+mutate "check: an unreachable shell fails the check" "$M" \
+  "s#(\\.err => \\|code\\| \\{\n                defer self\\.gpa\\.free\\(code\\);\n                break :blk \\.\\{\n                    \\.passed = )false#\$1true#"
+
+mutate "check: a failure counts toward the failure threshold" "$M" \
+  "s#(\x22check\x22, try std\\.fmt\\.allocPrint\\(arena, \x22\\{s\\} \\{s\\}\x22, \\.\\{ step\\.id, run\\.verdict \\}\\)\\);\n)    m\\.fail_count \\+= 1;\n#\$1#"
+
+mutate "check: the failure threshold escalates a check" "$M" \
+  "s#(    m\\.fail_count \\+= 1;\n    if \\()m\\.fail_count >= cfg\\.fail_threshold(\\) \\{\n        m\\.stop = \\.escalated;\n        m\\.detail = try std\\.fmt\\.allocPrint\\(\n            arena,\n            \x22check )#\$1false\$2#"
+
+mutate "check: the fix task carries the check output" "$M" \
+  "s#try pipeline\\.checkFeedback\\(arena, step\\.id, safe_command, run, artifact\\)#\x22the check failed\x22#"
+
+mutate "check: the fix task carries only the last 200 lines" "$PL" \
+  "s#fixTail\\(run\\.output\\)#run.output#"
+
+mutate "check: the output is redacted before it is kept" "$M" \
+  "s#\\.output = try agui\\.redact\\(arena, raw\\.output\\),#.output = raw.output,#"
+
+mutate "check: the command is redacted before it is kept" "$M" \
+  "s#const safe_command = try agui\\.redact\\(arena, command\\);#const safe_command = command;#"
+
+mutate "check: the default time limit is ten minutes" "$PL" \
+  "s#pub const default_check_timeout_ms: u32 = 600_000;#pub const default_check_timeout_ms: u32 = 1;#"
+
+mutate "check: the shell honours the caller's limit" "$TL" \
+  "s#ws\\.shell_timeout_ms = \\@intCast\\(limit\\);#ws.shell_timeout_ms = 120_000;#"
+
+mutate "check: the shell refuses a request with no limit" "$TL" \
+  "s#jsonx\\.uintField\\(obj, \x22timeout_ms\x22\\) orelse return error\\.Failed;\n        if \\(limit == 0#jsonx.uintField(obj, \x22timeout_ms\x22) orelse 5000;\n        if (limit == 0#"
+
+mutate "check: later steps read a check's output" "$PL" \
+  "s# and s\\.kind != \\.check\\) or idSeenBefore#) or idSeenBefore#"
+
+mutate "check: resume compares the command pin" "$PL" \
+  "s#        // A command step pins its command the way a definition is pinned\\.\n.*?return false;\n    \\}\n    return true;#    }\n    return true;#s"
+
+mutate "check: the command pin is persisted" "$MS" \
+  "s#        if \\(step\\.command_sha256\\) \\|sha\\| \\{\n            pins\\.writer\\.print\\([^\n]*\n        \\}\n##"
+
+mutate "check: a stored command pin reloads as a check step" "$MS" \
+  "s#\\.kind = if \\(command_sha == \\.string\\) \\.check else pipeline_mod\\.kindOf\\(id\\),#.kind = pipeline_mod.kindOf(id),#"
+
+mutate "check: the command rides the start request" "$ST" \
+  "s#        if \\(step\\.command\\) \\|command\\| \\{\n            w\\.print.*?            continue;\n        \\}\n##s"
+
+mutate "check: a command step refuses a role id" "$PL" \
+  "s#if \\(kindOf\\(id\\) != \\.custom\\) return \\.\\{ \\.refused#if (false) return .{ .refused#"
+
+mutate "check: a command step refuses a definition" "$PL" \
+  "s#if \\(e\\.definition_path != null or e\\.system != null or e\\.definition_sha256 != null\\) \\{#if (false) {#"
+
+mutate "check: a command step refuses tools" "$PL" \
+  "s#if \\(e\\.tools != null\\) return \\.\\{ \\.refused#if (false) return .{ .refused#"
+
+mutate "check: a command step refuses a blank command" "$PL" \
+  "s#if \\(std\\.mem\\.trim\\(u8, command, &std\\.ascii\\.whitespace\\)\\.len == 0\\) \\{#if (false) {#"
+
+mutate "check: a zero or oversized limit is refused" "$PL" \
+  "s#if \\(t == 0 or t > max_check_timeout_ms\\)#if (false)#"
+
+mutate "check: a limit without a command is refused" "$PL" \
+  "s#if \\(e\\.bad_timeout or e\\.timeout_ms != null\\) return refuse#if (false) return refuse#"
+mutate "check: a command step needs an executor before it" "$PL" \
+  "s#\\.ok => \\|step\\| if \\(has_executor\\) \\{#.ok => |step| if (true) {#"
+
+mutate "check: a command step after a verifier is refused" "$PL" \
+  "s#if \\(verifier_since_executor\\) return refuse\\(#if (false) return refuse(#"
+
+mutate "check: a check is exempt from the role-turn budget" "$M" \
+  "s#m\\.state != \\.gating and !at_check and m\\.role_turns_used >= cfg\\.max_role_turns#m.state != .gating and m.role_turns_used >= cfg.max_role_turns#"
+
+mutate "check: fixTail keeps a line the cut lands just before" "$PL" \
+  "s#if \\(lines\\[start - 1\\] == .\\\\n.\\) return lines\\[start\\.\\.\\];#if (false) return lines[start..];#"
+
+mutate "check: a failed check never reworks forward to a later executor" "$PL" \
+  "s#return lastExecutorBefore\\(steps, check_index\\);#return verifyReworkTarget(steps, check_index);#"
+
+mutate "check: the fix task output is capped in bytes" "$PL" \
+  "s#if \\(lines\\.len <= check_fix_max_bytes\\) return lines;#return lines;#"
+mutate "check: a trailing comment cannot swallow the wrapper's closing paren" "$OPS" \
+  "s#\\( \{s\}\\\\n\\) 2>&1#( {s} ) 2>&1#"
+
+mutate "check: the shell reply is lossy UTF-8" "$TL" \
+  "s#const text = try lossyUtf8\\(arena, result\\.output\\);#const text = result.output;#"
+
+mutate "check: the exit code is read without the output" "$PL" \
+  "s#\\(if \\(o == \\.string\\) (try arena\\.dupe\\(u8, o\\.string\\)) else \x22\x22\\)#\$1#"
+
+mutate "check: a steer survives a check step" "$M" \
+  "s#if \\(!keep_steer\\) m\\.steer = \x22\x22;#m.steer = \x22\x22;#"
+
+mutate "check: the check bus timeout outlasts the longest limit" "src/worker/mission_boot.zig" \
+  "s#max_check_timeout_ms\\) \\+ 60_000#max_check_timeout_ms) - 60_000#"
+# --- end command steps ---
+
 if [ "$fail" -ne 0 ]; then
   echo
   echo "MUTATION CHECK FAILED: at least one invariant is unpinned."

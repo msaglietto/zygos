@@ -202,7 +202,15 @@ fn serialize(gpa: std.mem.Allocator, m: *const mission_mod.Mission) StoreError![
         } else {
             pins.writer.writeAll("null") catch return error.OutOfMemory;
         }
-        pins.writer.print(",\"tools\":{}}}", .{step.tools}) catch return error.OutOfMemory;
+        pins.writer.print(",\"tools\":{}", .{step.tools}) catch return error.OutOfMemory;
+        // Only a command step carries it, so a file without command steps is
+        // byte-identical to what earlier versions wrote. The command text is
+        // not persisted: the resume request re-supplies it, and only the hash
+        // must match.
+        if (step.command_sha256) |sha| {
+            pins.writer.print(",\"command_sha256\":{f}", .{json.fmt(sha, .{})}) catch return error.OutOfMemory;
+        }
+        pins.writer.writeByte('}') catch return error.OutOfMemory;
     }
 
     return std.fmt.allocPrint(gpa, "{{\"mission_id\":{f},\"state\":\"{t}\",\"stop\":\"{t}\"," ++
@@ -259,12 +267,15 @@ fn loadPipeline(gpa: std.mem.Allocator, val: ?json.Value) StoreError![]pipeline_
         if (tools != .bool) return error.Corrupt;
         const sha = item.object.get("definition_sha256") orelse return error.Corrupt;
         if (sha != .null and (sha != .string or sha.string.len == 0)) return error.Corrupt;
+        const command_sha = item.object.get("command_sha256") orelse .null;
+        if (command_sha != .null and (command_sha != .string or command_sha.string.len == 0)) return error.Corrupt;
         out.* = .{
             .id = id,
-            .kind = pipeline_mod.kindOf(id),
+            .kind = if (command_sha == .string) .check else pipeline_mod.kindOf(id),
             .system = null,
             .definition_sha256 = if (sha == .string) sha.string else null,
             .tools = tools.bool,
+            .command_sha256 = if (command_sha == .string) command_sha.string else null,
         };
     }
     return ownSteps(gpa, borrowed);
@@ -286,7 +297,19 @@ fn ownSteps(gpa: std.mem.Allocator, src: []const pipeline_mod.Step) StoreError![
             gpa.dupe(u8, h) catch return error.OutOfMemory
         else
             null;
-        out.* = .{ .id = id, .kind = step.kind, .system = null, .definition_sha256 = sha, .tools = step.tools };
+        errdefer if (sha) |h| gpa.free(h);
+        const command_sha: ?[]const u8 = if (step.command_sha256) |h|
+            gpa.dupe(u8, h) catch return error.OutOfMemory
+        else
+            null;
+        out.* = .{
+            .id = id,
+            .kind = step.kind,
+            .system = null,
+            .definition_sha256 = sha,
+            .tools = step.tools,
+            .command_sha256 = command_sha,
+        };
         built += 1;
     }
     return steps;
@@ -295,6 +318,7 @@ fn ownSteps(gpa: std.mem.Allocator, src: []const pipeline_mod.Step) StoreError![
 fn freeStep(gpa: std.mem.Allocator, st: pipeline_mod.Step) void {
     gpa.free(st.id);
     if (st.definition_sha256) |h| gpa.free(h);
+    if (st.command_sha256) |h| gpa.free(h);
 }
 
 fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod.Mission {
@@ -780,5 +804,56 @@ test "no leaks under repeated save/load loops" {
         try store.save(testing.allocator, &m);
         var got = try store.load(testing.allocator);
         got.deinit(testing.allocator);
+    }
+}
+
+test "a command step's hash round-trips as a check step; files without command steps never mention it" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+
+    var m = sampleMission();
+    const with_check = [_]pipeline_mod.Step{
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command = "zig build test", .command_sha256 = "cd34" ** 16, .timeout_ms = 5 },
+        .{ .id = "verifier", .kind = .verifier, .system = null, .definition_sha256 = null, .tools = false },
+    };
+    m.pipeline = &with_check;
+    try store.save(testing.allocator, &m);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(pipeline_mod.Kind.check, got.pipeline[1].kind);
+    try testing.expectEqualStrings("cd34" ** 16, got.pipeline[1].command_sha256.?);
+    // Neither the command text nor its limit is stored.
+    try testing.expect(got.pipeline[1].command == null);
+    try testing.expectEqual(@as(?u32, null), got.pipeline[1].timeout_ms);
+    try testing.expect(got.pipeline[0].command_sha256 == null);
+    try testing.expect(pipeline_mod.samePipeline(&with_check, got.pipeline));
+    const text = try store.readArtifact(testing.allocator, state_file);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "zig build test") == null);
+
+    var plain = sampleMission();
+    plain.pipeline = &sample_pipeline;
+    try store.save(testing.allocator, &plain);
+    const plain_text = try store.readArtifact(testing.allocator, state_file);
+    defer testing.allocator.free(plain_text);
+    try testing.expect(std.mem.indexOf(u8, plain_text, "command_sha256") == null);
+}
+
+test "a malformed command_sha256 pin is Corrupt" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+    const head =
+        \\{"mission_id":"m","state":"running","stop":"none","detail":"","objective":"x",
+        \\ "acceptance":"","feedback":"","tasks":[],"task_index":0,"fail_count":0,
+        \\ "gate_denials":0,"role_turns_used":0,"pipeline":[{"id":"check","definition_sha256":null,"tools":false,"command_sha256":
+    ;
+    for ([_][]const u8{ "3}]}", "\"\"}]}", "true}]}" }) |tail| {
+        const text = try std.mem.concat(testing.allocator, u8, &.{ head, tail });
+        defer testing.allocator.free(text);
+        try store.writeArtifact(testing.allocator, state_file, text);
+        try testing.expectError(error.Corrupt, store.load(testing.allocator));
     }
 }

@@ -45,6 +45,8 @@ pub const step_id_key = "id";
 pub const step_system_key = "system";
 pub const step_sha256_key = "definition_sha256";
 pub const step_tools_key = "tools";
+pub const step_command_key = "command";
+pub const step_timeout_key = "timeout_ms";
 pub const policy_key = "policy";
 pub const policy_source_key = "source";
 pub const policy_rules_key = "rules";
@@ -119,7 +121,8 @@ pub fn extractObjective(text: []const u8) []const u8 {
 
 /// `,"steps":[...]` for a configured list, "" when none. Every step pins its
 /// effective `tools`; `system` and `definition_sha256` ride only for a
-/// pinned definition.
+/// pinned definition. A command step rides as `id`, `command` and (when set)
+/// `timeout_ms`, and nothing else.
 fn stepsFragment(gpa: std.mem.Allocator, steps: ?[]const pipeline.Step) error{OutOfMemory}![]u8 {
     const list = steps orelse return gpa.dupe(u8, "");
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -129,6 +132,12 @@ fn stepsFragment(gpa: std.mem.Allocator, steps: ?[]const pipeline.Step) error{Ou
     for (list, 0..) |step, i| {
         if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
         w.print("{{\"{s}\":{f}", .{ step_id_key, json.fmt(step.id, .{}) }) catch return error.OutOfMemory;
+        if (step.command) |command| {
+            w.print(",\"{s}\":{f}", .{ step_command_key, json.fmt(command, .{}) }) catch return error.OutOfMemory;
+            if (step.timeout_ms) |t| w.print(",\"{s}\":{d}", .{ step_timeout_key, t }) catch return error.OutOfMemory;
+            w.writeByte('}') catch return error.OutOfMemory;
+            continue;
+        }
         if (step.system) |text| {
             w.print(",\"{s}\":{f}", .{ step_system_key, json.fmt(text, .{}) }) catch return error.OutOfMemory;
         }
@@ -274,6 +283,15 @@ fn parseSteps(arena: std.mem.Allocator, obj: json.ObjectMap) error{OutOfMemory}!
             } else if (std.mem.eql(u8, key, step_tools_key)) {
                 if (val != .bool) return refusedAt(arena, i, "bad tools");
                 entry.tools = val.bool;
+            } else if (std.mem.eql(u8, key, step_command_key)) {
+                if (val != .string) return refusedAt(arena, i, "bad command");
+                entry.command = val.string;
+            } else if (std.mem.eql(u8, key, step_timeout_key)) {
+                if (val == .integer and val.integer > 0 and val.integer <= pipeline.max_check_timeout_ms) {
+                    entry.timeout_ms = @intCast(val.integer);
+                } else {
+                    entry.bad_timeout = true;
+                }
             } else if (entry.unknown_key == null) {
                 entry.unknown_key = key;
             }
@@ -616,6 +634,49 @@ test "start round-trips the configured steps with pinned definitions" {
     // The other fields still ride the same body.
     try testing.expectEqualStrings("m-steps", p.mission_id);
     try testing.expectEqualStrings("Ship it", p.objective.?);
+}
+
+test "start round-trips a command step as id, command and limit only" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const configured = [_]pipeline.Step{
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command = "zig build test", .timeout_ms = 90_000 },
+        .{ .id = "lint", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command = "true" },
+    };
+    var params = steps_params;
+    params.steps = &configured;
+    const body = try build(arena, params);
+
+    const v = try json.parseFromSliceLeaky(json.Value, arena, body, .{});
+    const wire = v.object.get("steps").?.array.items;
+    try testing.expectEqual(@as(usize, 3), wire[1].object.count()); // id, command, timeout_ms
+    try testing.expectEqualStrings("zig build test", wire[1].object.get("command").?.string);
+    try testing.expectEqual(@as(i64, 90_000), wire[1].object.get("timeout_ms").?.integer);
+    try testing.expect(wire[1].object.get("tools") == null);
+    try testing.expect(wire[2].object.get("timeout_ms") == null);
+
+    const p = try parse(arena, body);
+    try testing.expect(p.steps_refusal == null);
+    try testing.expectEqual(pipeline.Kind.check, p.steps[1].kind);
+    try testing.expectEqualStrings("zig build test", p.steps[1].command.?);
+    try testing.expectEqual(@as(?u32, 90_000), p.steps[1].timeout_ms);
+    const want = pipeline.sha256Hex("zig build test");
+    try testing.expectEqualStrings(&want, p.steps[1].command_sha256.?);
+    try testing.expectEqual(@as(?u32, null), p.steps[2].timeout_ms);
+}
+
+test "steps: a hand-built command step is held to the same refusals" {
+    try expectStepsRefusal("steps[1]: command with tools", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\",\"tools\":false}]");
+    try expectStepsRefusal("steps[1]: command with definition", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\",\"system\":\"x\"}]");
+    try expectStepsRefusal("steps[1]: command on a role id", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"verifier\",\"command\":\"true\"}]");
+    try expectStepsRefusal("steps[1]: bad command", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":7}]");
+    try expectStepsRefusal("steps[1]: bad timeout", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\",\"timeout_ms\":0}]");
+    try expectStepsRefusal("steps[1]: bad timeout", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\",\"timeout_ms\":\"9\"}]");
+    try expectStepsRefusal("steps[1]: timeout without command", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"timeout_ms\":9}]");
+    try expectStepsRefusal("steps[1]: unknown key \"comand\"", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"comand\":\"true\"}]");
 }
 
 test "absent steps omit the field and parse as the default four" {

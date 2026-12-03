@@ -55,6 +55,8 @@ const start_mod = start;
 const out_mod = @import("mission/out.zig");
 const role_turn_mod = @import("mission/role_turn.zig");
 const transcript_mod = @import("transcript.zig");
+const agui = @import("agui.zig");
+const check_function = @import("tools_ops.zig").check_function;
 const RoleOut = role_turn_mod.RoleOut;
 const replyTerminal = out_mod.replyTerminal;
 const replyParked = out_mod.replyParked;
@@ -486,6 +488,10 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
     while (m.state != .done and m.state != .failed) {
         const prev_state = m.state;
         const prev_index = m.step_index;
+        // A check runs no role turn: exempt from the budget, and a steer taken
+        // here waits for the next role turn.
+        const at_check = m.state == .running and m.step_index < m.pipeline.len and
+            m.pipeline[m.step_index].kind == .check;
         // Step boundary: abort wins, then the role-turn budget (the gate
         // call is not a role turn and stays exempt).
         if (self.pollAborted(ctl)) {
@@ -497,7 +503,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
             // resumes (mission start with resume:true).
             try self.persist(cfg.store, ctl, &m);
             return replyParked(arena, &m);
-        } else if (m.state != .gating and m.role_turns_used >= cfg.max_role_turns) {
+        } else if (m.state != .gating and !at_check and m.role_turns_used >= cfg.max_role_turns) {
             m.stop = .role_turns_exhausted;
             m.detail = "max_role_turns reached";
             m.state = try Fsm.apply(m.state, .role_turns_exhausted);
@@ -511,6 +517,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                     .text = try trace_mod.clip(arena, m.steer),
                 } });
             }
+            const keep_steer = at_check;
             switch (m.state) {
                 .running => try runStep(self, arena, cfg, &m),
                 .gating => if (try gate(self, arena, cfg, &m)) {
@@ -522,7 +529,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                 },
                 .done, .failed => unreachable,
             }
-            m.steer = "";
+            if (!keep_steer) m.steer = "";
         }
         try self.persist(cfg.store, ctl, &m);
         if (m.state != prev_state or m.step_index != prev_index) {
@@ -933,6 +940,7 @@ fn runStep(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
         .executor => try stepExecutor(self, arena, cfg, m, step),
         .verifier => try stepVerifier(self, arena, cfg, m, step),
         .custom => try stepCustom(self, arena, cfg, m, step),
+        .check => try stepCheck(self, arena, cfg, m, step),
     }
 }
 
@@ -1145,6 +1153,74 @@ fn stepCustom(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConf
             try advanceCursor(m);
         },
     }
+}
+
+/// A command step (`.command`): the operator's command, run through the
+/// tools worker's shell with the workspace as cwd. No model turn, no policy or
+/// approval ask (the command comes from the config file and the model cannot
+/// change it), and no role turn counted. The output, redacted like the trace,
+/// goes to `step-<id>-<n>.md` and, on failure, its tail into a fix task for the
+/// last executor. A failure counts toward the verify-failure threshold.
+fn stepCheck(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, m: *Mission, step: Step) MissionError!void {
+    const command = step.command orelse
+        return failRole(m, try std.fmt.allocPrint(arena, "{s} step has no command", .{step.id}));
+    const req = try std.fmt.allocPrint(arena, "{{\"command\":{f},\"timeout_ms\":{d}}}", .{
+        json.fmt(command, .{}),
+        step.timeout_ms orelse pipeline.default_check_timeout_ms,
+    });
+    const raw: pipeline.CheckRun = blk: {
+        const res = self.worker.call(check_function, req) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Shutdown => return failRole(m, "check unreachable: bus shutdown"),
+        };
+        switch (res) {
+            // No shell to run it on is a failed check, never a pass.
+            .err => |code| {
+                defer self.gpa.free(code);
+                break :blk .{
+                    .passed = false,
+                    .verdict = try std.fmt.allocPrint(arena, "failed (shell unreachable: {s})", .{code}),
+                    .output = "",
+                };
+            },
+            .ok => |payload| {
+                defer self.gpa.free(payload);
+                break :blk try pipeline.parseCheckReply(arena, payload);
+            },
+        }
+    };
+    const run: pipeline.CheckRun = .{
+        .passed = raw.passed,
+        .verdict = raw.verdict,
+        .output = try agui.redact(arena, raw.output),
+    };
+    const safe_command = try agui.redact(arena, command);
+
+    const n = try m.step_runs.bump(arena, step.id);
+    const artifact = try pipeline.stepArtifactName(arena, step.id, n);
+    try putArtifact(self, cfg, artifact, try pipeline.checkArtifactText(arena, step.id, safe_command, run));
+    if (run.passed) return advanceCursor(m);
+
+    journal(self, cfg, "check", try std.fmt.allocPrint(arena, "{s} {s}", .{ step.id, run.verdict }));
+    m.fail_count += 1;
+    if (m.fail_count >= cfg.fail_threshold) {
+        m.stop = .escalated;
+        m.detail = try std.fmt.allocPrint(
+            arena,
+            "check {s} failed; {d} failures counted with verify failures; last: {s}",
+            .{ step.id, m.fail_count, run.verdict },
+        );
+        m.state = try Fsm.apply(m.state, .escalate);
+        return;
+    }
+    const target = pipeline.checkReworkTarget(m.pipeline, m.step_index) orelse {
+        m.stop = .escalated;
+        m.detail = "check failed and no executor precedes it to rework";
+        m.state = try Fsm.apply(m.state, .escalate);
+        return;
+    };
+    try applyRework(self, arena, cfg, m, target, try pipeline.checkFeedback(arena, step.id, safe_command, run, artifact));
+    m.state = try Fsm.apply(m.state, .verify_failed);
 }
 
 /// V5 — the hard gate. Reaching done REQUIRES an affirmative reply from a
@@ -4174,6 +4250,393 @@ test "an executor that calls read_file then edit_file leaves the changed file on
     const outputs = try traceField(arena, tr.trace, "tool_result", "output");
     try testing.expect(std.mem.indexOf(u8, outputs[0], "     2\\ttimeout = 5\\n") != null);
     try testing.expect(std.mem.indexOf(u8, outputs[1], "\"replacements\":1") != null);
+}
+
+// -- Command steps (docs/specs/mission.md "Command steps") --------------------------
+
+/// Start request for executor → check → verifier with `command` (JSON-safe) and
+/// extra start fields.
+fn checkSteps(arena: std.mem.Allocator, command: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "{s}{s},\"steps\":[{{\"id\":\"executor\"}},{{\"id\":\"check\",\"command\":{f}}},{{\"id\":\"verifier\"}}]",
+        .{ seed_and_gate, extra, json.fmt(command, .{}) },
+    );
+}
+
+/// The shell tool worker over the harness's root, as the CLI starts it.
+fn startShell(h: *Harness) !*tools_mod.ToolsWorker {
+    return tools_mod.ToolsWorker.start(testing.allocator, &h.actor, &h.registry, h.root);
+}
+
+test "a check that fails once puts its output in a fix task, the executor re-runs, the check passes and the mission reaches the gate" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, roleText("fixed the build"), verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The first run leaves a marker and fails; the second finds it and passes.
+    var tr = try runTraced(h, try checkSteps(arena, "if [ -f .seen ]; then echo all green; else touch .seen; echo BUILD BROKEN at foo.zig:12; exit 1; fi", ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+
+    // No model call for the check: executor, executor (the fix), verifier.
+    try expectSeq(&.{ "executor", "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
+    try testing.expectEqual(@as(usize, 3), h.provider.callCount());
+    const fix_req = h.provider.requests.items[1];
+    try testing.expect(std.mem.indexOf(u8, fix_req, "Address this feedback") != null);
+    try testing.expect(std.mem.indexOf(u8, fix_req, "BUILD BROKEN at foo.zig:12") != null);
+    try testing.expect(std.mem.indexOf(u8, fix_req, "failed (exit 1)") != null);
+    // The verifier reads the check output of both runs.
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[2], "step-check-1.md") != null);
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[2], "step-check-2.md") != null);
+
+    const first = try h.store().readArtifact(testing.allocator, "step-check-1.md");
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "BUILD BROKEN at foo.zig:12") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "result: failed (exit 1)") != null);
+    const second = try h.store().readArtifact(testing.allocator, "step-check-2.md");
+    defer testing.allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "all green") != null);
+    try testing.expect(std.mem.indexOf(u8, second, "result: passed (exit 0)") != null);
+
+    var m = try h.store().load(testing.allocator);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), m.step_runs.get("check"));
+    // A check is not a role turn.
+    try testing.expectEqual(@as(usize, 3), m.role_turns_used);
+    try testing.expectEqual(@as(usize, 2), m.tasks.len);
+    try testing.expectEqual(@as(usize, 0), m.fail_count);
+}
+
+test "a check that always fails ends the mission failed (escalated), never done, and the verifier never runs" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tr = try runTraced(h, try checkSteps(arena, "echo still broken; exit 2", ",\"fail_threshold\":3"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "check check failed; 3 failures counted with verify failures; last: failed (exit 2)") != null);
+    try expectSeq(&.{ "executor", "executor", "executor" }, try traceField(arena, tr.trace, "role_start", "role"));
+    try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"done\"") == null);
+    try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"gating\"") == null);
+}
+
+test "a check is not a role turn: it runs after the last budgeted turn" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var tr = try runTraced(h, seed_and_gate ++ ",\"max_role_turns\":1,\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"true\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+}
+
+test "check failures and verify failures share one consecutive-failure counter" {
+    // check fails (1), the fix runs, check passes, the verifier fails (2 ⇒ threshold).
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, verify_fail });
+    defer h.deinit();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tr = try runTraced(h, try checkSteps(arena_state.allocator(), "if [ -f .seen ]; then true; else touch .seen; exit 1; fi", ",\"fail_threshold\":2"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "verify failed 2 consecutive times") != null);
+}
+
+test "a command that is not found is a failed check" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tr = try runTraced(h, try checkSteps(arena_state.allocator(), "zygos-no-such-command-xyz", ",\"fail_threshold\":1"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "failed (exit 127)") != null);
+    const art = try h.store().readArtifact(testing.allocator, "step-check-1.md");
+    defer testing.allocator.free(art);
+    try testing.expect(std.mem.indexOf(u8, art, "not found") != null);
+}
+
+test "a command past its time limit is a failed check, and the suite does not wait for it" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    const req = try h.startReq(testing.allocator, seed_and_gate ++ ",\"fail_threshold\":1," ++
+        "\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"sleep 5\",\"timeout_ms\":100},{\"id\":\"verifier\"}]");
+    defer testing.allocator.free(req);
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    const started_ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    const now_ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+    try testing.expect(now_ms - started_ms < 3000);
+    try expectTerminal(res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, res.ok, "timed out or could not start") != null);
+}
+
+test "with no shell worker a check fails closed instead of passing" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var tr = try runTraced(h, try checkSteps(arena_state.allocator(), "true", ",\"fail_threshold\":1"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "shell unreachable") != null);
+}
+
+test "a check's output is redacted before the artifact and the fix task, and the fix task carries only the last 200 lines" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, roleText("ok"), verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cmd = "if [ -f .seen ]; then true; else touch .seen; echo API_KEY=sk-abcdefghijklmnopqrstuv1234; " ++
+        "i=1; while [ $i -le 300 ]; do echo row-$i; i=$((i+1)); done; exit 1; fi";
+    var tr = try runTraced(h, try checkSteps(arena, cmd, ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+
+    // The fix task (its desc is what the executor is asked to do) carries only
+    // the last 200 lines: 101..300 of 300.
+    var m = try h.store().load(testing.allocator);
+    defer m.deinit(testing.allocator);
+    const fix_desc = m.tasks[1].desc;
+    try testing.expect(std.mem.indexOf(u8, fix_desc, "row-300") != null);
+    try testing.expect(std.mem.indexOf(u8, fix_desc, "row-101\n") != null);
+    try testing.expect(std.mem.indexOf(u8, fix_desc, "row-100") == null);
+    const fix_req = h.provider.requests.items[1];
+    const art = try h.store().readArtifact(testing.allocator, "step-check-1.md");
+    defer testing.allocator.free(art);
+    // The artifact keeps the whole output.
+    try testing.expect(std.mem.indexOf(u8, art, "row-1\n") != null);
+    for ([_][]const u8{ fix_req, art, tr.trace }) |text| {
+        try testing.expect(std.mem.indexOf(u8, text, "sk-abcdefghijklmnopqrstuv1234") == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, art, "[REDACTED]") != null);
+}
+
+test "a check step runs without a policy or approval ask" {
+    // No policy worker and no approval worker are on the bus, and the gate is
+    // the only thing that asks; a missing policy would deny every tool call.
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, verify_pass });
+    defer h.deinit();
+    const gate_worker = try FakeGate.start(testing.allocator, &h.actor, &h.registry, &.{"{\"approved\":true}"});
+    defer gate_worker.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var tr = try runTraced(h, ",\"objective\":\"seed: gizmo\",\"gate_function\":\"test::gate::request\"," ++
+        "\"policy_function\":\"zygos::policy::check\",\"approval_function\":\"zygos::approvals::request\"," ++
+        "\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"echo hi\"},{\"id\":\"verifier\"}]");
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try testing.expectEqual(@as(usize, 1), gate_worker.calls);
+    try testing.expect(std.mem.indexOf(u8, tr.trace, "approval_asked") == null);
+    try testing.expect(std.mem.indexOf(u8, tr.trace, "policy_verdict") == null);
+}
+
+test "a step entry with a misspelled key refuses the start before anything runs" {
+    var h = try Harness.init(testing.allocator, &.{});
+    defer h.deinit();
+    const req = try h.startReq(testing.allocator, seed_and_gate ++
+        ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"comand\":\"zig build test\"}]");
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"refused\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "steps[1]: unknown key \\\"comand\\\"") != null);
+    try testing.expectError(error.NotFound, h.store().load(testing.allocator));
+    try testing.expectEqual(@as(usize, 0), h.provider.callCount());
+}
+
+test "resume refuses when a check's command changed, and resumes when it did not" {
+    var h = try Harness.init(testing.allocator, &.{verify_pass});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    const command_sha = pipeline.sha256Hex("echo one");
+    const pinned = [_]pipeline.Step{
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command_sha256 = &command_sha },
+        .{ .id = "verifier", .kind = .verifier, .system = null, .definition_sha256 = null, .tools = false },
+    };
+    var tasks = [_]Task{.{ .desc = "build the gizmo", .done = true }};
+    const seeded: Mission = .{
+        .mission_id = "m-1",
+        .state = .running,
+        .pipeline = &pinned,
+        .step_index = 1,
+        .objective = "Ship the gizmo",
+        .acceptance = "the gizmo ships",
+        .tasks = &tasks,
+        .task_index = 1,
+        .role_turns_used = 1,
+    };
+    try h.store().save(testing.allocator, &seeded);
+    try h.store().writeArtifact(testing.allocator, "MISSION.md", "# Mission\n\nShip the gizmo\n");
+    try h.store().writeArtifact(testing.allocator, "PLAN.md", "# Plan\n\n- [x] build\n");
+    const before = try h.store().readArtifact(testing.allocator, "mission.json");
+    defer testing.allocator.free(before);
+
+    const resume_gate = ",\"resume\":true,\"gate_function\":\"zygos::approvals::request\"";
+    const changed = [_][]const u8{
+        resume_gate ++ ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"echo two\"},{\"id\":\"verifier\"}]",
+        // The command dropped: a plain custom step is not the pinned check.
+        resume_gate ++ ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"system\":\"x\"},{\"id\":\"verifier\"}]",
+        // The check removed.
+        resume_gate ++ ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"verifier\"}]",
+    };
+    for (changed) |extra| {
+        const req = try h.startReq(testing.allocator, extra);
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try expectRefusedChanged(res.ok);
+    }
+    try testing.expectEqual(@as(usize, 0), h.provider.callCount());
+    const after = try h.store().readArtifact(testing.allocator, "mission.json");
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+
+    // The same command (and a different time limit) resumes at the check.
+    const same = try h.startReq(testing.allocator, resume_gate ++
+        ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"check\",\"command\":\"echo one\",\"timeout_ms\":5000},{\"id\":\"verifier\"}]");
+    defer testing.allocator.free(same);
+    const res = try h.caller.call("zygos::missions::start", same);
+    defer res.deinit(testing.allocator);
+    try expectTerminal(res.ok, "done", "completed");
+    try testing.expectEqual(@as(usize, 1), h.provider.callCount()); // the verifier only
+}
+
+test "a check with no executor before it cannot send work back, so it never lets a failing check reach the gate" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    // The worker applies the same boot refusal as the CLI.
+    const req = try h.startReq(testing.allocator, seed_and_gate ++
+        ",\"steps\":[{\"id\":\"check\",\"command\":\"exit 1\"},{\"id\":\"executor\"}]");
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "steps[0]: command before any executor") != null);
+    try testing.expectEqual(@as(usize, 0), h.provider.callCount());
+}
+
+test "a persisted pipeline whose check has no executor before it fails closed instead of reworking forward" {
+    // Defence in depth: a hand-edited state file (the validator would refuse
+    // this list) must still end failed, never done.
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    const steps = [_]pipeline.Step{
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command = "exit 1" },
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+    };
+    var m: Mission = .{ .mission_id = "m-1", .objective = "ship", .pipeline = &steps };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg: RunConfig = .{
+        .mission_id = "m-1",
+        .store = h.store(),
+        .strategy = undefined,
+        .context_budget = .{ .max_tokens = 1000 },
+        .substrate = undefined,
+        .provider_function = null,
+        .router_function = null,
+        .gate_function = null,
+        .policy_function = null,
+        .approval_function = null,
+        .budget_scope = null,
+        .continuity_function = null,
+        .continuity_project = null,
+        .tools_json = null,
+        .max_role_turns = 16,
+        .fail_threshold = 3,
+        .gate_threshold = 3,
+        .role_max_steps = 8,
+        .trace_path = null,
+    };
+    try stepCheck(h.orch, arena, cfg, &m, steps[0]);
+    try testing.expectEqual(State.failed, m.state);
+    try testing.expectEqual(StopReason.escalated, m.stop);
+    try testing.expect(std.mem.indexOf(u8, m.detail, "no executor") != null);
+}
+
+test "an operator steer taken at a check's boundary rides the next role turn" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, verify_pass });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    h.provider.park_at = 0; // park the executor turn
+    const ctl_worker = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "test-control");
+    defer ctl_worker.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const req = try h.startReq(testing.allocator, try checkSteps(arena_state.allocator(), "true # all", ""));
+    defer testing.allocator.free(req);
+    var ctx: StartCtx = .{ .h = h, .req = req };
+    const t = try std.Thread.spawn(.{}, StartCtx.run, .{&ctx});
+
+    h.provider.entered.wait();
+    const sres = try ctl_worker.call("zygos::missions::steer", "{\"mission_id\":\"m-1\",\"text\":\"mind the docs\"}");
+    defer sres.deinit(testing.allocator);
+    h.provider.release.set();
+    t.join();
+    defer ctx.res.deinit(testing.allocator);
+    // `true # all` passes (the comment cannot eat the closing paren) ...
+    try expectTerminal(ctx.res.ok, "done", "completed");
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    // ... and the verifier, the next role turn after the check, carries the steer.
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[1], "mind the docs") != null);
 }
 
 test "compressionSection text: recalled bytes are printed and counted against the reduction" {
