@@ -1024,8 +1024,15 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 m.stop = .escalated;
                 m.detail = try std.fmt.allocPrint(
                     arena,
-                    "executor step budget exhausted {d} times on task {d}",
-                    .{ m.exec_fail_count, m.task_index + 1 },
+                    "{s} {d} times on task {d}",
+                    .{
+                        switch (why) {
+                            .steps => "executor step budget exhausted",
+                            .repeat => "executor repeated the same tool call until stopped",
+                        },
+                        m.exec_fail_count,
+                        m.task_index + 1,
+                    },
                 );
                 m.state = try Fsm.apply(m.state, .escalate);
             } else {
@@ -1985,6 +1992,27 @@ test "executor exhausting its step budget fail_threshold times escalates to fail
     try testing.expect(std.mem.indexOf(u8, p.value.object.get("detail").?.string, "step budget") != null);
     // 2 setup turns + exactly fail_threshold executor attempts.
     try testing.expectEqual(@as(i64, 4), p.value.object.get("role_turns").?.integer);
+}
+
+test "executor stopped as a repeat fail_threshold times escalates with a repeat detail, not a step budget one" {
+    var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_toolspin });
+    defer h.deinit();
+
+    const req = try h.startReq(
+        testing.allocator,
+        seed_and_gate ++ ",\"role_max_steps\":20,\"fail_threshold\":2",
+    );
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try expectTerminal(res.ok, "failed", "escalated");
+
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+    defer p.deinit();
+    const detail = p.value.object.get("detail").?.string;
+    try testing.expect(std.mem.indexOf(u8, detail, "repeated the same tool call") != null);
+    try testing.expect(std.mem.indexOf(u8, detail, "step budget") == null);
 }
 
 test "non-executor role hitting max_steps still fails the mission (no retry loop)" {

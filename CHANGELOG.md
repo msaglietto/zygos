@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.1] - 2026-12-03
+
+### Fixed
+
+- A mission that escalates because the executor kept repeating the same tool call (the turn was stopped as a repeat each time) now says so in its `detail`, `executor repeated the same tool call until stopped N times on task M`, instead of `executor step budget exhausted N times on task M`. Plain step exhaustion keeps the old text.
+
 ## [8.1.0] - 2026-12-03
 
 ### Added
