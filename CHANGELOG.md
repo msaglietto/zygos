@@ -10,8 +10,8 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Fixed
 
-- Secret redaction in transcripts and the AG-UI output now catches more. A secret-named key spelled with `\uXXXX` escapes (`"token"`), a line break between a key, its colon and its value, and a value whose quotes are escaped more than once (JSON inside JSON inside JSON, as in tool output made of several JSON documents) used to keep the value in clear text. They are now replaced with `[REDACTED]`. More text is redacted than before.
-- A transcript file is no longer written through a symlink, and no longer opened if it is a FIFO or other non-regular file (before, a FIFO at the path hung the turn). In those cases the transcript is silently not written, like any other unwritable path. A transcript file that already existed with a wider mode than 0600 is set back to 0600 before it is appended to.
+- Secret redaction in transcripts and the AG-UI output now catches a quoted JSON pair whose key is spelled with `\uXXXX` escapes (`"token"` for `"token"`), or whose key, colon and value are split by line breaks (also as the `\n` escape inside a serialized payload). Their values used to stay in clear text and are now replaced with `[REDACTED]`. Only quoted JSON keys get the new rules; every other input, YAML, env lines and prose included, is redacted exactly as before, and nothing that was redacted before is left in clear.
+- A transcript file is no longer written through a symlink, and a FIFO or other non-regular file at the path gets no writes (before, a FIFO there hung the turn). In those cases the transcript is silently not written, like any other unwritable path. Reading a transcript refuses a symlink or non-regular file too. A transcript file that already existed with a wider mode than 0600 is set back to 0600 before it is appended to.
 
 ## [8.1.2] - 2026-12-03
 
