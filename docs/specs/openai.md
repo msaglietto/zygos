@@ -35,8 +35,9 @@ terminal message **in the provider-neutral shape the turn driver consumes**
   a `choices[0]` that is not an object, or a `tool_calls` item that is not an
   object, has no `index`, or has `index` over 63 ⇒ `MalformedEvent`, assembler
   stays usable and the pump fails the call (docs/specs/sse.md, "Broken
-  events"); a `tool_calls`, `function` or `function.arguments` that is present
-  and of the wrong type is `MalformedEvent` too (explicit `null` is absent);
+  events"); a `choices`, `delta`, `tool_calls`, `id`, `function`, `function.name`
+  or `function.arguments` that is present and of the wrong type is
+  `MalformedEvent` too (explicit `null` is absent);
   an `{"error":{...}}` body ⇒ `ApiError`, but `"error": null` (sent on normal
   chunks by some routers) is not an error; never crash on input bytes.
 - **Duplicate keys in accumulated tool arguments are canonicalized

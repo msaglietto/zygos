@@ -107,10 +107,16 @@ pub const Assembler = struct {
         };
         if (objField(obj, "usage")) |u| core.captureUsage(&self.usage, u);
 
+        // Missing or null `choices` is absent; a present one of another type
+        // is a damaged chunk, like every field below.
         const choices = obj.get("choices") orelse return null;
-        if (choices != .array or choices.array.items.len == 0) return null;
+        if (choices == .null) return null;
+        if (choices != .array) return error.MalformedEvent;
+        if (choices.array.items.len == 0) return null;
         const choice = choices.array.items[0];
         if (choice != .object) return error.MalformedEvent;
+        // Checked before the finish reason, so a refused chunk changes nothing.
+        if (choice.object.get("delta")) |dv| if (dv != .null and dv != .object) return error.MalformedEvent;
 
         if (strField(choice.object, "finish_reason")) |fr| self.stop_reason = parseFinish(fr);
 
@@ -131,18 +137,20 @@ pub const Assembler = struct {
                 if (index > 63) return error.MalformedEvent;
                 while (self.tools.items.len <= index) try self.tools.append(self.gpa, .{});
                 const acc = &self.tools.items[@intCast(index)];
-                if (strField(tc, "id")) |cid| {
+                if (tc.get("id")) |iv| if (iv != .null) {
+                    if (iv != .string) return error.MalformedEvent;
                     acc.id.clearRetainingCapacity();
-                    try acc.id.appendSlice(self.gpa, cid);
-                }
+                    try acc.id.appendSlice(self.gpa, iv.string);
+                };
                 if (tc.get("function")) |fv| if (fv != .null) {
                     if (fv != .object) return error.MalformedEvent;
                     const f = fv.object;
-                    if (strField(f, "name")) |n| {
+                    if (f.get("name")) |nv| if (nv != .null) {
+                        if (nv != .string) return error.MalformedEvent;
                         acc.name.clearRetainingCapacity();
-                        try acc.name.appendSlice(self.gpa, n);
-                        self.tapEmit(.tool_name, n);
-                    }
+                        try acc.name.appendSlice(self.gpa, nv.string);
+                        self.tapEmit(.tool_name, nv.string);
+                    };
                     // Accumulate, never parse: arguments arrive as JSON-text
                     // fragments (same rule as anthropic's partial_json).
                     if (f.get("arguments")) |av| if (av != .null) {
@@ -717,6 +725,48 @@ test "a tool-call field of the wrong type is MalformedEvent, never silently drop
     _ = try a.onEvent(
         \\{"choices":[{"index":0,"delta":{"tool_calls":null,"content":null}}]}
     );
+}
+
+test "wrong-typed choices, delta, tool-call id and function name are MalformedEvent" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":{"index":0,"delta":{"content":"x"}}}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":"oops","finish_reason":"stop"}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":7}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":7}}]}}]}
+    ));
+    // The refused chunk never reached the stop reason.
+    try testing.expectEqual(StopReason.unknown, a.stop_reason);
+}
+
+test "null or missing choices, delta, id and name stay accepted" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{
+        \\{"choices":null}
+        ,
+        \\{"choices":[]}
+        ,
+        \\{"id":"x"}
+        ,
+        \\{"choices":[{"index":0,"delta":null}]}
+        ,
+        \\{"choices":[{"index":0}]}
+        ,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"name":null}}]}}]}
+        ,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]}
+        ,
+    }) |payload| {
+        try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(payload));
+    }
 }
 
 test "an error field of null is not an error" {
