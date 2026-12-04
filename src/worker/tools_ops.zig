@@ -647,7 +647,32 @@ const Captured = struct {
     /// The deadline passed. `output` is then whatever was read before it and
     /// `exit_code` means nothing.
     timed_out: bool = false,
+    /// The child's stderr, truncated at `stderr_cap`, when it was captured
+    /// apart (`CaptureOpts.split_stderr`); empty otherwise. Owned.
+    errors: []u8 = &.{},
+
+    fn deinit(self: Captured, gpa: std.mem.Allocator) void {
+        gpa.free(self.output);
+        gpa.free(self.errors);
+    }
 };
+
+/// Most of a child's stderr kept when it is captured apart.
+const stderr_cap: usize = 64 * 1024;
+
+const CaptureOpts = struct {
+    timeout_ms: u32,
+    /// Limit the child's address space to this many bytes before exec (0: no
+    /// limit). Best effort; see `limitMemory`.
+    memory_cap: u64 = 0,
+    /// Give stderr its own pipe, returned in `Captured.errors`, instead of
+    /// folding it into stdout. `grep` needs this to tell its diagnostics from
+    /// match records; `bash` keeps the merged stream.
+    split_stderr: bool = false,
+};
+
+/// Test support: the `memory_cap` of the last run. Proves a caller passes one.
+var last_memory_cap: std.atomic.Value(u64) = .init(0);
 
 /// The one fork/exec/collect path: `exe` with `argv` (no shell unless the
 /// caller names one), stderr folded into stdout, the `keepEnvName` environment,
@@ -662,31 +687,31 @@ fn runCapture(
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
 ) OpsError!Captured {
-    const res = try runCaptureReport(gpa, exe, argv, cwd, timeout_ms, 0);
+    const res = try runCaptureReport(gpa, exe, argv, cwd, .{ .timeout_ms = timeout_ms });
     if (res.timed_out) {
-        gpa.free(res.output);
+        res.deinit(gpa);
         return error.ExecFailed;
     }
     return res;
 }
 
-/// `runCapture`, except that a passed deadline is a result, not an error: it
-/// returns with `timed_out` set and the output read so far. `ExecFailed` is a
-/// pipe, fork, poll or read failure. A `memory_cap` other than 0 limits the
-/// child's address space to that many bytes (Linux only; see `limitMemory`).
+/// `runCapture` with options, except that a passed deadline is a result, not
+/// an error: it returns with `timed_out` set and what was read so far.
+/// `ExecFailed` is a pipe, fork, poll or read failure.
 fn runCaptureReport(
     gpa: std.mem.Allocator,
     exe: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
     cwd: ?[*:0]const u8,
-    timeout_ms: u32,
-    memory_cap: u64,
+    opts: CaptureOpts,
 ) OpsError!Captured {
+    if (builtin.is_test) last_memory_cap.store(opts.memory_cap, .release);
     const envp = try scrubbedEnv(gpa);
     defer gpa.free(envp);
+    const split = opts.split_stderr;
 
-    // The pipe is close-on-exec and is created and forked under the
-    // process-wide fork lock, so no concurrent fork can hand its write end to
+    // The pipes are close-on-exec and are created and forked under the
+    // process-wide fork lock, so no concurrent fork can hand a write end to
     // another command's shell (see fork_guard).
     fork_guard.lock.lock();
     var fds: [2]c.fd_t = undefined;
@@ -694,12 +719,42 @@ fn runCaptureReport(
         fork_guard.lock.unlock();
         return error.ExecFailed;
     };
+    // The stderr pipe, when apart. Both ends are moved to 3 or above, so the
+    // child's dup2 onto 1 and 2 cannot land on them.
+    var efds: [2]c.fd_t = .{ -1, -1 };
+    if (split) {
+        var raw: [2]c.fd_t = undefined;
+        fork_guard.cloexecPipe(&raw) catch {
+            fork_guard.lock.unlock();
+            _ = close(fds[0]);
+            _ = close(fds[1]);
+            return error.ExecFailed;
+        };
+        for (raw, 0..) |fd, i| {
+            efds[i] = if (fd >= 3) fd else blk: {
+                const moved = c.fcntl(fd, c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+                _ = close(fd);
+                break :blk moved;
+            };
+        }
+        if (efds[0] < 0 or efds[1] < 0) {
+            fork_guard.lock.unlock();
+            for ([_]c.fd_t{ fds[0], fds[1], efds[0], efds[1] }) |fd| if (fd >= 0) {
+                _ = close(fd);
+            };
+            return error.ExecFailed;
+        }
+    }
     // Opened before fork: open() is not on the child's async-signal-safe path.
     const devnull = c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (devnull < 0) {
         fork_guard.lock.unlock();
         _ = close(fds[0]);
         _ = close(fds[1]);
+        if (split) {
+            _ = close(efds[0]);
+            _ = close(efds[1]);
+        }
         return error.ExecFailed;
     }
     const pid = fork();
@@ -707,6 +762,10 @@ fn runCaptureReport(
         fork_guard.lock.unlock();
         _ = close(fds[0]);
         _ = close(fds[1]);
+        if (split) {
+            _ = close(efds[0]);
+            _ = close(efds[1]);
+        }
         _ = close(devnull);
         return error.ExecFailed;
     }
@@ -719,15 +778,16 @@ fn runCaptureReport(
         // Read end first: with fd 0 closed at startup pipe() can hand out
         // fds[0] == 0, and closing it after the dup2 would close /dev/null.
         _ = close(fds[0]);
+        if (split) _ = close(efds[0]);
         // Fail closed: never exec with the inherited stdin or a broken stdout.
         // No close(fds[1]) afterwards: it is close-on-exec and goes away at
         // execve, and when it landed on fd 1 or 2 moveFd cleared that flag,
         // so closing it would close the stream just installed.
         if (!fork_guard.moveFd(devnull, 0)) _exit(127);
         if (!fork_guard.moveFd(fds[1], 1)) _exit(127);
-        if (!fork_guard.moveFd(fds[1], 2)) _exit(127);
+        if (!fork_guard.moveFd(if (split) efds[1] else fds[1], 2)) _exit(127);
         if (cwd) |dir| if (chdir(dir) != 0) _exit(127);
-        limitMemory(memory_cap);
+        limitMemory(opts.memory_cap);
         _ = execve(exe, argv, @ptrCast(envp.ptr));
         _exit(127);
     }
@@ -736,6 +796,10 @@ fn runCaptureReport(
     _ = close(fds[1]);
     _ = close(devnull);
     defer _ = close(fds[0]);
+    if (split) _ = close(efds[1]);
+    defer if (split) {
+        _ = close(efds[0]);
+    };
     // Every return, including allocation/read failure, kills descendants
     // holding the pipe and reaps the shell before the handler exits.
     var reaped = false;
@@ -749,28 +813,55 @@ fn runCaptureReport(
             while (waitpid(pid, &ignored, 0) < 0 and c._errno().* == @intFromEnum(c.E.INTR)) {}
         }
     }
-    const deadline = clock.monotonicMs() + timeout_ms;
+    const deadline = clock.monotonicMs() + opts.timeout_ms;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    var errs: std.ArrayList(u8) = .empty;
+    errdefer errs.deinit(gpa);
     var chunk: [16 * 1024]u8 = undefined;
-    while (true) {
+    // Read until stdout (and stderr, when apart) reaches EOF. Both are polled
+    // together under the one deadline, so a child that fills either pipe never
+    // blocks on the other.
+    var out_open = true;
+    var err_open = split;
+    while (out_open or err_open) {
         const left = deadline - clock.monotonicMs();
-        if (left <= 0) return timedOutCapture(gpa, &out);
-        var poll_fds = [_]c.pollfd{.{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 }};
-        const ready = c.poll(&poll_fds, 1, @intCast(@min(left, std.math.maxInt(c_int))));
-        if (ready < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
-        if (ready == 0) return timedOutCapture(gpa, &out);
-        if (ready < 0) return error.ExecFailed;
-        const n = read(fds[0], &chunk, chunk.len);
-        if (n < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
-        if (n < 0) return error.ExecFailed;
-        if (n == 0) break;
-        if (out.items.len < output_cap) {
-            const take = @min(@as(usize, @intCast(n)), output_cap - out.items.len);
-            out.appendSlice(gpa, chunk[0..take]) catch return error.OutOfMemory;
+        if (left <= 0) return timedOutCapture(gpa, &out, &errs);
+        var poll_fds: [2]c.pollfd = undefined;
+        var which: [2]u8 = undefined; // 0: stdout, 1: stderr
+        var count: usize = 0;
+        if (out_open) {
+            poll_fds[count] = .{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 };
+            which[count] = 0;
+            count += 1;
         }
-        // Past the cap we keep draining so the child never blocks on a full pipe.
+        if (err_open) {
+            poll_fds[count] = .{ .fd = efds[0], .events = c.POLL.IN, .revents = 0 };
+            which[count] = 1;
+            count += 1;
+        }
+        const ready = c.poll(&poll_fds, @intCast(count), @intCast(@min(left, std.math.maxInt(c_int))));
+        if (ready < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
+        if (ready == 0) return timedOutCapture(gpa, &out, &errs);
+        if (ready < 0) return error.ExecFailed;
+        for (poll_fds[0..count], which[0..count]) |pfd, w| {
+            if (pfd.revents == 0) continue;
+            const n = read(pfd.fd, &chunk, chunk.len);
+            if (n < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
+            if (n < 0) return error.ExecFailed;
+            if (n == 0) {
+                if (w == 0) out_open = false else err_open = false;
+                continue;
+            }
+            const dest = if (w == 0) &out else &errs;
+            const cap = if (w == 0) output_cap else stderr_cap;
+            if (dest.items.len < cap) {
+                const take = @min(@as(usize, @intCast(n)), cap - dest.items.len);
+                dest.appendSlice(gpa, chunk[0..take]) catch return error.OutOfMemory;
+            }
+            // Past the cap we keep draining so the child never blocks on a full pipe.
+        }
     }
     var status: c_int = 0;
     while (true) {
@@ -780,7 +871,7 @@ fn runCaptureReport(
             break;
         }
         if (got < 0 and c._errno().* != @intFromEnum(c.E.INTR)) return error.ExecFailed;
-        if (clock.monotonicMs() >= deadline) return timedOutCapture(gpa, &out);
+        if (clock.monotonicMs() >= deadline) return timedOutCapture(gpa, &out, &errs);
         var no_fds: [0]c.pollfd = .{};
         _ = c.poll(&no_fds, 0, 5);
     }
@@ -792,26 +883,36 @@ fn runCaptureReport(
     return .{
         .exit_code = exit_code,
         .output = out.toOwnedSlice(gpa) catch return error.OutOfMemory,
+        .errors = errs.toOwnedSlice(gpa) catch return error.OutOfMemory,
     };
 }
 
 /// In the forked child, before exec: cap its address space (`RLIMIT_AS`) at
-/// `bytes`, soft and hard, so a runaway allocation fails in the child (grep
-/// prints `memory exhausted`) and not in the host. Only Linux enforces it.
-/// macOS does not honour `RLIMIT_AS` reliably, so there this does nothing, as
-/// when `bytes` is 0. Best effort: a failed `setrlimit` is ignored. Async-signal-safe.
+/// `bytes` so a runaway allocation fails in the child (grep prints `memory
+/// exhausted`) and not in the host. Never raises a limit the process already
+/// has: the soft limit becomes the lower of `bytes` and the current soft
+/// limit, the hard limit the lower of `bytes` and the current hard limit.
+/// Best effort, and Linux only: macOS does not honour `RLIMIT_AS` reliably, so
+/// there this does nothing, as when `bytes` is 0 or a call fails.
+/// `getrlimit` and `setrlimit` are plain syscalls, safe between fork and exec.
 fn limitMemory(bytes: u64) void {
     if (comptime builtin.os.tag != .linux) return;
     if (bytes == 0) return;
-    const lim: c.rlimit = .{ .cur = @intCast(bytes), .max = @intCast(bytes) };
+    var cur: c.rlimit = undefined;
+    if (c.getrlimit(.AS, &cur) != 0) return;
+    const want: c.rlim_t = @intCast(@min(bytes, std.math.maxInt(c.rlim_t)));
+    const lim: c.rlimit = .{ .cur = @min(cur.cur, want), .max = @min(cur.max, want) };
     _ = c.setrlimit(.AS, &lim);
 }
 
 /// The result of a run whose deadline passed: what was read so far. Owned.
-fn timedOutCapture(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) OpsError!Captured {
+fn timedOutCapture(gpa: std.mem.Allocator, out: *std.ArrayList(u8), errs: *std.ArrayList(u8)) OpsError!Captured {
+    const output = out.toOwnedSlice(gpa) catch return error.OutOfMemory;
+    errdefer gpa.free(output);
     return .{
         .exit_code = -1,
-        .output = out.toOwnedSlice(gpa) catch return error.OutOfMemory,
+        .output = output,
+        .errors = errs.toOwnedSlice(gpa) catch return error.OutOfMemory,
         .timed_out = true,
     };
 }
@@ -1273,11 +1374,13 @@ pub const GrepShape = struct {
     }
 };
 
-/// Shape the folded stdout+stderr of a grep run whose paths start with the
-/// absolute `root`. Every match line begins with an absolute path, so a line
-/// beginning `grep: ` is a diagnostic. `capped` says the child's output itself
-/// hit `output_cap`, so the count of omitted lines is a lower bound.
-pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capped: bool) OpsError!GrepShape {
+/// Shape a grep run whose paths start with the absolute `root`: `raw` is its
+/// stdout, strict `--null` records (`PATH\0LINE:TEXT\n`), and `errors` its
+/// stderr, where each `grep: ` line starts a diagnostic. `capped` says the
+/// child's output itself hit `output_cap`, so the count of omitted lines is a
+/// lower bound. `incomplete` says the run was cut short (a timeout, the cap, a
+/// kill), so a last record with no closing newline is dropped.
+pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, errors: []const u8, root: []const u8, capped: bool, incomplete: bool) OpsError!GrepShape {
     const root_slash = std.fmt.allocPrint(gpa, "{s}/", .{root}) catch return error.OutOfMemory;
     defer gpa.free(root_slash);
     var matches: std.ArrayList(u8) = .empty;
@@ -1287,59 +1390,54 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capp
     var shown: usize = 0;
     var omitted: usize = 0;
     var full = false;
-    // grep runs with `--null`: a match line is `PATH\0LINE:TEXT`, so a path
-    // that holds a newline (it spans several output lines, the last one with
-    // the NUL) can be told from a path and a text line. The newline is shown
-    // as `\n`, as in `glob`. Output with no NUL has no match line.
-    const nul_mode = std.mem.indexOfScalar(u8, raw, 0) != null;
-    var name: std.ArrayList(u8) = .empty; // the pieces of such a path so far
-    defer name.deinit(gpa);
-    var in_name = false;
-    var rec: std.ArrayList(u8) = .empty; // the joined `PATH:LINE:TEXT`
-    defer rec.deinit(gpa);
-    var after_diag = false;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |raw_line| {
-        var line = raw_line;
-        if (nul_mode) {
-            if (std.mem.indexOfScalar(u8, raw_line, 0)) |z| {
-                rec.clearRetainingCapacity();
-                if (in_name) {
-                    rec.appendSlice(gpa, name.items) catch return error.OutOfMemory;
-                    rec.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
-                    name.clearRetainingCapacity();
-                    in_name = false;
-                }
-                rec.appendSlice(gpa, raw_line[0..z]) catch return error.OutOfMemory;
-                rec.append(gpa, ':') catch return error.OutOfMemory;
-                rec.appendSlice(gpa, raw_line[z + 1 ..]) catch return error.OutOfMemory;
-                line = rec.items;
-                after_diag = false;
-            } else if (in_name) {
-                name.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
-                name.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
-                continue;
-            } else if (after_diag and !std.mem.startsWith(u8, raw_line, "grep: ")) {
-                // The rest of a diagnostic that names a path with a newline.
-                if (raw_line.len == 0) continue;
-                diag.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
-                diag.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
-                continue;
-            } else if (std.mem.startsWith(u8, raw_line, root_slash)) {
-                name.clearRetainingCapacity();
-                name.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
-                in_name = true;
-                continue;
+    // Diagnostics come from stderr alone. A record starts at a `grep: ` line;
+    // any other line continues it, because a file name may hold newlines.
+    {
+        var record: std.ArrayList(u8) = .empty; // the raw record, real newlines
+        defer record.deinit(gpa);
+        var have = false;
+        var stripped: std.ArrayList(u8) = .empty;
+        defer stripped.deinit(gpa);
+        const body = if (errors.len > 0 and errors[errors.len - 1] == '\n') errors[0 .. errors.len - 1] else errors;
+        var pieces = std.mem.splitScalar(u8, body, '\n');
+        while (true) {
+            const piece = pieces.next();
+            const starts = if (piece) |p| std.mem.startsWith(u8, p, "grep: ") else true;
+            if (starts and have) {
+                stripped.clearRetainingCapacity();
+                try appendWithoutRoot(gpa, &stripped, record.items, root, root_slash);
+                if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
+                try appendNameEscaped(gpa, &diag, stripped.items);
+                record.clearRetainingCapacity();
+                have = false;
             }
+            const p = piece orelse break;
+            if (body.len == 0) break;
+            if (have) record.append(gpa, '\n') catch return error.OutOfMemory;
+            record.appendSlice(gpa, p) catch return error.OutOfMemory;
+            have = true;
         }
-        if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "grep: ")) {
-            if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
-            try appendWithoutRoot(gpa, &diag, line, root, root_slash);
-            after_diag = true;
-            continue;
-        }
-        const rel = if (std.mem.startsWith(u8, line, root_slash)) line[root_slash.len..] else line;
+    }
+    // stdout is strict `--null` framing: every record is `PATH\0LINE:TEXT\n`
+    // and PATH may hold newlines. A trailing record with no NUL, or (when the
+    // run was cut short) no closing newline, is unfinished and never shown.
+    var rel_line: std.ArrayList(u8) = .empty;
+    defer rel_line.deinit(gpa);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const z = std.mem.indexOfScalarPos(u8, raw, pos, 0) orelse break;
+        const nl = std.mem.indexOfScalarPos(u8, raw, z + 1, '\n');
+        if (nl == null and incomplete) break;
+        const end = nl orelse raw.len;
+        const path = raw[pos..z];
+        const text = raw[z + 1 .. end];
+        pos = end + 1;
+        const rel_path = if (std.mem.startsWith(u8, path, root_slash)) path[root_slash.len..] else path;
+        rel_line.clearRetainingCapacity();
+        try appendNameEscaped(gpa, &rel_line, rel_path);
+        rel_line.append(gpa, ':') catch return error.OutOfMemory;
+        rel_line.appendSlice(gpa, text) catch return error.OutOfMemory;
+        const rel = rel_line.items;
         const kept = utf8Prefix(rel, grep_line_cap);
         const cut_note = " [... line cut ...]";
         const need = kept.len + (if (kept.len < rel.len) cut_note.len else 0) + 1;
@@ -1415,7 +1513,7 @@ fn grepBinary() ?[*:0]const u8 {
 }
 
 /// Search file contents with the system grep, no shell. The argv is fixed:
-/// `grep -rnIEH [-i] --null -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
+/// `grep -rnIEH [-i] --null --line-buffered -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
 /// (docs/specs/file-tools.md). `path` is held to the same containment as
 /// `read_file`; the reply's paths are workspace-relative.
 pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!TextOutcome {
@@ -1454,7 +1552,7 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer argv.deinit(gpa);
     // `-D skip`: a FIFO, socket or device met while walking is not opened (BSD
     // grep's default would read it and block); GNU and BSD grep both take it.
-    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "--null", "-D", "skip" };
+    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "--null", "--line-buffered", "-D", "skip" };
     for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
     if (include) |i| {
         const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
@@ -1487,19 +1585,32 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer gpa.free(root_z);
 
     const limit = @min(ws.shell_timeout_ms, grep_timeout_ms);
-    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit, grep_memory_cap_bytes) catch |err| switch (err) {
+    const ran = grepRun(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit) catch |err| switch (err) {
         error.ExecFailed => return rejectText(gpa, "grep could not run (its process or output pipe failed).", .{}),
         else => return err,
     };
-    defer gpa.free(ran.output);
+    defer ran.deinit(gpa);
     return grepReply(gpa, ran, args.pattern, shown, root, limit);
+}
+
+/// Spawn grep (or a stand-in in tests) the way the tool always does: stderr
+/// apart from stdout, the address-space cap, the tool's deadline.
+fn grepRun(gpa: std.mem.Allocator, exe: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, cwd: [*:0]const u8, limit: u32) OpsError!Captured {
+    return runCaptureReport(gpa, exe, argv, cwd, .{
+        .timeout_ms = limit,
+        .memory_cap = grep_memory_cap_bytes,
+        .split_stderr = true,
+    });
 }
 
 /// The tool reply for a finished (or timed out) grep run. A timeout keeps the
 /// matches read before it, with a note that the list may be incomplete; with no
 /// match it is the timeout error.
 fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: []const u8, root: []const u8, limit: u32) OpsError!TextOutcome {
-    const shape = try shapeGrep(gpa, ran.output, root, ran.output.len >= output_cap);
+    const capped = ran.output.len >= output_cap;
+    // A cut-short run (deadline, size cap, killed by a signal) may end mid-record.
+    const incomplete = ran.timed_out or capped or ran.exit_code > 128;
+    const shape = try shapeGrep(gpa, ran.output, ran.errors, root, capped, incomplete);
     defer shape.deinit(gpa);
     if (ran.timed_out) {
         if (shape.matches.len == 0) {
@@ -1508,9 +1619,17 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
             return rejectText(gpa, "grep timed out after {d} ms; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit});
         }
         const sep: []const u8 = if (shape.matches[shape.matches.len - 1] != '\n') "\n" else "";
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(gpa);
+        text.print(gpa, "{s}{s}", .{ shape.matches, sep }) catch return error.OutOfMemory;
+        // What grep reported goes first, so the timeout note stays last.
+        if (shape.diagnostics.len > 0)
+            text.print(gpa, "[... grep reported errors: {s} ...]\n", .{shape.diagnostics}) catch return error.OutOfMemory;
         if (limit % 1000 == 0)
-            return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep timed out after {d} s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{ shape.matches, sep, limit / 1000 }) catch return error.OutOfMemory };
-        return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep timed out after {d} ms; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{ shape.matches, sep, limit }) catch return error.OutOfMemory };
+            text.print(gpa, "[... grep timed out after {d} s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{limit / 1000}) catch return error.OutOfMemory
+        else
+            text.print(gpa, "[... grep timed out after {d} ms; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{limit}) catch return error.OutOfMemory;
+        return .{ .text = text.toOwnedSlice(gpa) catch return error.OutOfMemory };
     }
     if (ran.exit_code == 0 or ran.exit_code == 1) {
         if (shape.matches.len == 0)
@@ -1526,11 +1645,18 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
     return rejectText(gpa, "grep failed: {s}", .{shape.diagnostics});
 }
 
-/// Does grep's own error text say an allocation failed (its memory cap, or the
-/// machine's limit)?
+/// Does one of grep's diagnostics (one per line, newlines in names already
+/// escaped) say an allocation failed (its memory cap, or the machine's limit)?
+/// Only the message counts, the last `: `-separated part, so a file that is
+/// named like the message does not.
 fn isMemoryFailure(diagnostics: []const u8) bool {
-    return std.mem.indexOf(u8, diagnostics, "memory exhausted") != null or
-        std.mem.indexOf(u8, diagnostics, "Cannot allocate memory") != null;
+    const messages = [_][]const u8{ "memory exhausted", "out of memory", "cannot allocate memory" };
+    var lines = std.mem.splitScalar(u8, diagnostics, '\n');
+    while (lines.next()) |line| {
+        const msg = if (std.mem.lastIndexOf(u8, line, ": ")) |i| line[i + 2 ..] else line;
+        for (messages) |m| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, msg, " "), m)) return true;
+    }
+    return false;
 }
 
 // ===========================================================================
@@ -2841,7 +2967,7 @@ test "grep: a deadline that has passed is a timeout, and only then" {
     // runCapture itself: a slow command is killed at the deadline and says so.
     const slow = [_:null]?[*:0]const u8{ "sleep", "5" };
     const started = clock.monotonicMs();
-    const late = try runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200, 0);
+    const late = try runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, .{ .timeout_ms = 200 });
     defer testing.allocator.free(late.output);
     try testing.expect(late.timed_out);
     try testing.expectEqualStrings("", late.output);
@@ -2851,7 +2977,7 @@ test "grep: a deadline that has passed is a timeout, and only then" {
 
     // A command that cannot be started is a failure that is not a timeout.
     const none = [_:null]?[*:0]const u8{"nothing"};
-    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000, 0);
+    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, .{ .timeout_ms = 5000 });
     defer testing.allocator.free(done.output);
     try testing.expect(!done.timed_out);
     try testing.expectEqual(@as(i32, 127), done.exit_code);
@@ -2963,7 +3089,7 @@ test "grep: an include with a slash or a brace is refused" {
 }
 
 test "noMatchText: grep's own warning survives a no-match reply" {
-    const s = try shapeGrep(testing.allocator, "grep: warning: stray \\ before d\n", "/r", false);
+    const s = try shapeGrep(testing.allocator, "", "grep: warning: stray \\ before d\n", "/r", false, false);
     defer s.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), s.matches.len);
     const text = try noMatchText(testing.allocator, "\\d+", "src", s.diagnostics);
@@ -2985,19 +3111,19 @@ test "grep: a newline in the pattern or in include is refused" {
 }
 
 test "shapeGrep: output the child had to cut says so even when few lines are shown" {
-    const raw = "/r/m.js:1:" ++ "z" ** 400 ++ "\n/r/m.js:2:short\n";
-    const s = try shapeGrep(testing.allocator, raw, "/r", true);
+    const raw = "/r/m.js\x001:" ++ "z" ** 400 ++ "\n/r/m.js\x002:short\n";
+    const s = try shapeGrep(testing.allocator, raw, "", "/r", true, false);
     defer s.deinit(testing.allocator);
     try testing.expect(std.mem.indexOf(u8, s.matches, "m.js:2:short\n") != null);
     try testing.expect(std.mem.endsWith(u8, s.matches, "more matching lines may not be shown; narrow with path, include or a more specific pattern ...]"));
-    const plain = try shapeGrep(testing.allocator, raw, "/r", false);
+    const plain = try shapeGrep(testing.allocator, raw, "", "/r", false, false);
     defer plain.deinit(testing.allocator);
     try testing.expect(std.mem.endsWith(u8, plain.matches, "short\n"));
 }
 
 test "shapeGrep: the workspace root, with or without a slash, never reaches a diagnostic" {
     const raw = "grep: /r/src/c: Permission denied\ngrep: /r: Is a directory\ngrep: /rx/y: odd\n";
-    const s = try shapeGrep(testing.allocator, raw, "/r", false);
+    const s = try shapeGrep(testing.allocator, "", raw, "/r", false, false);
     defer s.deinit(testing.allocator);
     try testing.expectEqualStrings("grep: src/c: Permission denied\ngrep: .: Is a directory\ngrep: /rx/y: odd", s.diagnostics);
 }
@@ -3097,15 +3223,15 @@ fn expectGlobTextCapped(ws: Workspace, pattern: []const u8, cap: usize, want: []
 }
 
 test "shapeGrep: strips the root, cuts long lines, caps lines and bytes, splits diagnostics" {
-    const raw = "/r/src/a.zig:1:x\n/r/src/b.zig:2:y\ngrep: /r/src/c: Permission denied\n";
-    const s = try shapeGrep(testing.allocator, raw, "/r", false);
+    const raw = "/r/src/a.zig\x001:x\n/r/src/b.zig\x002:y\n";
+    const s = try shapeGrep(testing.allocator, raw, "grep: /r/src/c: Permission denied\n", "/r", false, false);
     defer s.deinit(testing.allocator);
     try testing.expectEqualStrings("src/a.zig:1:x\nsrc/b.zig:2:y\n", s.matches);
     try testing.expectEqualStrings("grep: src/c: Permission denied", s.diagnostics);
 
     // A line over grep_line_cap is cut on a character boundary.
-    const long = "/r/m.js:1:" ++ "\u{e9}" ** 400 ++ "\n";
-    const cut = try shapeGrep(testing.allocator, long, "/r", false);
+    const long = "/r/m.js\x001:" ++ "\u{e9}" ** 400 ++ "\n";
+    const cut = try shapeGrep(testing.allocator, long, "", "/r", false, false);
     defer cut.deinit(testing.allocator);
     try testing.expect(std.unicode.utf8ValidateSlice(cut.matches));
     try testing.expect(std.mem.endsWith(u8, cut.matches, " [... line cut ...]\n"));
@@ -3114,25 +3240,25 @@ test "shapeGrep: strips the root, cuts long lines, caps lines and bytes, splits 
     // More than grep_line_limit lines.
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(testing.allocator);
-    for (0..grep_line_limit + 50) |i| try many.print(testing.allocator, "/r/f.txt:{d}:hit\n", .{i + 1});
-    const lines = try shapeGrep(testing.allocator, many.items, "/r", false);
+    for (0..grep_line_limit + 50) |i| try many.print(testing.allocator, "/r/f.txt\x00{d}:hit\n", .{i + 1});
+    const lines = try shapeGrep(testing.allocator, many.items, "", "/r", false, false);
     defer lines.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, grep_line_limit + 1), std.mem.count(u8, lines.matches, "\n") + 1);
     try testing.expect(std.mem.endsWith(u8, lines.matches, "[... 50 more matching lines not shown; narrow with path, include or a more specific pattern ...]"));
-    const capped = try shapeGrep(testing.allocator, many.items, "/r", true);
+    const capped = try shapeGrep(testing.allocator, many.items, "", "/r", true, false);
     defer capped.deinit(testing.allocator);
     try testing.expect(std.mem.indexOf(u8, capped.matches, "[... 50 or more matching lines not shown") != null);
 
     // More than grep_byte_limit bytes, in lines under the line cap.
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(testing.allocator);
-    for (0..150) |i| try wide.print(testing.allocator, "/r/f.txt:{d}:{s}\n", .{ i + 1, "w" ** 400 });
-    const bytes = try shapeGrep(testing.allocator, wide.items, "/r", false);
+    for (0..150) |i| try wide.print(testing.allocator, "/r/f.txt\x00{d}:{s}\n", .{ i + 1, "w" ** 400 });
+    const bytes = try shapeGrep(testing.allocator, wide.items, "", "/r", false, false);
     defer bytes.deinit(testing.allocator);
     try testing.expect(bytes.matches.len < grep_byte_limit + 200);
     try testing.expect(std.mem.indexOf(u8, bytes.matches, " more matching lines not shown;") != null);
 
-    const empty = try shapeGrep(testing.allocator, "", "/r", false);
+    const empty = try shapeGrep(testing.allocator, "", "", "/r", false, false);
     defer empty.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), empty.matches.len);
 }
@@ -3150,30 +3276,57 @@ test "grep: a result past the line limit says how many lines were left out" {
     try testing.expect(std.mem.endsWith(u8, text, "[... 7 more matching lines not shown; narrow with path, include or a more specific pattern ...]"));
 }
 
+fn expectTextOutcome(out: TextOutcome, want: []const u8) !void {
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings(want, text);
+        },
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("rejected: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
 test "runCapture: a deadline keeps what the child printed before it" {
-    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo before; sleep 5" };
-    const started = clock.monotonicMs();
-    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 300, 0);
-    defer testing.allocator.free(got.output);
+    // The first write is long done by the deadline, and the sleep outlasts it
+    // by far, so the order does not depend on how fast the child starts.
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo before; echo err >&2; sleep 60" };
+    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, .{ .timeout_ms = 2000, .split_stderr = true });
+    defer got.deinit(testing.allocator);
     try testing.expect(got.timed_out);
     try testing.expectEqualStrings("before\n", got.output);
-    try testing.expect(clock.monotonicMs() - started < 4000);
+    try testing.expectEqualStrings("err\n", got.errors);
+}
+
+test "runCapture: stderr apart from stdout, both drained, neither blocks the other" {
+    // 200 KB on each stream is far past a pipe buffer: a reader that waits for
+    // one stream to end before reading the other would deadlock.
+    const script = "head -c 200000 /dev/zero | tr '\\0' e >&2; head -c 200000 /dev/zero | tr '\\0' o; echo done >&2";
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", script };
+    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, .{ .timeout_ms = 20_000, .split_stderr = true });
+    defer got.deinit(testing.allocator);
+    try testing.expect(!got.timed_out);
+    try testing.expectEqual(@as(i32, 0), got.exit_code);
+    try testing.expectEqual(@as(usize, 200000), got.output.len);
+    try testing.expect(std.mem.indexOfScalar(u8, got.output, 'e') == null);
+    try testing.expectEqual(stderr_cap, got.errors.len); // kept up to the cap, the rest drained
+    try testing.expect(std.mem.indexOfScalar(u8, got.errors, 'o') == null);
+    // Not apart: stderr is folded into stdout, as bash needs.
+    const folded = [_:null]?[*:0]const u8{ "sh", "-c", "echo out; echo err >&2" };
+    const same = try runCaptureReport(testing.allocator, "/bin/sh", &folded, null, .{ .timeout_ms = 5000 });
+    defer same.deinit(testing.allocator);
+    try testing.expectEqualStrings("out\nerr\n", same.output);
+    try testing.expectEqual(@as(usize, 0), same.errors.len);
 }
 
 test "grep: a timeout keeps the matches found so far and says the list may be incomplete" {
     const root = "/ws";
-    const partial: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt:1:hit\n/ws/b.txt:2:hit"), .timed_out = true };
-    const out = try grepReply(testing.allocator, partial, "hit", ".", root, 30_000);
-    switch (out) {
-        .text => |text| {
-            defer testing.allocator.free(text);
-            try testing.expectEqualStrings("a.txt:1:hit\nb.txt:2:hit\n[... grep timed out after 30 s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", text);
-        },
-        .rejected => |msg| {
-            testing.allocator.free(msg);
-            return error.TestUnexpectedResult;
-        },
-    }
+    const note = "[... grep timed out after 30 s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]";
+    const partial: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt\x001:hit\n/ws/b.txt\x002:hit\n"), .timed_out = true };
+    try expectTextOutcome(try grepReply(testing.allocator, partial, "hit", ".", root, 30_000), "a.txt:1:hit\nb.txt:2:hit\n" ++ note);
     // Not a whole-second limit: milliseconds.
     const ms = try grepReply(testing.allocator, partial, "hit", ".", root, 1500);
     switch (ms) {
@@ -3187,40 +3340,67 @@ test "grep: a timeout keeps the matches found so far and says the list may be in
         },
     }
     // A timeout that found nothing is still the timeout error (a diagnostic is not a match).
-    const none: Captured = .{ .exit_code = -1, .output = @constCast("grep: /ws/x: Permission denied\n"), .timed_out = true };
+    const none: Captured = .{ .exit_code = -1, .output = @constCast(""), .errors = @constCast("grep: /ws/x: Permission denied\n"), .timed_out = true };
     try expectRejectedText(try grepReply(testing.allocator, none, "hit", ".", root, 30_000), "grep timed out after 30 s");
+    // What grep reported comes before the timeout note, which stays last.
+    const both: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt\x001:hit\n"), .errors = @constCast("grep: /ws/x: Permission denied\n"), .timed_out = true };
+    try expectTextOutcome(try grepReply(testing.allocator, both, "hit", ".", root, 30_000), "a.txt:1:hit\n[... grep reported errors: grep: x: Permission denied ...]\n" ++ note);
+}
+
+test "grep: a timeout never shows an unfinished record" {
+    const root = "/ws";
+    const note = "[... grep timed out after 30 s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]";
+    // Cut after the NUL: the text is half a line.
+    const after_nul: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt\x001:hit\n/ws/b.txt\x002:ha"), .timed_out = true };
+    try expectTextOutcome(try grepReply(testing.allocator, after_nul, "hit", ".", root, 30_000), "a.txt:1:hit\n" ++ note);
+    // Cut before the NUL: a bare path fragment, newline-named or not.
+    const before_nul: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt\x001:hit\n/ws/b\nc"), .timed_out = true };
+    try expectTextOutcome(try grepReply(testing.allocator, before_nul, "hit", ".", root, 30_000), "a.txt:1:hit\n" ++ note);
+    // Nothing but a fragment is nothing: the plain timeout error.
+    const only: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.tx"), .timed_out = true };
+    try expectRejectedText(try grepReply(testing.allocator, only, "hit", ".", root, 30_000), "grep timed out after 30 s");
+    // The size cap cuts the same way, with no timeout.
+    const shape = try shapeGrep(testing.allocator, "/ws/a.txt\x001:hit\n/ws/b.txt\x002:ha", "", root, true, true);
+    defer shape.deinit(testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, shape.matches, "a.txt:1:hit\n"));
+    try testing.expect(std.mem.indexOf(u8, shape.matches, "b.txt") == null);
 }
 
 test "grep: a child that ran out of memory is a clean tool error and keeps the matches it read" {
     const root = "/ws";
     // GNU grep prints "memory exhausted" and exits 2 when an allocation fails.
-    const dead: Captured = .{ .exit_code = 2, .output = @constCast("grep: memory exhausted\n") };
+    const dead: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = @constCast("grep: memory exhausted\n") };
     try expectRejectedText(try grepReply(testing.allocator, dead, "x+", ".", root, 30_000), "grep failed: grep: memory exhausted (grep ran out of memory");
     // Killed by the kernel (SIGKILL) with no message: still an error, not a crash.
     const killed: Captured = .{ .exit_code = 137, .output = @constCast("") };
     try expectRejectedText(try grepReply(testing.allocator, killed, "x+", ".", root, 30_000), "grep failed: exit status 137.");
     // Matches read before it died are kept, with the failure in the closing note.
-    const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt:1:hit\ngrep: memory exhausted\n") };
-    const out = try grepReply(testing.allocator, partial, "hit", ".", root, 30_000);
-    switch (out) {
-        .text => |text| {
-            defer testing.allocator.free(text);
-            try testing.expectEqualStrings("a.txt:1:hit\n[... grep reported errors: grep: memory exhausted ...]", text);
-        },
-        .rejected => |msg| {
-            testing.allocator.free(msg);
-            return error.TestUnexpectedResult;
-        },
-    }
+    const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt\x001:hit\n"), .errors = @constCast("grep: memory exhausted\n") };
+    try expectTextOutcome(try grepReply(testing.allocator, partial, "hit", ".", root, 30_000), "a.txt:1:hit\n[... grep reported errors: grep: memory exhausted ...]");
+}
+
+test "isMemoryFailure: only the message part of a diagnostic counts" {
+    try testing.expect(isMemoryFailure("grep: memory exhausted"));
+    try testing.expect(isMemoryFailure("grep: Memory exhausted"));
+    try testing.expect(isMemoryFailure("grep: Out of memory"));
+    try testing.expect(isMemoryFailure("grep: x: Cannot allocate memory"));
+    try testing.expect(isMemoryFailure("grep: y: Permission denied\ngrep: memory exhausted"));
+    try testing.expect(!isMemoryFailure("grep: /ws/memory exhausted: No such file or directory"));
+    try testing.expect(!isMemoryFailure("grep: out of memory.txt: Permission denied"));
+    try testing.expect(!isMemoryFailure("grep: x: Permission denied"));
+    try testing.expect(!isMemoryFailure(""));
+    // End to end: a file named like the message does not get the hint.
+    const named: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = @constCast("grep: /ws/memory exhausted: No such file or directory\n") };
+    try expectRejectedText(try grepReply(testing.allocator, named, "x", ".", "/ws", 30_000), "grep failed: grep: memory exhausted: No such file or directory");
 }
 
 test "runCapture: the address-space cap reaches the child (Linux) and is a no-op elsewhere" {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "ulimit -v" };
-    const capped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 5000, 256 * 1024 * 1024);
-    defer testing.allocator.free(capped.output);
+    const capped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, .{ .timeout_ms = 5000, .memory_cap = 256 * 1024 * 1024 });
+    defer capped.deinit(testing.allocator);
     try testing.expectEqual(@as(i32, 0), capped.exit_code);
-    const uncapped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 5000, 0);
-    defer testing.allocator.free(uncapped.output);
+    const uncapped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, .{ .timeout_ms = 5000 });
+    defer uncapped.deinit(testing.allocator);
     try testing.expectEqual(@as(i32, 0), uncapped.exit_code);
     if (builtin.os.tag == .linux) {
         try testing.expectEqualStrings("262144\n", capped.output); // KiB
@@ -3228,8 +3408,45 @@ test "runCapture: the address-space cap reaches the child (Linux) and is a no-op
     } else {
         try testing.expectEqualStrings(uncapped.output, capped.output);
     }
-    // grep gets a cap.
-    try testing.expect(grep_memory_cap_bytes >= 256 * 1024 * 1024);
+}
+
+test "grep: the spawn path passes grep_memory_cap_bytes" {
+    // grepRun is what grep() calls. A stand-in prints the limit it was given.
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "ulimit -v" };
+    const got = try grepRun(testing.allocator, "/bin/sh", &argv, "/", 5000);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 0), got.exit_code);
+    // On every OS: the cap was asked for (it is enforced only where Linux can).
+    try testing.expectEqual(grep_memory_cap_bytes, last_memory_cap.load(.acquire));
+    if (builtin.os.tag == .linux) {
+        const want = try std.fmt.allocPrint(testing.allocator, "{d}\n", .{grep_memory_cap_bytes / 1024});
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, got.output);
+    }
+    // And the production entry point goes through it: a real grep run records the cap too.
+    last_memory_cap.store(0, .release);
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "a.txt", "x\n");
+    try expectGrepText(ws, .{ .pattern = "x" }, "a.txt:1:x\n");
+    try testing.expectEqual(grep_memory_cap_bytes, last_memory_cap.load(.acquire));
+}
+
+fn limitMemoryNeverRaises() bool {
+    var cur: c.rlimit = .{ .cur = 50 * 1024 * 1024, .max = 60 * 1024 * 1024 };
+    if (c.setrlimit(.AS, &cur) != 0) return false;
+    limitMemory(1024 * 1024 * 1024); // a cap above the limit already in force
+    if (c.getrlimit(.AS, &cur) != 0) return false;
+    if (cur.cur != 50 * 1024 * 1024 or cur.max != 60 * 1024 * 1024) return false;
+    limitMemory(40 * 1024 * 1024); // a lower cap lowers both
+    if (c.getrlimit(.AS, &cur) != 0) return false;
+    return cur.cur == 40 * 1024 * 1024 and cur.max == 40 * 1024 * 1024;
+}
+
+test "limitMemory: never raises a limit the process already has (Linux)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expect(fork_guard.runInChildWithClosed(&.{}, limitMemoryNeverRaises));
 }
 
 test "grep: a filename with a newline prints as one path, the newline written \\n" {
@@ -3253,11 +3470,36 @@ test "grep: a filename with a newline prints as one path, the newline written \\
 }
 
 test "shapeGrep: a path broken across lines is joined, and a diagnostic naming one stays one line" {
-    const raw = "/ws/a\nb.txt\x001:hit\n/ws/c.txt\x002:hit\ngrep: /ws/x\ny: Permission denied\n";
-    const shape = try shapeGrep(testing.allocator, raw, "/ws", false);
+    const raw = "/ws/a\nb.txt\x001:hit\n/ws/c.txt\x002:hit\n";
+    const shape = try shapeGrep(testing.allocator, raw, "grep: /ws/x\ny: Permission denied\n", "/ws", false, false);
     defer shape.deinit(testing.allocator);
     try testing.expectEqualStrings("a\\nb.txt:1:hit\nc.txt:2:hit\n", shape.matches);
     try testing.expectEqualStrings("grep: x\\ny: Permission denied", shape.diagnostics);
+}
+
+test "shapeGrep: stderr never reaches the matches, and stdout is never read for diagnostics" {
+    // A diagnostic, then a newline-named match: each keeps its own stream.
+    const shape = try shapeGrep(testing.allocator, "/ws/a\nb.txt\x001:needle\n", "grep: /ws/bad.txt: Permission denied\n", "/ws", false, false);
+    defer shape.deinit(testing.allocator);
+    try testing.expectEqualStrings("a\\nb.txt:1:needle\n", shape.matches);
+    try testing.expectEqualStrings("grep: bad.txt: Permission denied", shape.diagnostics);
+    // Diagnostic-only stderr, naming a newline file, has no match in it.
+    const only = try shapeGrep(testing.allocator, "", "grep: /ws/x\ny: Permission denied\n", "/ws", false, false);
+    defer only.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), only.matches.len);
+    try testing.expectEqualStrings("grep: x\\ny: Permission denied", only.diagnostics);
+    // Empty pieces of a name are kept (`e\n\nf`), several diagnostics stay apart.
+    const empty = try shapeGrep(testing.allocator, "", "grep: /ws/e\n\nf: Permission denied\ngrep: /ws/g: bad\n", "/ws", false, false);
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqualStrings("grep: e\\n\\nf: Permission denied\ngrep: g: bad", empty.diagnostics);
+}
+
+test "shapeGrep: a workspace root that holds a newline is stripped from paths and diagnostics" {
+    const root = "/tmp/my\nrepo";
+    const shape = try shapeGrep(testing.allocator, "/tmp/my\nrepo/a.txt\x001:hit\n", "grep: /tmp/my\nrepo/b.txt: Permission denied\n", root, false, false);
+    defer shape.deinit(testing.allocator);
+    try testing.expectEqualStrings("a.txt:1:hit\n", shape.matches);
+    try testing.expectEqualStrings("grep: b.txt: Permission denied", shape.diagnostics);
 }
 
 test "glob: a filename with a newline lists as one path, the newline written \\n" {
@@ -3267,4 +3509,58 @@ test "glob: a filename with a newline lists as one path, the newline written \\n
     try writeFile(testing.allocator, ws, "d/a\nb.txt", "x\n");
     try writeFile(testing.allocator, ws, "d/c.txt", "x\n");
     try expectGlobText(ws, "**/*.txt", "", "d/a\\nb.txt\nd/c.txt\n");
+}
+
+/// Make `rel` unreadable (mode 0); the caller restores it with `restoreReadable`.
+fn makeUnreadable(ws: Workspace, rel: []const u8) !void {
+    const abs = try ws.resolve(testing.allocator, rel);
+    defer testing.allocator.free(abs);
+    const z = try testing.allocator.dupeZ(u8, abs);
+    defer testing.allocator.free(z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(z, 0o000));
+}
+
+test "grep: a diagnostic before a newline-named match does not swallow the name's first piece" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "bad.txt", "needle\n");
+    try makeUnreadable(ws, "bad.txt");
+    try writeFile(testing.allocator, ws, "a\nb.txt", "needle\n");
+    const out = try grepIn(ws, .{ .pattern = "needle" });
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expect(std.mem.indexOf(u8, text, "a\\nb.txt:1:needle\n") != null);
+            try testing.expect(std.mem.indexOf(u8, text, "grep: bad.txt: Permission denied") != null);
+            try testing.expect(std.mem.indexOf(u8, text, ws.root) == null);
+            try testing.expect(std.mem.indexOf(u8, text, "\nb.txt:1") == null);
+        },
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "grep: a diagnostic that names a newline file is an error, never a match" {
+    if (c.geteuid() == 0) return error.SkipZigTest;
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "x\ny", "needle\n");
+    try makeUnreadable(ws, "x\ny");
+    try expectRejectedText(try grepIn(ws, .{ .pattern = "needle" }), "grep failed: grep: x\\ny: Permission denied");
+}
+
+test "grep: a workspace root that holds a newline still prints workspace-relative paths" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const outer = try t.workspace();
+    try writeFile(testing.allocator, outer, "my\nrepo/a.txt", "hit\n");
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/my\nrepo", .{outer.root});
+    defer testing.allocator.free(root);
+    const ws = Workspace.init(root);
+    try expectGrepText(ws, .{ .pattern = "hit" }, "a.txt:1:hit\n");
 }

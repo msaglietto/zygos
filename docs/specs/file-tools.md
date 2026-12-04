@@ -254,21 +254,27 @@ The system grep is spawned directly, with no shell and no expansion. Its path is
 (looked for /usr/bin/grep and /bin/grep).`. The argv is fixed:
 
 ```
-grep -rnIEH [-i] --null -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH
+grep -rnIEH [-i] --null --line-buffered -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH
 ```
 
 `--exclude-dir` skips a `.git` directory and `--exclude` the `.git` file of a
 linked worktree; the bracket form makes both skips case-insensitive, like
 glob's, on GNU and BSD grep (both match these as globs).
 
-`--null` (GNU and BSD grep both take it) ends each match line's file name with a
-NUL byte instead of `:`, so a file name that holds a newline, which grep prints
-across several lines, can be told from a path followed by a text line: the
-reply joins the pieces up to the NUL and writes each newline in the name as the
-two characters `\n` (the same escape `glob` uses). A literal backslash and `n`
-in a name is not distinguished from it. A `grep:` diagnostic naming such a file
-is joined the same way. grep's output on stdout and stderr is one stream, so the
-tool tells diagnostics by their `grep: ` prefix, as before.
+`--null` (GNU and BSD grep both take it) ends each match record's file name with
+a NUL byte instead of `:`. stdout is then strict framing: every record is
+`PATH\0LINE:TEXT\n`; the reader takes the path up to the NUL (it may hold
+newlines) and the rest up to the next `\n`. The raw workspace root and its `/`
+are removed from the whole path first, then each newline left in the name is
+written as the two characters `\n` (the same escape `glob` uses), so a root
+that itself holds a newline is handled too. A literal backslash and `n` in a
+name is not distinguished from the escape. There is no other output format: a
+trailing piece with no NUL is never a match.
+
+`--line-buffered` (GNU and BSD grep both take it) makes grep flush after each
+line, so a timeout loses little of what it had found. Without it grep
+block-buffers into the pipe and up to 16 KiB of matches would still be in grep
+when the deadline passed.
 
 `-D skip` (GNU and BSD grep both take it) keeps grep from opening a FIFO, socket
 or device met in the tree: BSD grep's default `-D read` would block on a FIFO
@@ -300,28 +306,40 @@ so a trailing one would match every line.
 Process: the environment is the bash tool's allowlist (`keepEnvName`), stdin is
 `/dev/null`, `cwd` is the workspace root, and the child runs in its own process
 group that is killed on every return. This is the machinery `bash` uses
-(`runCapture`), not a second one. stderr is folded into stdout, as for bash;
-`grep:`-prefixed lines are diagnostics, since every match line starts with the
-absolute `REAL_PATH`. The time limit is `grep_timeout_ms` (30 s) or the
+(`runCapture`), not a second one. Unlike bash, stderr has its own pipe, read
+together with stdout under the same deadline (so neither can block the other),
+kept up to 64 KiB. Diagnostics come only from stderr: a line that starts with
+`grep: ` begins one, any other line continues it (a file name can hold
+newlines, and empty pieces are kept), the root is removed as above and the
+newlines in the name are written `\n`. bash keeps its merged stream. The time limit is `grep_timeout_ms` (30 s) or the
 workspace shell limit when that is shorter; on expiry the reply is `grep timed
 out after N s; narrow "path" or "include", or use a more specific pattern.` When
 grep had already printed match lines, the reply is those matches (shaped as
 below) followed by `[... grep timed out after N s; the matches above are the
 ones found so far and the list may be incomplete; narrow "path" or "include"
-...]` instead. Only a deadline that really passed says that; a pipe, fork, poll
-or read failure is
+...]` instead; when grep also reported errors, their `[... grep reported errors:
+... ...]` note comes before the timeout note. A record cut by the deadline (no
+NUL yet, or no closing newline) is dropped, never shown as a fragment, and the
+same holds when the output hit its size cap or grep was killed by a signal.
+Matches grep had not yet flushed when the deadline passed can still be missing,
+even with `--line-buffered`, so "found so far" is not "all it had read". Only a
+deadline that really passed says that; a pipe, fork, poll or read failure is
 `grep could not run (its process or output pipe failed).`
-Child output is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
-On Linux the child's address space is capped before exec with `RLIMIT_AS`, soft
-and hard, at `grep_memory_cap_bytes` (1 GiB), so a runaway allocation fails in
-the child (`grep: memory exhausted`, exit 2) and not in the host. Where the OS
-does not enforce `RLIMIT_AS` (macOS) the cap is skipped and nothing else
-bounds the child's memory. `bash` is not capped. A failure with grep's
-`memory exhausted` (or `Cannot allocate memory`) and no match reads `grep
-failed: grep: memory exhausted (grep ran out of memory; use a simpler pattern
-or narrow "path" or "include")`; with matches it is the matches and the usual
-`[... grep reported errors: ... ...]` note. A child the kernel killed with no
-message is `grep failed: exit status N.`
+stdout is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
+On Linux the child's address space is capped before exec with `RLIMIT_AS` at
+`grep_memory_cap_bytes` (1 GiB), best effort: the soft limit becomes the lower
+of the cap and the limit already in force, the hard limit likewise, so a limit
+is never raised, and a failed `getrlimit` or `setrlimit` is ignored. A runaway
+allocation then fails in the child (`grep: memory exhausted`, exit 2) and not
+in the host. There is no cap where the OS does not enforce `RLIMIT_AS` (macOS);
+nothing else bounds the child's memory there. `bash` is not capped. A
+diagnostic whose message, the part after its last `: `, is `memory exhausted`,
+`out of memory` or `cannot allocate memory` (any letter case; a file name that
+reads like one does not count), with no match, reads `grep failed: grep: memory
+exhausted (grep ran out of memory; use a simpler pattern or narrow "path" or
+"include")`; with matches it is the matches and the usual `[... grep reported
+errors: ... ...]` note. A child the kernel killed with no message is `grep
+failed: exit status N.`
 
 Exit status:
 
@@ -358,8 +376,11 @@ directory order (not sorted).
 - A socket given as `path` is refused as not a regular file or directory on
   Linux (`ENXIO`) and macOS (`EOPNOTSUPP`) alike; every probe open sets
   `O_CLOEXEC`.
-- The grep child's memory is capped only on Linux (`RLIMIT_AS`, 1 GiB). On
-  macOS it is bounded by the time limit and the 1 MiB output read alone.
+- The grep child's memory is capped only on Linux (`RLIMIT_AS`, 1 GiB, best
+  effort). On macOS it is bounded by the time limit and the 1 MiB output read
+  alone. On Linux one huge line (a minified file of hundreds of MiB) can reach
+  the cap, and a `-r` run then ends `grep: memory exhausted` with the matches
+  found before it, instead of reading that line.
 - A filename containing a newline is shown with `\n` in its place by both
   tools, so it is not told apart from a name that holds a backslash and `n`. The
   search root named in a `No matches ... in PATH` line is shown as given.
