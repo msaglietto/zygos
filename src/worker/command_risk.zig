@@ -490,10 +490,13 @@ fn couldBeGit(comp: []const u8) bool {
 fn bracketEnd(pat: []const u8, open: usize) ?usize {
     var i = open + 1;
     if (i < pat.len and (pat[i] == '!' or pat[i] == '^')) i += 1;
+    const items = i;
     if (i < pat.len and pat[i] == ']') i += 1; // a first `]` is literal
     while (i < pat.len) {
         const c = pat[i];
         if (c == ']') return i + 1;
+        // `a-[:digit:]`: a range that ends in a class is not one; unreadable.
+        if (c == '-' and i > items and std.mem.startsWith(u8, pat[i + 1 ..], "[:")) return null;
         if (c == '[' and i + 1 < pat.len and (pat[i + 1] == ':' or pat[i + 1] == '.' or pat[i + 1] == '=')) {
             if (pat[i + 1] != ':') return null;
             const close = std.mem.indexOfPos(u8, pat, i + 2, ":]") orelse return null;
@@ -507,7 +510,7 @@ fn bracketEnd(pat: []const u8, open: usize) ?usize {
 }
 
 fn knownClass(name: []const u8) bool {
-    return in(&.{ "alpha", "alnum", "lower", "upper", "digit", "punct", "space", "print", "graph", "xdigit" }, name);
+    return in(&.{ "alpha", "alnum", "lower", "upper", "digit", "punct", "space", "print", "graph", "xdigit", "blank", "cntrl" }, name);
 }
 
 fn inClass(name: []const u8, c: u8) bool {
@@ -520,6 +523,8 @@ fn inClass(name: []const u8, c: u8) bool {
     if (std.mem.eql(u8, name, "space")) return std.ascii.isWhitespace(c);
     if (std.mem.eql(u8, name, "print")) return std.ascii.isPrint(c);
     if (std.mem.eql(u8, name, "graph")) return std.ascii.isPrint(c) and c != ' ';
+    if (std.mem.eql(u8, name, "blank")) return c == ' ' or c == '\t';
+    if (std.mem.eql(u8, name, "cntrl")) return std.ascii.isControl(c);
     return std.ascii.isHex(c); // xdigit
 }
 
@@ -1111,7 +1116,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
     const is_rsync = std.mem.eql(u8, cmd, "rsync");
     // A `.git` source copied into the workspace makes a repository with hooks.
     if ((is_rsync and !dry_run) or std.mem.eql(u8, cmd, "cp")) {
-        for (ops.items[0 .. ops.items.len - 1]) |o| if (endsGit(st, o)) return true;
+        for (ops.items[0 .. ops.items.len - 1]) |o| if (endsGit(st, o, is_rsync)) return true;
     }
     // `ln -s TARGET` links it as the basename of TARGET in the cwd.
     if (std.mem.eql(u8, cmd, "ln") and ops.items.len == 1) {
@@ -1142,7 +1147,7 @@ fn cpGitSource(st: *const State, cmd: []const u8, args: []const []const u8) bool
             continue;
         }
         if (literal or !isFlag(w)) {
-            if (endsGit(st, w)) return true;
+            if (endsGit(st, w, false)) return true;
             continue;
         }
         if (w[1] == '-') {
@@ -1183,16 +1188,30 @@ fn ownGit(st: *const State, path: []const u8) bool {
 /// component with one is `.git` only through its `*`, `?` or `[` glob, matched
 /// as a dot-led pattern, so `${VAR}` and `{a,b}.c` are ordinary names. Linear
 /// in the operand, no allocation.
-fn endsGit(st: *const State, path: []const u8) bool {
+fn endsGit(st: *const State, path: []const u8, remote: bool) bool {
     if (ownGit(st, path)) return false;
     var p = std.mem.trimEnd(u8, path, "/");
     while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
+    // Only an scp or rsync source has a host: `host:`, `host::` (rsync module),
+    // `[::1]:` and `user@[::1]:`. For `cp`, `snapshot:.git` is a local name.
+    if (remote) {
+        if (std.mem.indexOf(u8, p, "]:")) |i| {
+            const host = p[0..i];
+            if (std.mem.indexOfScalar(u8, host, '/') == null) {
+                if (std.mem.indexOfScalar(u8, host, '[')) |b| if (b == 0 or host[b - 1] == '@') {
+                    p = p[i + 2 ..];
+                };
+            }
+        }
+    }
     var comp = p;
     if (std.mem.lastIndexOfScalar(u8, p, '/')) |s| {
         comp = p[s + 1 ..];
-    } else if (std.mem.indexOfScalar(u8, p, ':')) |c| {
-        // `host:.git`; the `:` of a POSIX class (`.[[:alpha:]]*`) is not a host.
-        if (std.mem.indexOfScalar(u8, p[0..c], '[') == null) comp = p[c + 1 ..];
+    } else if (remote) {
+        if (std.mem.indexOfScalar(u8, p, ':')) |c| {
+            // The `:` of a POSIX class (`.[[:alpha:]]*`) is not a host.
+            if (std.mem.indexOfScalar(u8, p[0..c], '[') == null) comp = std.mem.trimStart(u8, p[c..], ":");
+        }
     }
     if (std.mem.indexOfAny(u8, comp, "{}") == null) return couldBeGit(comp);
     return std.mem.indexOfAny(u8, comp, "*?[") != null and comp[0] == '.' and globMatchesGit(comp, ".git");
@@ -1333,7 +1352,7 @@ fn gitConfigRuns(pair: []const u8, env: bool) bool {
     const key = lower(&buf, pair[0 .. eq orelse pair.len]) orelse return true;
     if (std.mem.eql(u8, key, "core.pager")) {
         if (env) return true;
-        return !(value.len == 0 or std.mem.eql(u8, value, "cat") or plainLess(value));
+        return !(value.len == 0 or in(&.{ "cat", "/bin/cat", "/usr/bin/cat" }, value) or plainLess(value));
     }
     if (std.mem.eql(u8, key, "core.editor") or std.mem.eql(u8, key, "sequence.editor")) {
         return env or !(std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, ":"));
@@ -1344,9 +1363,10 @@ fn gitConfigRuns(pair: []const u8, env: bool) bool {
     if (std.mem.eql(u8, key, "core.fsmonitor")) return env or !gitBool(value);
     if (in(&.{ "core.sshcommand", "diff.external" }, key)) return true;
     if (std.mem.startsWith(u8, key, "alias.")) return true;
-    return keyBetween(key, "diff.", ".command") or keyBetween(key, "merge.", ".driver") or
-        keyBetween(key, "filter.", ".clean") or keyBetween(key, "filter.", ".smudge") or
-        keyBetween(key, "filter.", ".process");
+    // An empty filter command runs nothing (git-lfs clones turn them off so).
+    if (keyBetween(key, "filter.", ".clean") or keyBetween(key, "filter.", ".smudge") or
+        keyBetween(key, "filter.", ".process")) return env or eq == null or value.len > 0;
+    return keyBetween(key, "diff.", ".command") or keyBetween(key, "merge.", ".driver");
 }
 
 /// One of git's boolean spellings, or nothing: a value that names no program.
@@ -1362,7 +1382,7 @@ fn gitBool(value: []const u8) bool {
 /// `less --tabs=4`) made of letters, digits and `-_=.`: no shell syntax.
 fn plainLess(value: []const u8) bool {
     var it = std.mem.splitScalar(u8, value, ' ');
-    if (!std.mem.eql(u8, it.next().?, "less")) return false;
+    if (!in(&.{ "less", "/bin/less", "/usr/bin/less" }, it.next().?)) return false;
     while (it.next()) |word| {
         if (word.len == 0) continue;
         if (word[0] != '-') return false;
@@ -1662,7 +1682,7 @@ fn scpDestructive(st: *const State, args: []const []const u8) bool {
         if (literal or !isFlag(w)) {
             // The operand before this one was a source: a `.git` copied into the
             // workspace makes a repository with hooks.
-            if (n > 0 and endsGit(st, dest)) git_source = true;
+            if (n > 0 and endsGit(st, dest, true)) git_source = true;
             dest = w;
             n += 1;
             continue;
@@ -2639,6 +2659,41 @@ const table = [_]Row{
     // known limit, pinned: a whole-tree `git rm` under a cd asks
     .{ .cmd = "cd sub && git rm -r .", .want = bad },
     .{ .cmd = "git -C sub rm -r .", .want = bad },
+    // round 5: empty filter commands run nothing
+    .{ .cmd = "git -c filter.lfs.smudge= -c filter.lfs.process= clone https://example.com/r", .want = ok },
+    .{ .cmd = "git -c filter.lfs.smudge= checkout main", .want = ok },
+    .{ .cmd = "git -c filter.lfs.clean= add .", .want = ok },
+    .{ .cmd = "git -c filter.lfs.smudge=x checkout main", .want = bad },
+    .{ .cmd = "git -c filter.lfs.smudge checkout main", .want = bad },
+    .{ .cmd = "git --config-env=filter.lfs.smudge=V checkout main", .want = bad },
+    // core.pager as an absolute path to cat or less
+    .{ .cmd = "git -c core.pager=/bin/cat log -5", .want = ok },
+    .{ .cmd = "git -c core.pager=/usr/bin/cat log", .want = ok },
+    .{ .cmd = "git -c core.pager=/bin/less log", .want = ok },
+    .{ .cmd = "git -c core.pager='/usr/bin/less -R' log", .want = ok },
+    .{ .cmd = "git -c core.pager=/tmp/cat log", .want = bad },
+    .{ .cmd = "git -c core.pager='/usr/bin/less; rm -rf x' log", .want = bad },
+    // a `host:` prefix is only for scp and rsync sources
+    .{ .cmd = "cp -a 'snapshot:.git' backup/", .want = ok },
+    .{ .cmd = "rsync -a 'snapshot:.git' backup/", .want = bad },
+    // bracketed IPv6 hosts and rsync daemon modules
+    .{ .cmd = "scp -r 'user@[2001:db8::1]:.git' backup/", .want = bad },
+    .{ .cmd = "scp -r [::1]:.git .", .want = bad },
+    .{ .cmd = "scp -r user@[::1]:.git .", .want = bad },
+    .{ .cmd = "rsync -a [fe80::1]:.git b/", .want = bad },
+    .{ .cmd = "rsync -a host::.git .", .want = bad },
+    .{ .cmd = "scp -r [::1]:repo/src .", .want = ok },
+    .{ .cmd = "rsync -a host::module/src .", .want = ok },
+    .{ .cmd = "rsync -a ../t/.[[:alpha:]]* b/", .want = bad },
+    // POSIX classes blank and cntrl
+    .{ .cmd = "touch .[[:blank:]]*", .want = ok },
+    .{ .cmd = "touch .[[:cntrl:]]*", .want = ok },
+    .{ .cmd = "touch .[[:bogus:]]*", .want = bad },
+    // a range that ends in a class is not a range: fail closed
+    .{ .cmd = "cp -a ../t/.[!a-[:digit:]]* b/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[-[:digit:]]* b/", .want = ok },
+    // known limit, pinned: a `cd ..` joined by && still runs in the failed-cd pass
+    .{ .cmd = "cd build; cmake ..; make; cd .. && rm -rf build", .want = bad },
 };
 
 test "cp -t with many short sources is not an overflow" {

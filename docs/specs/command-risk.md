@@ -148,10 +148,12 @@ path for writes and deletes. A dot-led glob is matched against `.git` (`*`,
 `?` and a real one-character `[...]` bracket expression: `!` or `^` negation,
 ranges, a literal `]` first, and the POSIX classes `[:alpha:]`, `[:alnum:]`,
 `[:lower:]`, `[:upper:]`, `[:digit:]`, `[:punct:]`, `[:space:]`, `[:print:]`,
-`[:graph:]`, `[:xdigit:]`; case ignored for literals): `.env*`, `.coverage.*`,
+`[:graph:]`, `[:xdigit:]`, `[:blank:]`, `[:cntrl:]`; case ignored for
+literals): `.env*`, `.coverage.*`,
 `.*.swp`, `.[!g]*` and `.[a-f]*` cannot match it and are fine, while `.[!.]*`,
-`.[a-z]*` and `.[[:alpha:]]*` can. An unclosed bracket or an unknown class
-(`.[[:bogus:]]*`) makes the glob match: fail closed. A write or delete operand that holds `{` and `..`
+`.[a-z]*` and `.[[:alpha:]]*` can. An unclosed bracket, an unknown class
+(`.[[:bogus:]]*`) or a range that ends in a class (`.[!a-[:digit:]]*`) makes
+the glob match: fail closed. A write or delete operand that holds `{` and `..`
 (`a{/../..,}`) is outside: a brace expansion can spell a climb.
 
 ## Destructive
@@ -184,7 +186,10 @@ A piece is destructive when any of these holds.
   `ln -s /usr/local/bin/zig` is fine, `ln -s /elsewhere/.git` is not, and a
   TARGET with a `$` is outside. An rsync destination on another host (`host:path`,
   `user@host:path`, `host:`, a `:` before the first `/`, or `rsync://`) is
-  outside; as a source it is fine. A `cp`, `rsync` or `scp` source whose last
+  outside; as a source it is fine. The `host:` prefix is read only on an
+  `rsync` or `scp` source (`host:.git`, `host::.git` for an rsync module,
+  `[::1]:.git`, `user@[2001:db8::1]:.git`); for `cp`, `snapshot:.git` is a
+  local name. A `cp`, `rsync` or `scp` source whose last
   component is `.git` (`cp -r ../x/.git .`, `rsync -a src/.git ./`, `scp -r
   host:repo/.git .`, also after `-t DIR`) is destructive too: it makes a
   repository with hooks in the workspace. Trailing slashes and `.` components
@@ -256,8 +261,11 @@ A piece is destructive when any of these holds.
   `credential.*.helper`, and any `alias.*` (a plain alias can name `reset
   --hard`). Keys compare in lower case. A value that runs nothing is safe
   (never with `--config-env`, whose value is unknown): `core.pager` set to
-  `cat`, nothing, `less`, or `less` followed only by `-` flag words of letters,
+  `cat` or `/bin/cat` or `/usr/bin/cat`, nothing, `less` (or `/bin/less`,
+  `/usr/bin/less`), or `less` followed only by `-` flag words of letters,
   digits and `-_=.` (`less -R`, `less -FRX`; `less; rm -rf x` is not);
+  `filter.*.clean`, `.smudge` and `.process` set to an empty value (they turn
+  the filter off; with no `=` at all it is not empty);
   `core.editor` and `sequence.editor` set to `true` or `:`; `core.fsmonitor`
   set to a boolean (`true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0`, any
   case) or nothing; `credential.helper`
@@ -353,14 +361,19 @@ Not caught, by choice or for lack of a parser:
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
 - `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked (see
-  "Paths are lexical"). With several `cd DIR;` in one line only two outcomes are
-  tried, all worked and all failed, so a mix is not: `cd frontend; npm run
+  "Paths are lexical"). Only two outcomes are tried: all worked, and the failed
+  pass, in which every `cd` that is a whole list (`;` or newline) is dropped and
+  every other `cd` still runs. A mix is not tried: `cd frontend; npm run
   build; cd ..; rm -rf dist` is judged as safe, though with the first `cd`
   failed the `cd ..` leaves the workspace.
 - Accepted false positives of the failed-`cd` pass: `if cd sub; then rm -rf
-  ../x; fi`, `set -e; cd build; rm -rf *` and `cd build || exit 1; rm -rf *`
-  ask, because the scan does not read that the later piece runs only when the
-  `cd` worked.
+  ../x; fi`, `set -e; cd build; rm -rf *`, `cd build || exit 1; rm -rf *` and
+  `cd build; cmake ..; make; cd .. && rm -rf build` ask, because the scan does
+  not read that the later piece runs only when the `cd` worked. The last one is
+  a real hazard too: the `cd X;` is dropped in the failed pass, but the `cd ..`
+  joined by `&&` still runs and climbs out of the root.
+- A negated bracket is tested only as written, so `.[!g]*` does not cover a
+  `.GIT`-spelled directory on a case-insensitive volume.
 - `rsync --list-only REMOTE` asks (false positive), and so does `touch -r
   ../ref f`.
 - `chmod -R 777 .?` is not caught: old bash expands `.?` to `..`.
@@ -445,7 +458,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: 823 commands in
+1. `table: a command line classifies as expected`: 851 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,
