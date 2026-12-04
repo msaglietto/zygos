@@ -149,23 +149,30 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   A pair on one line at depth 0 with a closed value is taken as it stands.
   Any other pair (one that crosses a line break, sits at depth 1 or deeper,
   or is cut off) must also look like JSON on both sides. Before the key
-  stands a `{`, or a `,` that follows a value: a closing quote at the same
-  depth (its whole backslash run is read, however long), `}`, `]`, or a
-  whole number, `true`, `false` or `null`. Such a literal is a value only
-  with a word boundary before it (an escaped gap counts) and a `:`, `[` or
-  `,` before the gap ahead of it, so `option 2,` and `v2,` in prose do not
-  open a pair. After a closed value comes `}`, the end of the input, or a
-  `,` followed by a quote at the same depth or the end of the input; a
-  trailing `…[<n> bytes total]` suffix counts as the end of the input. A
-  key may hold spaces (`"API Key"`) on these checked paths only. The 8-byte
-  minimum counts a value at depth 1 and up by what its escapes decode to
-  (`C:\\tmp\\` is 7), so the value that the older rule keeps stays kept.
+  stands a `{`, or a `,` that follows `}`, `]` or a member value. A member
+  value comes after a `:`, so the string before the `,` (its closing quote
+  at the same depth, whole backslash run read, scanned back to its opening
+  quote), or the number (the whole JSON grammar, `2026-12-04` is not one),
+  `true`, `false` or `null`, must follow a `:` over the depth-d gap. After a
+  closed value comes `}`, the end of the input, or a `,` followed by a quote
+  at the same depth or the end of the input. A trailing `…[<n> bytes total]`
+  suffix (at most 20 digits) counts as the end of the input, and so does a
+  stub of backslashes before it (the clip cut inside `\n` or the next key's
+  `\"`). A key may hold spaces (`"API Key"`, or `\u0020`) on these checked
+  paths only. In a serialized payload (depth 1 and up) the 8-byte minimum
+  counts a value by what its escapes decode to (`C:\\tmp\\` is 7, `\u00e9`
+  is 2 bytes, a surrogate pair 4), so the value that the older rule keeps
+  stays kept. A base-rule match that starts inside the value and runs past
+  it is masked together with the value.
   Known limits, accepted: a quoted YAML key under another key, with its
   value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of
   the input with no `{` or `,` before it; depth 4 or more; a depth-1 line
   break written as a raw LF; a `\u000a` line break; a cut-off value that
   runs into a line break; a payload that ends inside or right after the
-  value, before its enclosing quote (`{"exit_code":0,"output":"{\n  \"token\":\n    \"abcdefgh12`); single-quoted keys; and the older rule's quirk
+  value, before its enclosing quote (`{"exit_code":0,"output":"{\n  \"token\":\n    \"abcdefgh12"}`); prose that
+  reaches the opener through a `]` or a `:` (`Got [1, 2, 3], "token":` and
+  the value on the next line, `Settings: timeout: 30, "password":` and the
+  value on the next line); single-quoted keys; and the older rule's quirk
   where a value ending in an escaped backslash runs into the next field,
   which only ever redacts more.
   Risks, accepted: a secret-looking name such as `keyboard` inside real

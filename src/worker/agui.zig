@@ -678,31 +678,68 @@ fn isNumberByte(c: u8) bool {
     return std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "-+.eE", c) != null;
 }
 
-/// Whether the token that starts at `p` stands as a JSON value: no word byte
-/// right before it (an escaped gap counts as a boundary), and a `:`, `[` or
-/// `,` before the gap that precedes it.
-fn valueStands(s: []const u8, p: usize, d: usize) bool {
-    const g = skipGapBack(s, p, d);
-    if (p > 0 and g == p and isWord(s[p - 1])) return false;
-    return g > 0 and std.mem.indexOfScalar(u8, ":[,", s[g - 1]) != null;
+/// Whether `t` is one whole JSON number: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+fn isJsonNumber(t: []const u8) bool {
+    var i: usize = 0;
+    if (i < t.len and t[i] == '-') i += 1;
+    if (i >= t.len or !std.ascii.isDigit(t[i])) return false;
+    if (t[i] == '0') {
+        i += 1;
+    } else {
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    }
+    if (i < t.len and t[i] == '.') {
+        i += 1;
+        const from = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == from) return false;
+    }
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        i += 1;
+        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+        const from = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == from) return false;
+    }
+    return i == t.len;
 }
 
-/// Whether a whole JSON number, `true`, `false` or `null` ends at `e`.
-fn valueTokenEndsAt(s: []const u8, e: usize, d: usize) bool {
-    for ([_][]const u8{ "true", "false", "null" }) |word| {
-        if (std.mem.endsWith(u8, s[0..e], word)) return valueStands(s, e - word.len, d);
+/// Where the string whose closing quote is at `q` opens at depth `d`: the
+/// first depth-`d` quote token before it, skipping deeper (content) quotes.
+/// A shallower quote or a raw line break means it is no string. Linear: the
+/// scan covers the one string before one comma before one key, and a quote
+/// token is that string's closing quote for at most one key, so no two scans
+/// cross the same bytes.
+fn stringStart(s: []const u8, q: usize, d: usize) ?usize {
+    if (closeDepth(s, q) != d) return null;
+    var k = q;
+    while (k > 0) {
+        k -= 1;
+        if (s[k] == '\n' or s[k] == '\r') return null;
+        if (s[k] != '"') continue;
+        const level = closeDepth(s, k);
+        if (level == d) return k - (pow2(d) - 1);
+        if (level < d) return null;
     }
-    if (!std.ascii.isDigit(s[e - 1])) return false;
+    return null;
+}
+
+/// Where the whole JSON number, `true`, `false` or `null` that ends at `e`
+/// starts. A number is the maximal run of number bytes, and all of it.
+fn literalStart(s: []const u8, e: usize) ?usize {
+    for ([_][]const u8{ "true", "false", "null" }) |word| {
+        if (std.mem.endsWith(u8, s[0..e], word)) return e - word.len;
+    }
     var q = e;
     while (q > 0 and isNumberByte(s[q - 1])) q -= 1;
-    if (s[q] != '-' and !std.ascii.isDigit(s[q])) return false;
-    return valueStands(s, q, d);
+    return if (q < e and isJsonNumber(s[q..e])) q else null;
 }
 
 /// Whether the key whose opening token starts at `i` stands where a JSON
-/// pair does: after a `{`, or after a `,` that follows a value (a closing
-/// quote at depth `d`, `}`, `]`, or a whole number, `true`, `false` or
-/// `null` that is itself a value).
+/// pair does: after a `{`, after a `}` or `]` and a `,`, or after a `,` that
+/// follows a member value. A member value comes after a `:`, so the string
+/// (a closing quote at depth `d`), number, `true`, `false` or `null` before
+/// the `,` must itself follow a `:` over the depth-`d` gap.
 fn pairOpens(s: []const u8, i: usize, d: usize) bool {
     var e = skipGapBack(s, i, d);
     if (e == 0) return false;
@@ -712,22 +749,31 @@ fn pairOpens(s: []const u8, i: usize, d: usize) bool {
     if (e == 0) return false;
     const b = s[e - 1];
     if (b == '}' or b == ']') return true;
-    if (b == '"') return closeDepth(s, e - 1) == d;
-    return valueTokenEndsAt(s, e, d);
+    const start = (if (b == '"') stringStart(s, e - 1, d) else literalStart(s, e)) orelse return false;
+    const g = skipGapBack(s, start, d);
+    return g > 0 and s[g - 1] == ':';
+}
+
+/// Whether `s` from `e` up to `limit` is only backslashes: a clip cut inside
+/// an escape (the `\` of `\n`, or of the next key's `\"`).
+fn onlyBackslashesTo(s: []const u8, e: usize, limit: usize) bool {
+    var k = e;
+    while (k < limit and s[k] == '\\') k += 1;
+    return k >= limit;
 }
 
 /// Whether the pair whose value token ends before `from` is followed by what
 /// closes a JSON pair: `}`, the end of the input, or a `,` and then another
 /// quote token at depth `d` or the end of the input. A trailing clip suffix
-/// is the end of the input.
+/// is the end of the input, and so is a stub of backslashes before it.
 fn pairCloses(s: []const u8, from: usize, d: usize) bool {
     const limit = clipSuffixStart(s) orelse s.len;
     var ignored = false;
     var e = skipGap(s, from, d, &ignored);
-    if (e >= limit or s[e] == '}') return true;
+    if (onlyBackslashesTo(s, e, limit) or s[e] == '}') return true;
     if (s[e] != ',') return false;
     e = skipGap(s, e + 1, d, &ignored);
-    if (e >= limit) return true;
+    if (onlyBackslashesTo(s, e, limit)) return true;
     return if (quoteDepth(s, e)) |qd| qd == d else false;
 }
 
@@ -758,18 +804,52 @@ fn decodedLen(v: []const u8, d: usize) usize {
             const m = r / u;
             n += m / 2;
             if (m % 2 == 1 and k < v.len) {
-                // `\c` is one byte; `\uXXXX` is one byte.
-                n += 1;
+                // `\c` is one byte; `\uXXXX` is the bytes of its character.
                 const was_u = v[k] == 'u';
                 k += 1;
                 if (was_u) {
-                    var hex: usize = 0;
-                    while (hex < 4 and k < v.len and std.ascii.isHex(v[k])) : (hex += 1) k += 1;
+                    n += unicodeEscapeLen(v, &k, r);
+                } else {
+                    n += 1;
                 }
             }
         }
     }
     return n;
+}
+
+/// The code of the four hex digits at `v[at..]`, if they are four.
+fn hex4(v: []const u8, at: usize) ?u32 {
+    if (at + 4 > v.len) return null;
+    var code: u32 = 0;
+    for (v[at .. at + 4]) |c| {
+        const digit = std.fmt.charToDigit(c, 16) catch return null;
+        code = code * 16 + digit;
+    }
+    return code;
+}
+
+/// The UTF-8 length of the `\uXXXX` whose `u` was just read (`k` is past it),
+/// and moves `k` past the digits. A surrogate pair, written with `run`
+/// backslashes before the second `u` like the first, is one 4-byte character.
+fn unicodeEscapeLen(v: []const u8, k: *usize, run: usize) usize {
+    const code = hex4(v, k.*) orelse return 1;
+    k.* += 4;
+    if (code >= 0xD800 and code <= 0xDBFF) {
+        const second = k.* + run + 1;
+        if (second + 4 <= v.len and v[second - 1] == 'u') {
+            const all_slashes = for (v[k.*..][0..run]) |c| {
+                if (c != '\\') break false;
+            } else true;
+            const low = hex4(v, second) orelse 0;
+            if (all_slashes and low >= 0xDC00 and low <= 0xDFFF) {
+                k.* = second + 4;
+                return 4;
+            }
+        }
+        return 3;
+    }
+    return if (code < 0x80) 1 else if (code < 0x800) 2 else 3;
 }
 
 /// `end` is where the value's bytes stop, `next` where the scan goes on.
@@ -803,11 +883,20 @@ fn valueEnd(s: []const u8, start: usize, d: usize) ?Value {
     return .{ .end = if (cut >= start) cut else s.len, .next = s.len, .closed = false };
 }
 
+/// Longest byte count `trace.clip` can write: a usize has 20 digits.
+const max_clip_digits = 20;
+
 /// Where a trailing `…[<digits> bytes total]` starts, if `s` ends with one.
+/// Constant time: it reads the tail and at most `max_clip_digits` digits, so
+/// a caller may ask once per pair without a rescan of a long digit run.
 fn clipSuffixStart(s: []const u8) ?usize {
-    if (!endsWithClipSuffix(s)) return null;
-    var i = s.len - " bytes total]".len;
-    while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
+    const tail = " bytes total]";
+    if (!std.mem.endsWith(u8, s, tail)) return null;
+    const digits_end = s.len - tail.len;
+    var i = digits_end;
+    while (i > 0 and digits_end - i <= max_clip_digits and std.ascii.isDigit(s[i - 1])) i -= 1;
+    if (i == digits_end or digits_end - i > max_clip_digits) return null;
+    if (!std.mem.endsWith(u8, s[0..i], "…[")) return null;
     return i - "…[".len;
 }
 
@@ -854,7 +943,12 @@ fn jsonField(s: []const u8, i: usize) ?Span {
             var run: usize = 0;
             while (run <= 8 and k + run < s.len and s[k + run] == '\\') run += 1;
             if (run == 0 or run > token or !std.math.isPowerOfTwo(run)) return null;
-            ch = escapedIdent(s, k + run - 1) orelse return null;
+            ch = escapedIdent(s, k + run - 1) orelse blk: {
+                // ` ` is a space, as a literal one is.
+                if (k + run + 5 > s.len or s[k + run] != 'u' or !std.mem.eql(u8, s[k + run + 1 ..][0..4], "0020")) return null;
+                spaced = true;
+                break :blk ' ';
+            };
             width = run + 5;
         }
         if (n == name_buf.len) {
@@ -890,16 +984,21 @@ fn jsonField(s: []const u8, i: usize) ?Span {
 
     // Walk the base rules the way `redact` does: a match inside the pair
     // must lie within the value, and its end is where the walk goes on.
+    // A match that starts in the value and runs past it (a name inside the
+    // value, whose own value is the next field) is masked with the value:
+    // the span grows to its end, which never masks less than the base rules.
+    var span_end = end;
     var p = i + 1;
-    while (p < end) {
+    while (p < span_end) {
         const base = baseSpan(s, p) orelse {
             p += 1;
             continue;
         };
-        if (base.start < start or base.end > end) return null;
+        if (base.start < start) return null;
+        span_end = @max(span_end, base.end);
         p = @max(base.end, p + 1);
     }
-    return .{ .start = start, .end = end };
+    return .{ .start = start, .end = span_end };
 }
 
 const longest_secret_name = blk: {
@@ -1573,6 +1672,123 @@ test "redact: a value of escapes is measured by what it decodes to" {
     );
 }
 
+test "redact: a clip that cuts inside the escape after the value still masks it" {
+    const cases = [_][2][]const u8{
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\",\…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\",\…[5000 bytes total]
+        },
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\",\n  \…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\",\n  \…[5000 bytes total]
+        },
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\"\…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\"\…[5000 bytes total]
+        },
+        .{
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"hunter2hunter2\\\",\\\…[5000 bytes total]
+            ,
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"[REDACTED]\\\",\\\…[5000 bytes total]
+        },
+        .{
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"hunter2hunter2\\\",\\
+            ,
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"[REDACTED]\\\",\\
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a depth-1 document clipped at every byte never shows the secret" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const doc = comptime serialized(1, "{\n  \"user\": \"bob\",\n  \"password\":\n    \"hunter2hunter2\",\n  \"x\": 1\n}");
+    const text = "{\"exit_code\":0,\"output\":\"" ++ doc ++ "\"}";
+    for (1..text.len + 1) |cut| {
+        for ([_][]const u8{ "", "…[5000 bytes total]" }) |suffix| {
+            const input = try std.mem.concat(a, u8, &.{ text[0..cut], suffix });
+            const out = try redact(a, input);
+            // From 8 bytes of the value on, nothing of it may remain.
+            if (std.mem.indexOf(u8, input, "hunter2h") != null) {
+                try testing.expect(std.mem.indexOf(u8, out, "hunter2h") == null);
+            }
+        }
+    }
+}
+
+test "redact: a pair opens only after a value that follows a colon" {
+    const prose = [_][]const u8{
+        "Pick 1, 2, \"password\":\n\"the field you need\"",
+        "Error codes: 400, 401,\n\"password\":\n\"must be at least 8 chars\"",
+        "Flags: true, false,\n\"password\":\n\"required field\"",
+        "updated: 2026-12-04,\n\"password\":\n  \"Shown on the sign-in page\"\n",
+        "Fields \"user\", \"password\":\n\"must be eight chars\"",
+        "Choose between \"A\", \"api key\":\n\"the one you created\"",
+        "help: >\n  After \"Sign in\", \"password\":\n  \"Choose a phrase you can remember\"…[2092 bytes total]",
+    };
+    for (prose) |p| try expectRedacted(p, p);
+    const masked = [_][2][]const u8{
+        .{ "{\"n\": -2.5e3,\n\"password\":\n\"hunter2hunter2\"}", "{\"n\": -2.5e3,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"n\": 0,\n\"password\":\n\"hunter2hunter2\"}", "{\"n\": 0,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"ok\": true,\n\"password\":\n\"hunter2hunter2\"}", "{\"ok\": true,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}", "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}" },
+        .{
+            comptime serialized(1, "{\"n\": -2.5e3,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"n\": -2.5e3,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"n\": 0,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"n\": 0,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"ok\": true,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"ok\": true,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(2, "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(2, "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}"),
+        },
+    };
+    for (masked) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a base match that starts inside a value and runs past it is masked with the value" {
+    try expectRedacted(
+        "{\"password\":\n\"[REDACTED]\"field\":\"safe\"}",
+        "{\"password\":\n\"keep this token:\",\n        \"field\":\"safe\"}",
+    );
+}
+
+test "redact: a \\u escape counts as the bytes of the character it writes" {
+    // `sésame!` is 8 bytes once é is two; the literal form is masked by the base rule.
+    try expectRedacted("{\"password\":\"[REDACTED]\"}", "{\"password\":\"sésame!\"}");
+    try expectRedacted(
+        comptime serialized(2, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(2, "{\"password\":\"s\\u00e9same!\"}"),
+    );
+    try expectRedacted(
+        comptime serialized(1, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(1, "{\"password\":\"ab\\ud83d\\ude00cd\"}"),
+    );
+    // Seven bytes stay seven.
+    const short = comptime serialized(2, "{\"password\":\"s\\u00e9sam!\"}");
+    try expectRedacted(short, short);
+}
+
+test "redact: a key with an escaped space counts like one with a space" {
+    try expectRedacted("{\"API Key\":\n\"[REDACTED]\"}", "{\"API Key\":\n\"abcdefgh12\"}");
+    try expectRedacted("{\"API\\u0020Key\":\n\"[REDACTED]\"}", "{\"API\\u0020Key\":\n\"abcdefgh12\"}");
+}
+
 test "redact: a number or literal before the comma opens a pair only as a whole JSON value" {
     const prose = [_][]const u8{
         "Pick option 2, \"password\":\n\"the field you need\"",
@@ -1941,6 +2157,12 @@ test "redact: a secret name longer than any name buffer is still redacted" {
     );
 }
 
+fn repeatStr(a: std.mem.Allocator, piece: []const u8, times: usize) ![]u8 {
+    const out = try a.alloc(u8, piece.len * times);
+    for (0..times) |t| @memcpy(out[t * piece.len ..][0..piece.len], piece);
+    return out;
+}
+
 test "redact: hostile runs finish in linear time" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1984,6 +2206,22 @@ test "redact: hostile runs finish in linear time" {
         try testing.expect(testClockMs() - start < 3000);
         // A redaction swaps at least 8 bytes for 10, so the output stays near the input.
         try testing.expect(out.len <= input.len + input.len / 4);
+    }
+    // Many pairs that fail at the closer, with a long digit run where a clip
+    // suffix would sit: the suffix check must not rescan the digits per pair.
+    const big = 384 * 1024;
+    const pair = "{\"password\":\n\"abcdefgh\" x";
+    const digits = try a.alloc(u8, big / 2);
+    @memset(digits, '9');
+    const shapes = [_][]const u8{
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, pair, big / 2 / pair.len), "…[", digits, " bytes total]" }),
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, "\"password\":\n\"abcdefgh\"\n,\n", big / 2 / 22), "…[", digits, " bytes total]" }),
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, "{\\\"password\\\":\\n\\\"abcdefgh\\\"\\n,\\n", big / 2 / 32), "…[", digits, " bytes total]" }),
+    };
+    for (shapes) |input| {
+        const start = testClockMs();
+        _ = try redact(a, input);
+        try testing.expect(testClockMs() - start < 3000);
     }
     // An escaped secret key with a long value of base-rule starts: the
     // value is redacted whole, and in linear time.
