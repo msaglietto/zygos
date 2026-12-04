@@ -10,7 +10,7 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Fixed
 
-- Secret redaction in transcripts and the AG-UI output: a quoted JSON key spelled with `\uXXXX` escapes (for example `"to\u006ben"`, written with one backslash in the file) is now treated as the secret name it spells, so its quoted value on the same line is redacted. A value that was cut short at an escaped backslash is now redacted to its real closing quote. Nothing else changes.
+- Secret redaction in transcripts and the AG-UI output: a quoted JSON key spelled with `\uXXXX` escapes (for example `"to\u006ben"`) is now treated as the secret name it spells, so its quoted value on the same line is redacted. A value that was cut short at an escaped backslash is now redacted to its real closing quote. Nothing else changes.
 - A transcript file is no longer written through a symlink, and a FIFO or other non-regular file at the path gets no writes (before, a FIFO there hung the turn). In those cases the transcript is silently not written, like any other unwritable path. Reading a transcript refuses a symlink or non-regular file too. A transcript file that already existed with a wider mode than 0600 is narrowed to the owner's read/write bits (at most 0600) before it is appended to.
 
 ## [8.1.2] - 2026-12-03
