@@ -20,6 +20,7 @@ pub const provider_boot = @import("net/provider_boot.zig");
 pub const web_tools = @import("net/web_tools.zig");
 pub const provider_fake = @import("worker/provider_fake.zig");
 pub const context_limit = @import("worker/context_limit.zig");
+pub const stream_broken = @import("worker/stream_broken.zig");
 pub const turn = @import("worker/turn.zig");
 pub const trace = @import("worker/trace.zig");
 pub const transcript = @import("worker/transcript.zig");

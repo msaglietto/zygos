@@ -611,7 +611,7 @@ mutate "net openai: an HTTP-date Retry-After uses the injected wall clock" "src/
   "s#retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#retry.retryAfterFromHeaders(&it, 0)#"
 
 mutate "net openai: a drop after thinking or a tool call is not asked again" "src/net/openai.zig" \
-  "s#(progress\\.dropped = true;\n\\s+)progress\\.output = progress\\.output or assembler\\.streamed;(\n\\s+return error\\.BadStream)#\$1\$2#"
+  "s#    defer progress\\.output = progress\\.output or assembler\\.streamed;\n##"
 
 mutate "openai assembler: anything shown live counts as streamed output" "src/worker/openai.zig" \
   "s#        self\\.streamed = true;\n        stream_tap\\.emit#        stream_tap.emit#"
@@ -629,7 +629,7 @@ mutate "net anthropic: an HTTP-date Retry-After uses the injected wall clock" "s
   "s#retry\\.retryAfterFromHeaders\\(&it, self\\.env\\.wallMs\\(\\)\\)#retry.retryAfterFromHeaders(&it, 0)#"
 
 mutate "net anthropic: a drop after thinking or a tool call is not asked again" "src/net/anthropic.zig" \
-  "s#(progress\\.dropped = true;\n\\s+)progress\\.output = progress\\.output or assembler\\.streamed;(\n\\s+return error\\.BadStream)#\$1\$2#"
+  "s#    defer progress\\.output = progress\\.output or assembler\\.streamed;\n##"
 
 mutate "anthropic assembler: anything shown live counts as streamed output" "src/worker/anthropic.zig" \
   "s#        self\\.streamed = true;\n        stream_tap\\.emit#        stream_tap.emit#"
@@ -1508,6 +1508,22 @@ mutate "policy_config: the seed asks on destructive bash" "$PC" \
 
 mutate "policy_config: the seed's ask is limited to destructive commands" "$PC" \
   "s#\\.verdict = \\.ask, \\.risk = \\.destructive \\};#.verdict = .ask };#"
+
+# A broken reply event fails the call (docs/specs/sse.md, retry.md).
+mutate "net anthropic: a broken reply event fails the call" "src/net/anthropic.zig" \
+  "s#return error\\.BrokenEvent;#continue;#"
+
+mutate "net openai: a broken reply chunk fails the call" "src/net/openai.zig" \
+  "s#return error\\.BrokenEvent;#continue;#"
+
+mutate "net anthropic: a broken event after output is StreamBroken" "src/net/anthropic.zig" \
+  "s#if \\(progress\\.output\\) error\\.StreamBroken else error\\.BadStream#error.BadStream#"
+
+mutate "net openai: a broken chunk after output is StreamBroken" "src/net/openai.zig" \
+  "s#if \\(progress\\.output\\) error\\.StreamBroken else error\\.BadStream#error.BadStream#"
+
+mutate "turn: a stream_broken reply fails the turn, no next rung" "$U" \
+  "s#if \\(std\\.mem\\.eql\\(u8, stop_reason, stream_broken\\.stop_reason\\)\\) \\{#if (false) {#"
 
 if [ "$fail" -ne 0 ]; then
   echo

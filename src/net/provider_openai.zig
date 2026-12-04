@@ -19,6 +19,7 @@ const client = @import("openai.zig");
 
 const stream_guard = @import("stream_guard.zig");
 const context_limit = @import("../worker/context_limit.zig");
+const stream_broken = @import("../worker/stream_broken.zig");
 
 const log = std.log.scoped(.provider_openai);
 
@@ -177,6 +178,9 @@ pub const OpenAiProvider = struct {
             if (sender) |*s| s.deinit();
             log.warn("{s} (model {s}): stream failed: {t}", .{ self.name, merged.model, err });
             if (err == error.ContextTooLong) return arena.dupe(u8, context_limit.reply);
+            // A broken reply event after output reached the live view: the
+            // turn must not try another rung (docs/specs/retry.md).
+            if (err == error.StreamBroken) return arena.dupe(u8, stream_broken.reply);
             return error.Failed;
         };
         if (sender) |*s| s.deinit();

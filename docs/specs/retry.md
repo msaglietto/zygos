@@ -23,6 +23,12 @@ layer because only it knows whether output has started streaming.
   idle timeout four times over. A stream that failed after anything
   reached the live view (text, thinking, a tool call's name or arguments) is
   never retried; the replay would show it twice and bill it twice.
+  A broken reply event (`MalformedEvent` from the assembler: an event that
+  belongs to the reply and cannot be read, docs/specs/sse.md) is final and is
+  never a drop: the pump returns `BrokenEvent`, `progress.dropped` stays false,
+  and `Attempt.once` maps it to `BadStream` before any output or `StreamBroken`
+  after output. Neither is asked again on the same model. The check for a drop
+  comes first, so a drop after output is still never retried.
   An `error` event inside a stream (`ApiError` from the assembler), including
   Anthropic's mid-stream `overloaded_error`, is final on purpose: it cannot be
   told from a failure after output.
@@ -61,6 +67,16 @@ clients gains `retry_budget_ms` and `retry_env` (null = the real ones).
 
 ## What the turn sees
 
+A `StreamBroken` call (a broken reply event after output reached the live
+view) is answered by the provider worker with an ok reply
+`{"stop_reason":"stream_broken","content":[]}` (`worker/stream_broken.zig`,
+the `context_too_long` precedent: the handler contract carries only `Failed`).
+The turn fails with `{"stop":"failed","steps":N,"error":"stream_broken"}`,
+router or not: another rung would show the text again. The step is not counted
+and the partial text never joins the transcript. A broken event before output
+is an ordinary `Failed`: the router moves on, nothing was shown. Cut streams,
+idle cuts, mid-stream `error` events and oversized streams are unchanged.
+
 The successful reply gains `"retries":[{"status":429,"wait_ms":2000},...]`, one
 entry per retry in order (`status` 0 = a dropped connection). The turn writes
 one `provider_retry` trace event per entry after the call returns
@@ -94,7 +110,13 @@ a retry that would leave under 5 s fails with no sleep; a connection that closes
 any reply is retried (`status` 0); a stream cut after output, after a thinking
 delta, or after a tool call start is not; a redirect and a 200 that is not an
 event stream fail at once; an HTTP-date `Retry-After` is measured on the
-injected wall clock; a hostile date falls back to the 2 s backoff.
+injected wall clock; a hostile date falls back to the 2 s backoff; a broken
+event (a `text_delta` without text, a dropped tool-input or tool-args chunk, an
+unreadable chat chunk) after output is `StreamBroken`, before output
+`BadStream`, one connection and no sleep either way. `turn.zig`: a
+`stream_broken` reply fails the turn with a router (one provider call, no next
+rung) and without; `provider_anthropic.zig` runs a two-rung ladder over the
+scripted network and sees the second rung called 0 times and the text once.
 
 **Not covered by `zig build test`:** TLS and a real socket. The env-gated
 provider smoke (test/e2e/) is the only run against a live endpoint.

@@ -6,6 +6,13 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.8] - 2026-12-04
+
+### Fixed
+
+- A broken reply event now fails the provider call instead of being skipped. Before, an unreadable event that belonged to the reply (a `text_delta` without text, a block start without an index, a chat chunk that is not valid JSON, a tool-call fragment that is missing) was dropped, so the reply came back with a hole: lost text, or a tool call whose remaining fragments still formed valid JSON that said something else. Now the call fails. Before any output it fails at once, is not asked again on the same model, and the router moves to the next rung. After output reached the live view the turn ends `{"stop":"failed","error":"stream_broken"}`, with a router or without, because another rung would show the text again; the partial reply is not kept in the transcript. A mission role that ends this way reports `<role> turn stopped: failed (stream_broken)`, and any failed role turn now names the turn's error. A chat tool call with no `index` counts as broken. Cut streams, idle cuts, mid-stream `error` events and oversized streams behave as before.
+- These are still ignored, never broken: `retry:` and `id:` frames, a data-less `event: ping`, an empty `data:` frame, chat payloads that are JSON but not an object, Anthropic server tool blocks (`server_tool_use`, `web_search_tool_result`) with their input deltas, `citations_delta` and other unknown deltas, and an unreadable `content_block_stop`. An unreadable `error` event is an API error, and a `message_start` without `id` or `model` keeps its usage.
+
 ## [8.1.7] - 2026-12-04
 
 ### Fixed

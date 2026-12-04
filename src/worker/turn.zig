@@ -46,6 +46,7 @@ const joinComma = req_mod.joinComma;
 pub const compact_mod = @import("turn/compact.zig");
 const pace_mod = @import("turn/pace.zig");
 const context_limit = @import("context_limit.zig");
+const stream_broken = @import("stream_broken.zig");
 
 // Nested imports are not walked by the root's refAllDecls: name them so their
 // test blocks run.
@@ -755,6 +756,26 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // (docs/specs/retry.md): one trace line each. `attempt` on the
                 // step stays the router rung.
                 try emitProviderRetries(arena, trace_path, msg.object, turn_id orelse "", steps + 1, step_provider, step_model);
+
+                // The provider's stream broke after output reached the live
+                // view (docs/specs/retry.md). Another rung would show it
+                // again, so the turn fails, router or not. Not a step, and the
+                // partial reply never joins the transcript.
+                if (std.mem.eql(u8, stop_reason, stream_broken.stop_reason)) {
+                    state = try Fsm.apply(state, .provider_error); // → failed
+                    try trace_mod.emit(arena, trace_path, .{ .turn_end = .{
+                        .turn_id = turn_id orelse "",
+                        .stop = "failed",
+                        .steps = @intCast(steps),
+                        .err = stream_broken.stop_reason,
+                    } });
+                    try tx.end(arena, "failed", steps, stream_broken.stop_reason);
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "{{\"stop\":\"failed\",\"steps\":{d},\"error\":\"stream_broken\"}}",
+                        .{steps},
+                    );
+                }
 
                 // The endpoint refused the request as too long. Shorten
                 // harder (every eligible old result, the last few whole) and
@@ -2629,6 +2650,46 @@ test "routes exhausted fails the turn with route_exhausted" {
     try testing.expect(res == .ok);
     try testing.expect(std.mem.indexOf(u8, res.ok, "\"stop\":\"failed\"") != null);
     try testing.expect(std.mem.indexOf(u8, res.ok, "route_exhausted") != null);
+}
+
+test "a stream broken after output fails the turn and never moves to the next rung" {
+    const script = [_][]const u8{ stream_broken.reply, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const rw = try startRouter(h,
+        \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "first" },
+        \\    .{ .provider_function = "zygos::provider::fake::messages", .model = "second" },
+        \\} } } }
+    );
+    defer rw.stop();
+
+    const res = try h.runTurnCall(routed_request);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("failed", p.value.object.get("stop").?.string);
+    try testing.expectEqualStrings("stream_broken", p.value.object.get("error").?.string);
+    try testing.expectEqual(@as(i64, 0), p.value.object.get("steps").?.integer);
+
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), h.provider.all.items.len);
+    try testing.expect(std.mem.indexOf(u8, h.provider.last_request.?, "first") != null);
+}
+
+test "a stream broken after output fails a static-provider turn the same way" {
+    const script = [_][]const u8{ stream_broken.reply, end_turn_msg };
+    var h = try Harness.init(testing.allocator, &script);
+    defer h.deinit();
+    const res = try h.runTurnCall(requestWith(""));
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expectEqualStrings("{\"stop\":\"failed\",\"steps\":0,\"error\":\"stream_broken\"}", res.ok);
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), h.provider.all.items.len);
 }
 
 /// A bash stand-in answering the bash envelope with a long, numbered output.

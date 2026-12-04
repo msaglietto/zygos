@@ -323,6 +323,18 @@ manual provider smoke only.
 
 ## Provider retries
 
+**Stream broken after output.** A provider whose stream had a broken reply
+event (docs/specs/sse.md, "Broken events") after text, thinking or a tool call's
+name or arguments had reached the live view replies with an ok message whose
+`stop_reason` is `stream_broken` (`stream_broken.reply`), the same way as `too
+long`. The turn, on that reply: does not count a step; keeps the partial reply
+out of the transcript; and ends `{"stop":"failed","steps":N,"error":"stream_broken"}`,
+with a router or without. It does not move to the next rung, because the live
+view already holds the text and the next rung's text would follow it. A broken
+event before any output is an ordinary provider failure: the router moves on.
+A mission role that ends this way fails with `<role> turn stopped: failed
+(stream_broken)`.
+
 The provider clients ask the provider again on 429, 500, 502, 503, 529 and on a
 connection that drops before any output (docs/specs/retry.md), so a provider
 failure the turn sees is one that outlasted three retries or was never

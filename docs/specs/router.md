@@ -26,7 +26,11 @@ the config is operator-authored).
 A rung is only left after the call to it has failed for good: the provider
 clients first ask the same model again on 429, 500, 502, 503, 529 or a dropped
 connection, up to three times (docs/specs/retry.md), and only then answer
-`Failed`.
+`Failed`. A rung is also not left after a broken reply event that came after
+output reached the live view: the provider answers `stream_broken` and the turn
+fails there (docs/specs/turn.md), since the next rung's text would follow text
+already shown. A broken event before any output is a plain `Failed`, and the
+ladder moves on.
 
 `attempts` is the escalation ladder: attempt N uses entry N; N beyond the end
 ⇒ `route_exhausted` (the caller fails its turn). Unknown `step_id` falls back

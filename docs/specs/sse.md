@@ -21,6 +21,26 @@ Consumers: `net/anthropic.zig` and `net/openai.zig` feed decoded events to
 the `worker/{anthropic,openai}.zig` assemblers (shared core:
 `worker/assembler.zig`).
 
+## Broken events
+
+The decoder never fails on an event; the assemblers classify what it emits.
+`MalformedEvent` means one thing: an event that belongs to the reply and cannot
+be read. The pumps fail the call on it (`BrokenEvent`, docs/specs/retry.md);
+everything else returns null and is ignored.
+
+| Class | Meaning | Examples | Result |
+|---|---|---|---|
+| B | framing | `retry:`, `id:`, a data-less `event: ping`, an empty `data:`, comments, `[DONE]`; Anthropic frames with no `event:` name; `ping` | ignored |
+| U | unknown but ignorable | unknown event names; Anthropic block kinds other than text and tool_use (`server_tool_use`, `web_search_tool_result`, `thinking`) and their `input_json_delta`; unknown delta kinds (`citations_delta`, `signature_delta`); an unreadable `content_block_stop`; a `message_start` without `id` or `model` (usage is still kept); chat choices that are missing or empty; chat payloads that are valid JSON but not an object | ignored |
+| K | belongs to the reply, broken | unparseable JSON on `message_start`, `content_block_start`, `content_block_delta` or `message_delta`; a block start without `index`, with an index gap, or a tool_use without `id` or `name`; a delta with no index, no `delta.type`, a `text_delta` without `text`, an `input_json_delta` without `partial_json` or on a text block; a chat chunk that is not valid JSON, whose `choices[0]` is not an object, or whose `tool_calls` item is not an object, has no `index`, or has `index` over 63 | the call fails |
+
+An `error` event is always `ApiError`, readable or not.
+
+Skipping a K event would hand back a reply with a hole: lost text, or a tool
+call whose remaining fragments still form valid JSON that says something else.
+A call that fails before any output moves the router to the next rung; one that
+fails after output ends the turn as `stream_broken` (docs/specs/retry.md).
+
 Both assemblers validate terminal tool input before materialization, because
 the net renderers embed it raw in the terminal payload. A `max_tokens` reply
 omits its tool blocks, counts them in `dropped_tool_calls`, and keeps that

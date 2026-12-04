@@ -38,7 +38,7 @@ pub const StreamOptions = struct {
     retry_env: ?retry.Env = null,
 };
 
-pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream };
+pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream, BrokenEvent, StreamBroken };
 
 /// Blocking call: POST /v1/messages with stream:true, push text deltas into
 /// `sender` (closed on return), return the assembled terminal message as
@@ -223,6 +223,9 @@ const Attempt = struct {
         return pump(gpa, reader, self.sender, if (guard) |*g| g else null, &progress) catch |err| {
             const idle_cut = guard != null and shutdown_ctx.fired.load(.acquire);
             if (err == error.BadStream and progress.retryable() and !idle_cut) return error.Retryable;
+            // A broken reply event is final, never a drop. Output on the live
+            // view means another try or rung would show it twice: StreamBroken.
+            if (err == error.BrokenEvent) return if (progress.output) error.StreamBroken else error.BadStream;
             return err;
         };
     }
@@ -271,6 +274,10 @@ fn pump(
     defer decoder.deinit();
     var assembler = assembler_mod.Assembler.init(gpa);
     defer assembler.deinit();
+    // Every exit reports whether anything reached the live view
+    // (docs/specs/retry.md). Declared after the assembler's deinit, so it runs
+    // first and still reads a live assembler.
+    defer progress.output = progress.output or assembler.streamed;
 
     var chunk: [4096]u8 = undefined;
     stream: while (true) {
@@ -288,7 +295,6 @@ fn pump(
                 error.EndOfStream => break :stream,
                 error.ReadFailed => {
                     progress.dropped = true;
-                    progress.output = progress.output or assembler.streamed;
                     log.warn("stream read failed: buffered={d}, activity_updates={d}", .{
                         reader.bufferedLen(), if (guard) |g| g.pokes else 0,
                     });
@@ -310,8 +316,11 @@ fn pump(
                 error.ApiError => return error.ApiError,
                 error.TooLarge => return error.BadStream,
                 error.MalformedEvent => {
-                    log.warn("malformed stream event '{s}' skipped", .{name});
-                    continue;
+                    // Only an event that belongs to the reply comes here
+                    // (docs/specs/sse.md): skipping it would return a reply
+                    // with a hole. Not a drop, so never asked again.
+                    log.warn("broken stream event '{s}': failing the call", .{name});
+                    return error.BrokenEvent;
                 },
                 error.Incomplete => unreachable,
             };
@@ -326,7 +335,6 @@ fn pump(
     const msg = assembler.message() catch {
         // The stream ended without a complete message.
         progress.dropped = true;
-        progress.output = progress.output or assembler.streamed;
         return error.BadStream;
     };
     return renderMessage(gpa, msg) catch return error.OutOfMemory;
@@ -868,6 +876,63 @@ test "scripted network: a stream cut after thinking or a tool call start is not 
         try testing.expectEqual(@as(usize, 1), net.connects);
         try testing.expectEqual(@as(usize, 0), log_.n);
     }
+}
+
+const broken_msg_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1}}}\n\n";
+const broken_text_start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+const broken_hi_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n";
+const broken_tail = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+test "a text_delta with no text fails the call after output: BrokenEvent from the pump, StreamBroken to the caller" {
+    const body = broken_msg_start ++ broken_text_start ++ broken_hi_delta ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++ broken_tail;
+    var reader: std.Io.Reader = .fixed(body);
+    var progress: retry.Progress = .{};
+    try testing.expectError(error.BrokenEvent, pump(testing.allocator, &reader, null, null, &progress));
+    try testing.expect(progress.output);
+    try testing.expect(!progress.dropped);
+    try testing.expect(!progress.retryable());
+
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a broken content_block_start before any output fails at once, not retried" {
+    const body = broken_msg_start ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lost\"}}\n\n" ++ broken_tail;
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a dropped tool-input fragment never yields a dispatchable call" {
+    const body = broken_msg_start ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf /tmp/build\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"}\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    try testing.expectError(error.BrokenEvent, processSse(testing.allocator, &reader, null, null));
+
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
 }
 
 test "truncated stream (no message_stop) is BadStream, not a crash" {
