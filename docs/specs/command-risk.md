@@ -126,15 +126,34 @@ the depth the list began at, and a later `..` is outside. A `cd` after a `&&` al
 the depth the list began at too: dash opens them in the parent shell, which the
 `cd` never moved (`cd build && make &> ../build.log`). A `cd` that is the first
 piece of its list is assumed to have worked when the list ends with `;` or a
-newline (`cd sub; rm -rf build/`). A list without a `cd` is never uncertain: a
-`&>` or `|` in it changes no directory (`cd sub; make && npm test &>log && cp a
+newline (`cd sub && true; rm -rf build/`). A `cd` that is a whole list by itself
+(`cd DIR; CMD`, or a newline) may have failed, and then CMD runs where the line
+began: the line is judged twice, once with the `cd` and once without it, and is
+destructive if either is (`cd sub; rm -rf ../x` is destructive, `cd sub; rm -rf
+build` and `cd web; npm test` are not; `cd sub; rm -rf *` is, because the bare
+glob is then in the root). `command` and `builtin` in front of the `cd` (with
+their options, `command -- cd sub`) make no difference: `command cd build; touch
+../build.log` is judged like `cd build; touch ../build.log`. `command -v cd` and
+`command -V cd` only look `cd` up and are no `cd`. In the pass that
+takes a `cd` to have failed, only its directory change is dropped: the shell
+still opens the redirects of that piece, from the directory the line began in,
+so `cd build; cd artifacts > ../cd.log; echo done` is destructive while `cd
+build; cd out > log.txt` is not. A list without a `cd` is never uncertain: a `&>` or
+`|` in it changes no directory (`cd sub && true; make && npm test &>log && cp a
 ../b`).
 A path with a `.git` component, in
 any letter case, or a brace-led glob, or a dot-led glob that could expand to
 `.git` (`.g*`, `.gi?`, `.[g]it`, `.*`, `{.git,x}`), is treated like an outside
-path for writes and deletes. A dot-led glob is matched against `.git` (`*`, `?`
-and a `[...]` class standing for any characters, case ignored): `.env*`,
-`.coverage.*` and `.*.swp` cannot match it and are fine. A write or delete operand that holds `{` and `..`
+path for writes and deletes. A dot-led glob is matched against `.git` (`*`,
+`?` and a real one-character `[...]` bracket expression: `!` or `^` negation,
+ranges, a literal `]` first, and the POSIX classes `[:alpha:]`, `[:alnum:]`,
+`[:lower:]`, `[:upper:]`, `[:digit:]`, `[:punct:]`, `[:space:]`, `[:print:]`,
+`[:graph:]`, `[:xdigit:]`, `[:blank:]`, `[:cntrl:]`; case ignored for
+literals): `.env*`, `.coverage.*`,
+`.*.swp`, `.[!g]*` and `.[a-f]*` cannot match it and are fine, while `.[!.]*`,
+`.[a-z]*` and `.[[:alpha:]]*` can. An unclosed bracket, an unknown class
+(`.[[:bogus:]]*`) or a range that ends in a class (`.[!a-[:digit:]]*`) makes
+the glob match: fail closed. A write or delete operand that holds `{` and `..`
 (`a{/../..,}`) is outside: a brace expansion can spell a climb.
 
 ## Destructive
@@ -167,11 +186,58 @@ A piece is destructive when any of these holds.
   `ln -s /usr/local/bin/zig` is fine, `ln -s /elsewhere/.git` is not, and a
   TARGET with a `$` is outside. An rsync destination on another host (`host:path`,
   `user@host:path`, `host:`, a `:` before the first `/`, or `rsync://`) is
-  outside; as a source it is fine.
+  outside; as a source it is fine. The `host:` prefix is read only on an
+  `rsync` or `scp` source (`host:.git`, `host::.git` for an rsync module,
+  `[::1]:.git`, `user@[2001:db8::1]:.git`); for `cp`, `snapshot:.git` is a
+  local name. A `cp`, `rsync` or `scp` source whose last
+  component is `.git` (`cp -r ../x/.git .`, `rsync -a src/.git ./`, `scp -r
+  host:repo/.git .`, also after `-t DIR`) is destructive too: it makes a
+  repository with hooks in the workspace. Trailing slashes and `.` components
+  do not hide it (`cp -a repo/.git/. backup/`, `.git/./`), and the last
+  component is matched like any path component, so a glob that could expand to
+  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). Braces are literal
+  text here: a source component with `{` or `}` counts only through a `*`, `?`
+  or `[` glob that matches `.git` as a dot-led pattern, so `cp
+  "build/${APP}-${VERSION}.zip" dist/`, `cp src/{foo,bar}.{c,h} lib/`, `cp
+  {a,b}*.txt dest/` and `cp -a 'templates/{{cookiecutter.project_slug}}'
+  staging/` are fine (see Known limits). `cp .gitignore x`,
+  `cp -r src/.github .` and `cp -r ../tmpl/.env* .` are fine. After `-t DIR`
+  the sources are read option by option, so the argument of `-S` or `--suffix`
+  (`cp -S .git -t backup file.txt`) is not a source. `rsync -n`, `--dry-run`
+  (also in a cluster, `-an`) and `--list-only` copy nothing, so a `.git` source
+  is fine there (`rsync -an repo/.git/ backup/`); the destination, the log and
+  batch files are still judged. The workspace's own `.git` (`.git`, `./.git`,
+  `.git/`, `.git/.`) is a backup, not a foreign repository, and is not
+  judged as a source when it is read where the line began: no `cd` before it,
+  none that may have failed or may not have happened (`cp -r .git .git.bak` is
+  fine; `cp -r sub/.git .`, `cd sub && cp -r .git ../y` and `cp -r .git /tmp/x`
+  ask, the last by its destination).
+- **Other writers.** `tar -C DIR`, `-CDIR`, `--directory DIR`,
+  `--directory=DIR` and bsdtar's `--cd DIR`/`--cd=DIR` (also in a cluster,
+  `-xzf a.tgz -C /opt`, and in the old style, `tar xzf a.tgz -C /opt`, where
+  each letter that takes an argument reads the next word): DIR is a write
+  target when `tar` extracts (`x` in a cluster or in the old-style first word,
+  `-x`, `--extract`, `--get`). When it creates, lists, appends, updates or
+  compares (`c`, `t`, `r`, `u`, `d`, `--create`, `--list`, `--append`,
+  `--update`, `--diff`, `--compare`; a long mode may be shortened to an
+  abbreviation no other tar option shares, `--cre`, `--ap`, `--up`, `--dif`,
+  `--compa`, while an ambiguous or unknown one, `--c`, `--lis`, is not read),
+  or extracts to stdout (`O`, `--to-stdout`, `--to-s`: `tar -xOf a.tar -C /tmp
+  f`), DIR is a source
+  directory and is not judged (`tar -czf out.tgz -C /tmp/build .`, `tar -cf - -C
+  /opt/app . | gzip > app.tgz`, `tar -tzf a.tgz -C /tmp`). With no mode, or one
+  this scan does not know, DIR is judged. `tar -x` with no `-C` writes into the
+  current directory and is fine, unless `-P`/`--absolute-names` is given (see
+  Known limits). `scp`: a remote last operand (`host:path`,
+  `user@host:path`, `scp://`) is destructive, a local one is a write target;
+  `-P`, `-i`, `-o` and the other options with an argument are skipped. `sort
+  -o FILE`, `--output=FILE`, `--output FILE`, `time -o FILE`, `time --output`
+  and the second operand of `uniq IN OUT` are write targets.
 - **`rm` aimed at the workspace.** The workspace root itself (`.`, `./`,
   `sub/..`), a bare glob in it (`*`, `./*`, `.*`, `?`, `[a-z]*`, `./?`: a
   name made only of `*`, `?`, `.` and `[...]` classes, no other character),
-  and anything under `.git`. `rm -rf build/`, `rm build/*` and `rm *.o` are
+  a run of bare globs that starts at the root (`*/*`, `*/*/*`), and anything
+  under `.git`. `rm -rf build/`, `rm build/*`, `rm *.o` and `rm */*.o` are
   not.
 - **The irreversible list.** `dd`, `shred`, `mkfs*`, `sudo`, `doas`, `su`,
   `wipefs`, `fdisk`, `parted`, `pkexec`, `sudoedit`, `diskutil`, `mke2fs`,
@@ -188,7 +254,31 @@ A piece is destructive when any of these holds.
   pathspec (`.`, `./`, `*`, `./*`, `:/`) or `checkout -f`; `switch -f` and
   `--discard-changes`; any `-C`, `--git-dir` or `--work-tree` that points
   outside; `-c` with a value that holds `!` (an alias that runs a shell
-  command). Global options that take an argument (`-c`, `-C`, `--namespace`,
+  command); `-c KEY=VALUE` and `--config-env KEY=ENVVAR` with a key that runs a
+  command: `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`,
+  `sequence.editor`, `diff.external`, `diff.*.command`, `merge.*.driver`,
+  `filter.*.clean`/`smudge`/`process`, `credential.helper` and
+  `credential.*.helper`, and any `alias.*` (a plain alias can name `reset
+  --hard`). Keys compare in lower case. A value that runs nothing is safe
+  (never with `--config-env`, whose value is unknown): `core.pager` set to
+  `cat` or `/bin/cat` or `/usr/bin/cat`, nothing, `less` (or `/bin/less`,
+  `/usr/bin/less`), or `less` followed only by `-` flag words of letters,
+  digits and `-_=.` (`less -R`, `less -FRX`; `less; rm -rf x` is not);
+  `filter.*.clean`, `.smudge` and `.process` set to an empty value (they turn
+  the filter off; with no `=` at all it is not empty);
+  `core.editor` and `sequence.editor` set to `true` or `:`; `core.fsmonitor`
+  set to a boolean (`true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0`, any
+  case) or nothing; `credential.helper`
+  and `credential.URL.helper` set to an empty value (`-c credential.helper=`
+  clears the list; with no `=` at all it is not empty). `user.name`, `color.ui`
+  and the like are safe. `git clone` takes config too: `-c KEY=VALUE`,
+  `--config KEY=VALUE`, `--config=KEY=VALUE` (and `-c` inside a short cluster,
+  `-qc KEY=VALUE`, or attached, `-cKEY=VALUE`) are judged by the same rule as
+  `git -c`, anywhere before a `--` (`git clone -c core.sshCommand=/tmp/x URL` is
+  destructive, `git clone -c core.autocrlf=false URL` is not). `git rm` with a
+  whole-tree pathspec (`git rm -r .`, `git rm -rf -- .`), unless `--cached` or
+  `--dry-run` is spelled in full, or `-n` stands before a `--`, alone or in a
+  cluster (`git rm -r -n .`, `-rn`, `-nr`). Global options that take an argument (`-c`, `-C`, `--namespace`,
   `--super-prefix`, `--config-env`, `--attr-source`, `--git-dir`,
   `--work-tree`) are skipped to find the subcommand. `git restore --staged .` is safe.
   `git push origin main`, `git checkout main` and `git checkout -- file` are
@@ -199,11 +289,16 @@ A piece is destructive when any of these holds.
   `--dry-run` and `--staged` (`--sta` does not make `restore` index-only). `restore` and `checkout`
   read short clusters (`-qW`) and stop reading flags at `--`
   (`git restore -- . --staged` restores the worktree).
-- **Shells.** `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish` with `-c` or `-s`
+- **Shells.** `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `ash`, `mksh`, `tcsh`,
+  `csh`, `yash`, `posh` with `-c` or `-s`
   (`c` or `s` anywhere in a short cluster: `-lc`, `-ls`, `-es`), a lone `-`,
   or no script argument (they read stdin, so `cat x | sh` and `curl x | bash
   -` are destructive). Options are read until the script: `-x` and `+x`
-  clusters of the letters `abehiklmnrtuvxBEHPT`; `-o`/`+o`/`-O`/`+O` last in a
+  clusters of the letters `abefhiklmnrtuvxBEHPT` (`f` is bash's noglob and
+  csh's "skip the startup file", so `bash -f x.sh` and `csh -f build.csh` are
+  script forms left alone, while `csh -f` with no file reads stdin and `csh -fc
+  CMD` is `-c`; for `fish`, `-f` takes a feature list and is not understood);
+  `-o`/`+o`/`-O`/`+O` last in a
   cluster skip the next word (`-o pipefail`, `-O extglob`); `--rcfile` and
   `--init-file` skip the next word; `--login`, `--noprofile`, `--norc`,
   `--posix`, `--restricted`, `--verbose` and a few more take none; `--` ends
@@ -237,18 +332,50 @@ destructive", not as a guarantee.
 
 Not caught, by choice or for lack of a parser:
 
-- `git -c KEY=VALUE` with a key that runs a command: `core.fsmonitor`,
-  `core.sshCommand`, `core.pager`, `diff.external` and an `alias.*` without
-  the `!` form. Only a value that holds `!` is seen (follow-up C13).
+- `git -c` keys beyond the list above are not read: `core.hooksPath`,
+  `core.askPass`, `diff.*.textconv`, `gpg.program`, `core.gitProxy`,
+  `mergetool.*.cmd`, `difftool.*.cmd` and `include.path`.
+- The environment equivalents of those keys are not read either:
+  `GIT_SSH_COMMAND`, `GIT_PAGER`, `GIT_EDITOR`, and `GIT_CONFIG_COUNT` with
+  `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`.
+- `tar -P`/`--absolute-names` extraction writes to the absolute paths named
+  in the archive, which this scan cannot see: `tar -xPf a.tar` is not caught.
+- A `cp`, `rsync` or `scp` source that a brace list or a parameter expansion
+  could spell as `.git` is not read as `.git`: `{.git,x}`, `{.GIT,x}`,
+  `host:{.git,x}`, `.{g,x}it`, `{.g,x}it`, `{x/.git,y}`, `{a,{b,.git}}`,
+  `{a,b}{c,.git}`, `.git{,.bak}`, `../t/{.github,.git}`, `repo/.git/{,hooks}`,
+  an unclosed `{a,b`, `x/{.g*,y}` and `${DIR}`. Braces are literal in this
+  check, because splitting them asked on ordinary names (`${VAR}`,
+  `{foo,bar}.{c,h}`, `{{cookiecutter.slug}}`). Crafted, left alone. (The
+  writers' own operands keep the older rule: a brace-led word is a possible
+  `.git`, see `mkdir -p src/{a,b}` below.)
+- `cd sub && git rm -r .` and `git -C sub rm -r .` ask even though they remove
+  only `sub` (an accepted false positive: the pathspec `.` is read as the whole
+  tree whatever the directory).
+- `pager.<cmd>` (`git -c pager.log='rm -rf x' log`) is not read.
+- A persistent `git config KEY VALUE` (`git config core.pager 'rm -rf x'`)
+  writes the key for every later git command and is not read.
+- `git clone -u PROG` and `--upload-pack PROG` run PROG locally and are not
+  read.
 - `mkdir -p src/{a,b}` asks: a brace operand is read as a possible `.git`
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
 - `cd missing && true; rm -rf ../x` is judged as if the `cd` had worked (see
-  "Paths are lexical"). A `cd` that fails under `;` (not `||`) is not
-  modelled either: `cd missing; rm -rf ../x`.
+  "Paths are lexical"). Only two outcomes are tried: all worked, and the failed
+  pass, in which every `cd` that is a whole list (`;` or newline) is dropped and
+  every other `cd` still runs. A mix is not tried: `cd frontend; npm run
+  build; cd ..; rm -rf dist` is judged as safe, though with the first `cd`
+  failed the `cd ..` leaves the workspace.
+- Accepted false positives of the failed-`cd` pass: `if cd sub; then rm -rf
+  ../x; fi`, `set -e; cd build; rm -rf *`, `cd build || exit 1; rm -rf *` and
+  `cd build; cmake ..; make; cd .. && rm -rf build` ask, because the scan does
+  not read that the later piece runs only when the `cd` worked. The last one is
+  a real hazard too: the `cd X;` is dropped in the failed pass, but the `cd ..`
+  joined by `&&` still runs and climbs out of the root.
+- A negated bracket is tested only as written, so `.[!g]*` does not cover a
+  `.GIT`-spelled directory on a case-insensitive volume.
 - `rsync --list-only REMOTE` asks (false positive), and so does `touch -r
   ../ref f`.
-- `cp -r ../x/.git .` copies a `.git` into the workspace and is not caught.
 - `chmod -R 777 .?` is not caught: old bash expands `.?` to `..`.
 - A symlink into `.git` or outside (`ln -s .git/hooks`) is not followed by
   later writes through it.
@@ -270,8 +397,9 @@ Not caught, by choice or for lack of a parser:
   (`chmod 000 /dev/null`) are not flagged: the redirect exception covers
   them too. Writers on any other device path (`/dev/tty`, `/dev/fd/N`) are
   outside and ask.
-- `scp`, `tar -C` and `tar -x` are not modelled.
-- `time -o FILE` and `sort -o FILE` outputs are not judged as writes.
+- `tar -f FILE` with `-c` (the archive it writes), `tar --one-top-level` and
+  `tar --to-command` are not judged; neither is `sort -o` run under `xargs` or
+  `find -exec`.
 - A repeated `cp -t` and `--suffix` are read once.
 - `git restore --no-staged` (a later `--no-staged` undoing `--staged`) is not
   read: it is judged as `--staged`.
@@ -281,9 +409,8 @@ Not caught, by choice or for lack of a parser:
 - `source .venv/bin/activate` asks: `source` is unreadable by design.
 - Paths and commands not modelled: whole-tree pathspecs beyond the literal
   list (`./.`, `.//`, `..` from a subdirectory); POSIX classes in `rm` globs
-  (`[[:alnum:]]*`); `a{,/.git}` (a brace into `.git`); `rm -rf */*`; `git rm
-  -rf .`; `sort -o` and `uniq` output operands; other shells (ash, mksh, tcsh,
-  csh, yash, posh) and command runners (`strace`, `script`).
+  (`[[:alnum:]]*`); `a{,/.git}` (a brace into `.git`); and command runners
+  (`strace`, `script`).
 
 It also fails closed on size: the operands of one command are scanned in a
 4 KiB scratch buffer, so a command with a very long argument list (a few
@@ -331,7 +458,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: about 400 commands in
+1. `table: a command line classifies as expected`: 851 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,
