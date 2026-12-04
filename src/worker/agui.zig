@@ -472,7 +472,7 @@ pub fn redact(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
-        if (namedValue(s, i) orelse shapedSecret(s, i)) |span| {
+        if (baseSpan(s, i) orelse jsonField(s, i)) |span| {
             try out.appendSlice(arena, s[i..span.start]);
             try out.appendSlice(arena, redacted);
             i = span.end;
@@ -568,6 +568,118 @@ fn namedValue(s: []const u8, i: usize) ?Span {
     } else true;
     if (end - j < 8 or all_digits) return null;
     return .{ .start = j, .end = end };
+}
+
+/// The identifier byte a `\uXXXX` escape at `k` spells, if all four digits
+/// are hex and the code is an identifier byte. The escape is 6 bytes wide.
+fn escapedIdent(s: []const u8, k: usize) ?u8 {
+    if (k + 6 > s.len or s[k] != '\\' or s[k + 1] != 'u') return null;
+    var code: u16 = 0;
+    for (s[k + 2 .. k + 6]) |c| {
+        if (!std.ascii.isHex(c)) return null;
+        code = code * 16 + (std.fmt.charToDigit(c, 16) catch unreachable);
+    }
+    if (code >= 0x80 or !isIdent(@intCast(code))) return null;
+    return @intCast(code);
+}
+
+/// What the base rules would redact at `p`.
+fn baseSpan(s: []const u8, p: usize) ?Span {
+    return namedValue(s, p) orelse shapedSecret(s, p);
+}
+
+/// The value of a quoted JSON pair `"name":"value"` on one line when a plain
+/// quote (no backslash before it) opens at `i`, the name looks secret, and
+/// the base rules do not already cover it. The name may spell bytes as
+/// `\uXXXX`. Only spaces and tabs sit around the colon. The value closes at
+/// the first quote with an even backslash run before it, and no raw line
+/// break may come first. It reaches only what the base rules leave alone:
+/// any base match inside the pair that is not within the value makes this
+/// return null.
+fn jsonField(s: []const u8, i: usize) ?Span {
+    if (s[i] != '"' or (i > 0 and s[i - 1] == '\\')) return null;
+
+    // The key, entered once at its opening quote. A full buffer is checked
+    // and cut back to the tail that a word spanning the cut would need.
+    var name_buf: [256]u8 = undefined;
+    var n: usize = 0;
+    var secret = false;
+    var k = i + 1;
+    while (k < s.len and s[k] != '"') {
+        var ch = s[k];
+        var width: usize = 1;
+        if (!isIdent(ch)) {
+            ch = escapedIdent(s, k) orelse return null;
+            width = 6;
+        }
+        if (n == name_buf.len) {
+            secret = secret or isSecretName(name_buf[0..n]);
+            const keep = longest_secret_name - 1;
+            std.mem.copyForwards(u8, name_buf[0..keep], name_buf[n - keep .. n]);
+            n = keep;
+        }
+        name_buf[n] = ch;
+        n += 1;
+        k += width;
+    }
+    if (k >= s.len) return null;
+    if (!secret and !isSecretName(name_buf[0..n])) return null;
+
+    var j = skipSpaces(s, k + 1);
+    if (j >= s.len or s[j] != ':') return null;
+    j = skipSpaces(s, j + 1);
+    if (j >= s.len or s[j] != '"') return null;
+    const start = j + 1;
+    const end = jsonClose(s, start) orelse return null;
+    const all_digits = for (s[start..end]) |c| {
+        if (!std.ascii.isDigit(c)) break false;
+    } else true;
+    if (end - start < 8 or all_digits) return null;
+
+    // Walk the base rules the way `redact` does: a match inside the pair
+    // must lie within the value, and its end is where the walk goes on.
+    var p = i + 1;
+    while (p < end) {
+        const base = baseSpan(s, p) orelse {
+            p += 1;
+            continue;
+        };
+        if (base.start < start or base.end > end) return null;
+        p = @max(base.end, p + 1);
+    }
+    return .{ .start = start, .end = end };
+}
+
+const longest_secret_name = blk: {
+    var longest: usize = 0;
+    for (secret_names) |kw| longest = @max(longest, kw.len);
+    break :blk longest;
+};
+
+fn isSecretName(name: []const u8) bool {
+    for (secret_names) |kw| {
+        if (std.ascii.indexOfIgnoreCase(name, kw) != null) return true;
+    }
+    return false;
+}
+
+/// Where the value that opens at `start` ends: the first quote with an even
+/// run of backslashes before it. The returned index is where the closing
+/// quote is. A string holds no raw line break, so one ends the search.
+fn jsonClose(s: []const u8, start: usize) ?usize {
+    var run: usize = 0;
+    for (s[start..], start..) |c, k| {
+        switch (c) {
+            '\\' => run += 1,
+            '\n', '\r' => return null,
+            '"' => {
+                if (run % 2 == 0) return k;
+                run = 0;
+            },
+            else => run = 0,
+        }
+    }
+    return null;
 }
 
 const key_prefixes = [_][]const u8{ "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-" };
@@ -991,6 +1103,303 @@ test "project: a key printed by bash does not reach the AG-UI output" {
         \\
     , "t");
     try testing.expect(std.mem.indexOf(u8, out, "abcdefghijklmnop") == null);
+}
+
+test "redact: a secret name spelled with \\u escapes is still a secret name" {
+    try expectRedacted(
+        \\{"to\u006ben":"[REDACTED]"}
+    ,
+        \\{"to\u006ben":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"pass\u0077ord":"[REDACTED]"}
+    ,
+        \\{"pass\u0077ord":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"api\u005fkey":"[REDACTED]"}
+    ,
+        \\{"api\u005fkey":"abcd1234efgh"}
+    );
+    try expectRedacted(
+        \\{"\u0053ECRET":"[REDACTED]"}
+    ,
+        \\{"\u0053ECRET":"abcd1234efgh"}
+    );
+    // A name that is not secret stays, however it is spelled.
+    const benign =
+        \\{"\u006eame":"abcd1234efgh"}
+    ;
+    try expectRedacted(benign, benign);
+}
+
+const RedactRow = struct {
+    in: []const u8,
+    /// What 42a0b52 (before the JSON-field rules) wrote for `in`.
+    base: []const u8,
+    /// What the code writes when it differs from `base`: only a plain quoted
+    /// JSON key on one line (spelled with `\u` escapes, or whose value base
+    /// cut short at an escaped backslash). Null means the output must equal
+    /// `base` byte for byte.
+    want: ?[]const u8 = null,
+};
+
+const redact_rows = [_]RedactRow{
+    .{ .in = "Token:\nPASSWORD=\"sample phrase here\"", .base = "Token:\nPASSWORD=\"[REDACTED]\"" },
+    .{ .in = "secrets:\n  api_token: my-actual-secret-1234", .base = "secrets:\n  api_token: [REDACTED]" },
+    .{ .in = "credentials:\n  password: \"my-actual-secret-1234\"", .base = "credentials:\n  password: \"[REDACTED]\"" },
+    .{ .in = "API_KEY:\nDB_PASSWORD=\"my-actual-secret-1234\"", .base = "API_KEY:\nDB_PASSWORD=\"[REDACTED]\"" },
+    .{ .in = "tokens:\n  input_tokens: 1200", .base = "tokens:\n  input_tokens: 1200" },
+    .{ .in = "Invalid token:\nconnection refused", .base = "Invalid token:\nconnection refused" },
+    .{ .in = "serviceAccountToken:\n    expirationSeconds: 3600", .base = "serviceAccountToken:\n    expirationSeconds: 3600" },
+    .{ .in = "credentials:\n  username: admin", .base = "credentials:\n  username: admin" },
+    .{ .in = "Enter your password:\nsomething else here", .base = "Enter your password:\nsomething else here" },
+    .{ .in = "API Tokens\n==========\nUse the table below.", .base = "API Tokens\n==========\nUse the table below." },
+    .{ .in = "{\"to\\u+06ben\":\"abcd1234efgh\"}", .base = "{\"to\\u+06ben\":\"abcd1234efgh\"}" },
+    .{ .in = "db:\n  password: hunter2hunter2\n  host: example", .base = "db:\n  password: [REDACTED]\n  host: example" },
+    .{ .in = "token:\n  value: abcdefgh12345678\n  other: x", .base = "token:\n  value: abcdefgh12345678\n  other: x" },
+    .{
+        .in = "volumes:\n- name: t\n  projected:\n    sources:\n    - serviceAccountToken:\n        expirationSeconds: 3600\n        path: token\n",
+        .base = "volumes:\n- name: t\n  projected:\n    sources:\n    - serviceAccountToken:\n        expirationSeconds: 3600\n        path: token\n",
+    },
+    .{ .in = "Tokens\n======\nbody text here", .base = "Tokens\n======\nbody text here" },
+    .{ .in = "Secret Keys\n-----------\nsee the docs", .base = "Secret Keys\n-----------\nsee the docs" },
+    .{ .in = "Here is the password:\nit is hidden somewhere", .base = "Here is the password:\nit is hidden somewhere" },
+    .{
+        .in = "API_KEY=abcdefgh12345678\nHOME=/home/x\nDB_PASSWORD=\"pass word long\"\nTOKEN=\nNEXT=1",
+        .base = "API_KEY=[REDACTED]\nHOME=/home/x\nDB_PASSWORD=\"[REDACTED]\"\nTOKEN=\nNEXT=1",
+    },
+    .{
+        .in = "{\n  \"password\": \"hunter2hunter2\",\n  \"user\": \"bob\"\n}",
+        .base = "{\n  \"password\": \"[REDACTED]\",\n  \"user\": \"bob\"\n}",
+    },
+    .{ // the value sits on the line after the colon: base leaves it
+        .in = "{\n  \"password\":\n    \"hunter2hunter2\"\n}",
+        .base = "{\n  \"password\":\n    \"hunter2hunter2\"\n}",
+    },
+    .{ // a quoted "value" after the line break is a key: its own value is scrubbed
+        .in = "{\"secrets\":\n  \"api_token\": \"real12345678\"}",
+        .base = "{\"secrets\":\n  \"api_token\": \"[REDACTED]\"}",
+    },
+    .{ // fixed: key spelled with a \u escape
+        .in = "{\"to\\u006ben\":\"abcd1234efgh\"}",
+        .base = "{\"to\\u006ben\":\"abcd1234efgh\"}",
+        .want = "{\"to\\u006ben\":\"[REDACTED]\"}",
+    },
+    .{ // an escaped key inside a serialized payload: base leaves it
+        .in = "{\"output\":\"{\\\"to\\u006ben\\\":\\\"abcd1234efgh\\\"}\"}",
+        .base = "{\"output\":\"{\\\"to\\u006ben\\\":\\\"abcd1234efgh\\\"}\"}",
+    },
+    .{ .in = "{\"\\u006eame\":\"abcd1234efgh\"}", .base = "{\"\\u006eame\":\"abcd1234efgh\"}" },
+    .{ .in = "SECRET='hunter two words';", .base = "SECRET='[REDACTED]';" },
+    .{ .in = "{'password': 'hunter2hunter2'}", .base = "{'password': '[REDACTED]'}" },
+    .{ .in = "password = \"abc def ghi jkl\"", .base = "password = \"[REDACTED]\"" },
+    .{ // line breaks around the colon: base leaves them
+        .in = "{\"password\"\n:\n\"hunter2hunter2\"}",
+        .base = "{\"password\"\n:\n\"hunter2hunter2\"}",
+    },
+    .{
+        .in = "{\"password\"\r\n:\r\n\"hunter2hunter2\"}",
+        .base = "{\"password\"\r\n:\r\n\"hunter2hunter2\"}",
+    },
+    .{
+        .in = "{\"output\":\"{\\\"password\\\"\\n:\\n\\\"hunter2hunter2\\\"}\"}",
+        .base = "{\"output\":\"{\\\"password\\\"\\n:\\n\\\"hunter2hunter2\\\"}\"}",
+    },
+    // A quote escaped more than once is not a quote here: base leaves it.
+    .{
+        .in = "{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2hunter2\\\\\\\"}",
+        .base = "{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2hunter2\\\\\\\"}",
+    },
+    .{ .in = "{\"password\":\"abc\\\"def ghijk\"}", .base = "{\"password\":\"[REDACTED]\"}" },
+    .{
+        .in = "{\"password\": \n \"hunter2hunter2\"}",
+        .base = "{\"password\": \n \"hunter2hunter2\"}",
+    },
+    .{ .in = "{\"password\":\n  \"short\"}", .base = "{\"password\":\n  \"short\"}" },
+    .{ .in = "\"tokens\":\n  \"input_tokens\": 1200", .base = "\"tokens\":\n  \"input_tokens\": 1200" },
+    .{ .in = "{\"password\"  :   \"hunter2hunter2\"}", .base = "{\"password\"  :   \"[REDACTED]\"}" },
+    .{
+        .in = "\"\\u0070assword\": \"hunter2hunter2\"",
+        .base = "\"\\u0070assword\": \"hunter2hunter2\"",
+        .want = "\"\\u0070assword\": \"[REDACTED]\"",
+    },
+    .{
+        .in = "\"\\u0070assword\" : \"\\u0068unter2hunter2\"",
+        .base = "\"\\u0070assword\" : \"\\u0068unter2hunter2\"",
+        .want = "\"\\u0070assword\" : \"[REDACTED]\"",
+    },
+    .{
+        .in = "{\"secret\":\n\"abcdefgh\"\n,\"next\":1}",
+        .base = "{\"secret\":\n\"abcdefgh\"\n,\"next\":1}",
+    },
+    .{ .in = "Authorization: Bearer\nabcdefgh12345678", .base = "Authorization: Bearer\nabcdefgh12345678" },
+    .{ .in = "{\"api\\u005ftoken\": \"abcdefgh1234\", \"x\": \"y\"}", .base = "{\"api\\u005ftoken\": \"[REDACTED]\", \"x\": \"y\"}" },
+    .{ .in = "{\"x\\u005ftoken\":\"abcdefgh1234\"}", .base = "{\"x\\u005ftoken\":\"[REDACTED]\"}" },
+    // Base quirk kept as is: a value ending in an escaped backslash runs on.
+    .{ .in = "{\"password\":\"abcdefgh\\\\\",\"x\":\"y\"}", .base = "{\"password\":\"[REDACTED]\"x\":\"y\"}" },
+    .{
+        .in = "{\"output\":\"{\\\"password\\\":\\\"hunter2hunter2\\\"}\"}",
+        .base = "{\"output\":\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"}",
+    },
+    .{
+        .in = "{\"p\":\"{\\\"password\\\":\\\"abc\\\\\\\"def ghijk\\\"}\"}",
+        .base = "{\"p\":\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"}",
+    },
+    .{
+        .in = "{\"password\":\n\"hunter2hunter2\",\n\"api_key\":\n\"abcdefgh1234\"}",
+        .base = "{\"password\":\n\"hunter2hunter2\",\n\"api_key\":\n\"abcdefgh1234\"}",
+    },
+    .{
+        .in = "{\"password\"\n\n   :\n\n\t\"hunter2hunter2\"}",
+        .base = "{\"password\"\n\n   :\n\n\t\"hunter2hunter2\"}",
+    },
+    .{ // plain parity close: base stops at the escaped backslash and leaves a real value
+        .in = "{\"api_key\":\"C:\\\\work\\\\\"}",
+        .base = "{\"api_key\":\"C:\\\\work\\\\\"}",
+        .want = "{\"api_key\":\"[REDACTED]\"}",
+    },
+    .{ // the close is the real closing quote, not the first quote
+        .in = "{\"to\\u006ben\":\"abcdefgh\\\",ijklmn\",\"x\":1}",
+        .base = "{\"to\\u006ben\":\"abcdefgh\\\",ijklmn\",\"x\":1}",
+        .want = "{\"to\\u006ben\":\"[REDACTED]\",\"x\":1}",
+    },
+    .{
+        .in = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
+        .base = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
+    },
+    .{
+        .in =
+        \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+        ,
+        .base =
+        \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+        ,
+    },
+    // Round-3 inputs: base leaves them, so does the code.
+    .{
+        .in = "\"keyboard\":\n  \"Use arrow keys to navigate.\"",
+        .base = "\"keyboard\":\n  \"Use arrow keys to navigate.\"",
+    },
+    .{
+        .in = "{\"output\":\"{\\\"password\\\":\\\"hunter2hunter2\",\"stderr\":\"warn text here\"}",
+        .base = "{\"output\":\"{\\\"password\\\":\\\"[REDACTED]\",\"stderr\":\"warn text here\"}",
+    },
+    .{
+        .in = "{\"output\":\"{\\\"password\\\":\\\\\\n\\\"hunter2hunter2\\\"}\"}",
+        .base = "{\"output\":\"{\\\"password\\\":\\\\\\n\\\"hunter2hunter2\\\"}\"}",
+    },
+    .{
+        .in = "Enter values,\r\n\"secret\":\r\n\"value goes here\"",
+        .base = "Enter values,\r\n\"secret\":\r\n\"value goes here\"",
+    },
+    // Prose around a line break is not a JSON pair.
+    .{
+        .in = "The field is called \"password\":\n\"Use the reset link\" is the hint shown below it.",
+        .base = "The field is called \"password\":\n\"Use the reset link\" is the hint shown below it.",
+    },
+    .{
+        .in = "field \"password\":\n\"expected a string of at least 8 chars\"",
+        .base = "field \"password\":\n\"expected a string of at least 8 chars\"",
+    },
+    .{
+        .in = "see \"password\":\n\"hunter2hunter2\" for details",
+        .base = "see \"password\":\n\"hunter2hunter2\" for details",
+    },
+    .{
+        .in = "{\"password\":\n\"hunter2hunter2\" trailing words}",
+        .base = "{\"password\":\n\"hunter2hunter2\" trailing words}",
+    },
+    .{ // a string value never holds a raw line break
+        .in = "{\"password\":\n\"abc\ndefghijkl\",\n\"x\":1}",
+        .base = "{\"password\":\n\"abc\ndefghijkl\",\n\"x\":1}",
+    },
+    .{
+        .in = "[\"a\",\n\"password\":\n\"hunter2hunter2\"]",
+        .base = "[\"a\",\n\"password\":\n\"hunter2hunter2\"]",
+    },
+    .{
+        .in = "x,\n\"password\":\n\"hunter2hunter2\"",
+        .base = "x,\n\"password\":\n\"hunter2hunter2\"",
+    },
+    .{ // an escaped key longer than the name buffer keeps its decoded prefix
+        .in = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
+        .base = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
+        .want = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"[REDACTED]\"}",
+    },
+};
+
+test "redact: output equals the 42a0b52 output except for same-line quoted JSON keys spelled with \\u escapes or values base cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    for (redact_rows) |row| {
+        try testing.expectEqualStrings(row.want orelse row.base, try redact(arena_state.allocator(), row.in));
+    }
+}
+
+test "redact: a secret name longer than any name buffer is still redacted" {
+    try expectRedacted("a" ** 300 ++ "_TOKEN=[REDACTED]", "a" ** 300 ++ "_TOKEN=abcdefgh12345678");
+    try expectRedacted(
+        "{\"" ++ "a" ** 300 ++ "_token\":\"[REDACTED]\"}",
+        "{\"" ++ "a" ** 300 ++ "_token\":\"abcdefgh12345678\"}",
+    );
+    try expectRedacted(
+        "{\"" ++ "\\u0061" ** 300 ++ "_token\" : \"[REDACTED]\"}",
+        "{\"" ++ "\\u0061" ** 300 ++ "_token\" : \"abcdefgh12345678\"}",
+    );
+    // The secret word is spelled with an escape after the buffer filled.
+    try expectRedacted(
+        "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"[REDACTED]\"}",
+        "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"abcdefgh12345678\"}",
+    );
+    // The secret word straddles the 256-byte cut of the decoded buffer.
+    try expectRedacted(
+        "{\"" ++ "a" ** 250 ++ "\\u0063redential\":\"[REDACTED]\"}",
+        "{\"" ++ "a" ** 250 ++ "\\u0063redential\":\"abcdefgh12345678\"}",
+    );
+}
+
+test "redact: hostile runs finish in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const n = 64 * 1024;
+    const runs = [_][]const u8{
+        "\"A\"" ** (n / 3),
+        "\\" ** n,
+        "\\\"" ** (n / 2),
+        "\\u0041" ** (n / 6),
+        "\"\\u0041" ** (n / 7),
+        "\"password\":\n" ** (n / 12),
+        "\"password\":\"" ** (n / 12),
+        "\"password\":\"a\\\"" ** (n / 14),
+        "\"a\" : " ** (n / 6),
+        " \n" ** (n / 2),
+        // A secret key whose value is a run of base-rule starts: each one
+        // scans to the closing quote.
+        "\"password\":\"" ++ "token:" ** (n / 6) ++ "\"",
+    };
+    for (runs) |input| {
+        const start = testClockMs();
+        _ = try redact(a, input);
+        // Linear code takes milliseconds in a debug build; the quadratic
+        // code this guards against takes seconds at this size.
+        try testing.expect(testClockMs() - start < 3000);
+    }
+    // An escaped secret key with a long value of base-rule starts: the
+    // value is redacted whole, and in linear time.
+    const long_value = "token:" ** (n / 6);
+    const input = "{\"p\\u0061ssword\":\"" ++ long_value ++ "\"}";
+    const start = testClockMs();
+    const out = try redact(a, input);
+    try testing.expect(testClockMs() - start < 3000);
+    try testing.expectEqualStrings("{\"p\\u0061ssword\":\"[REDACTED]\"}", out);
+}
+
+fn testClockMs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
 }
 
 test "redact: token counts and short values survive, a token value does not" {

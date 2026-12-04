@@ -129,6 +129,12 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   survives. A shape rule replaces `Bearer` tokens, `sk-`, `ghp_`, `gho_`,
   `github_pat_`, `xoxb-`, `xoxp-` keys and `AKIA` key ids. It is a
   best-effort scrub of a log that already holds the text, not a guarantee.
+  A quoted JSON key on one line, with a plain `"` before it, counts by the
+  name it spells even when it writes bytes as `\uXXXX`, so a key that spells `token` that way
+  has its quoted value replaced. The value closes at the first quote with
+  an even run of backslashes before it only where the older rules find no
+  match or a shorter one (`\u`-escaped keys, and values the older rule cut
+  short); where the older rule's span runs further, it is kept.
 - Clip flag. `metadata.zygos.clipped` is true when the field ends with the
   `…[<n> bytes total]` suffix `clip()` appends, or a result's `bytes`
   exceeds `max_field_bytes`. The viewer shows that the payload is partial.
@@ -161,7 +167,8 @@ first reply?").
   driver and would need only that one field in its request
   (`src/worker/task.zig`); it is left off on purpose, so bench trials write
   none. The folder is created on the first line (mode 0700), and the file is created 0600: it
-  holds whole tool output.
+  holds whole tool output. Symlinks and non-regular files at the path are
+  refused, and an existing file with a wider mode is narrowed to the owner's read/write bits (at most 0600).
 - **When.** One append per line, closed before the turn goes on, so a killed
   run keeps every line written so far. Fail-open like the trace: an
   unwritable file never changes a turn's outcome.
