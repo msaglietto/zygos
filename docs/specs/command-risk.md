@@ -184,7 +184,11 @@ A piece is destructive when any of these holds.
   repository with hooks in the workspace. Trailing slashes and `.` components
   do not hide it (`cp -a repo/.git/. backup/`, `.git/./`), and the last
   component is matched like any path component, so a glob that could expand to
-  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). `cp .gitignore x`,
+  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). A source whose last
+  component holds a brace counts only if it also holds `git` (any case) or a
+  glob character: `cp -r {.git,x} dest/` and `cp -r x/{.g*,y} d/` ask, while
+  `cp -r src/{a,b} dest/`, `cp {a,b}.txt dest/` and `cp -r {src,tests} build/`
+  are fine. `cp .gitignore x`,
   `cp -r src/.github .` and `cp -r ../tmpl/.env* .` are fine. After `-t DIR`
   the sources are read option by option, so the argument of `-S` or `--suffix`
   (`cp -S .git -t backup file.txt`) is not a source. `rsync -n` and `--dry-run`
@@ -309,6 +313,9 @@ Not caught, by choice or for lack of a parser:
   `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`.
 - `tar -P`/`--absolute-names` extraction writes to the absolute paths named
   in the archive, which this scan cannot see: `tar -xPf a.tar` is not caught.
+- A `cp`, `rsync` or `scp` source that a brace expansion splits across `git`
+  (`{.g,x}it`, `.{g,x}it`) is not read as `.git`: the component holds no `git`
+  and no glob character. Crafted, left alone.
 - `mkdir -p src/{a,b}` asks: a brace operand is read as a possible `.git`
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.

@@ -1089,7 +1089,12 @@ fn endsGit(path: []const u8) bool {
     var p = std.mem.trimEnd(u8, path, "/");
     while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
     const cut = std.mem.lastIndexOfAny(u8, p, "/:");
-    return couldBeGit(if (cut) |c| p[c + 1 ..] else p);
+    const comp = if (cut) |c| p[c + 1 ..] else p;
+    // A brace source (`{a,b}.txt`, `src/{a,b}`) is an ordinary list of names:
+    // it counts only when it also holds `git` or a glob character.
+    if (std.mem.indexOfScalar(u8, comp, '{') != null and
+        std.ascii.indexOfIgnoreCase(comp, "git") == null and std.mem.indexOfAny(u8, comp, "*?[") == null) return false;
+    return couldBeGit(comp);
 }
 
 /// One destination operand: a path, or for rsync also a remote spec.
@@ -2394,6 +2399,15 @@ const table = [_]Row{
     .{ .cmd = "cd build || exit 1; rm -rf *", .want = bad },
     .{ .cmd = "cd frontend; npm run build; cd ..; rm -rf dist", .want = ok },
     .{ .cmd = "tar -xPf a.tar", .want = ok },
+    // a brace source asks only when it can spell .git
+    .{ .cmd = "cp -r src/{a,b} dest/", .want = ok },
+    .{ .cmd = "cp {a,b}.txt dest/", .want = ok },
+    .{ .cmd = "cp -r {src,tests} build/", .want = ok },
+    .{ .cmd = "cp -r {.git,x} dest/", .want = bad },
+    .{ .cmd = "cp -r x/{.g*,y} d/", .want = bad },
+    .{ .cmd = "cp -r {.GIT,x} dest/", .want = bad },
+    .{ .cmd = "rsync -a {src,tests} build/", .want = ok },
+    .{ .cmd = "rsync -a host:{.git,x} build/", .want = bad },
 };
 
 test "cp -t with many short sources is not an overflow" {
