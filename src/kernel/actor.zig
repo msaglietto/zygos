@@ -25,6 +25,7 @@ const invocation_mod = @import("invocation.zig");
 const trigger_mod = @import("trigger.zig");
 const channel_mod = @import("channel.zig");
 const types = @import("types.zig");
+const nesting = @import("nesting.zig");
 const sync = @import("sync.zig");
 
 const log = std.log.scoped(.actor);
@@ -466,6 +467,14 @@ pub const Actor = struct {
         };
         const iid = m.invocation_id orelse return; // fire-and-forget builtin
 
+        // The result is re-serialized into a frame: std.json's writer panics
+        // past 256 levels and the receiver refuses frames past max_nesting, so
+        // an embedder builtin's output gets the same depth check as any other
+        // forwarded value, with room for the frame around it.
+        if (nesting.nestsPast(out, nesting.max_nesting - nesting.wrap_headroom)) {
+            self.sendErrorResult(from, iid, m, "builtin_failed", "builtin result nested too deeply");
+            return;
+        }
         const result_value = json.parseFromSliceLeaky(json.Value, scratch, out, .{}) catch {
             self.sendErrorResult(from, iid, m, "builtin_failed", "builtin returned invalid JSON");
             return;
@@ -1084,6 +1093,41 @@ test "builtin dispatch runs in-process and answers on the same tick" {
     const res = p.value.invocationresult;
     try testing.expectEqualStrings("zygos::echo", res.function_id);
     try testing.expectEqual(@as(i64, 42), res.result.?.object.get("n").?.integer);
+}
+
+fn deepBuiltin(ctx: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8) catalog_mod.BuiltinError![]u8 {
+    const levels: *const usize = @ptrCast(@alignCast(ctx.?));
+    const buf = gpa.alloc(u8, levels.* * 2) catch return error.OutOfMemory;
+    @memset(buf[0..levels.*], '[');
+    @memset(buf[levels.*..], ']');
+    return buf;
+}
+
+test "a builtin result nested past the limit is builtin_failed, never forwarded to the writer" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+
+    var levels: usize = 300;
+    try h.actor.registerBuiltin("zygos::deep", "deep", &levels, &deepBuiltin);
+    try h.frame(widOf(2),
+        \\{"type":"invokefunction","invocation_id":"11111111-2222-3333-4444-555555555555",
+        \\ "function_id":"zygos::deep","data":{}}
+    , 0);
+    try testing.expectEqual(@as(usize, 1), h.fake.sent.items.len);
+    var p = try h.fake.parseAt(0);
+    defer p.deinit();
+    try testing.expectEqualStrings("builtin_failed", p.value.invocationresult.err.?.code);
+
+    // A result at the limit still goes through.
+    levels = nesting.max_nesting - 8;
+    try h.frame(widOf(2),
+        \\{"type":"invokefunction","invocation_id":"11111111-2222-3333-4444-555555555556",
+        \\ "function_id":"zygos::deep","data":{}}
+    , 0);
+    try testing.expectEqual(@as(usize, 2), h.fake.sent.items.len);
+    var ok = try h.fake.parseAt(1);
+    defer ok.deinit();
+    try testing.expect(ok.value.invocationresult.result != null);
 }
 
 test "builtin ctx reaches the call and persists across invocations" {
