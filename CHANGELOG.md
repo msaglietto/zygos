@@ -6,6 +6,21 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.5] - 2026-12-03
+
+### Changed
+
+These commands now ask under the built-in seed, and under a `.policy` rule with `.risk = .destructive`. Before, they ran without a prompt.
+
+- `git -c KEY=VALUE` and `git --config-env KEY=ENVVAR` with a key that runs a command: `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `sequence.editor`, `diff.external`, `diff.*.command`, `merge.*.driver`, `filter.*.clean`, `filter.*.smudge`, `filter.*.process`, `credential.helper`, and any `alias.*`. Keys compare ignoring case. `core.pager` set to `cat`, `less` or nothing still runs without a prompt, and so do keys such as `user.name`.
+- `cp` and `rsync` of a `.git` directory into the workspace (`cp -r ../x/.git .`, `rsync -a src/.git ./`).
+- `cd DIR; CMD` and `cd DIR` followed by a newline: the line also asks when CMD would delete or write outside the workspace (or delete a bare glob) if the `cd` failed (`cd sub; rm -rf ../x`). `cd DIR && CMD` is unchanged.
+- `tar` with `-C DIR` or `--directory DIR` that points outside the workspace or into `.git`, including `tar xzf a.tgz -C /opt`. `tar -x` with no `-C` is unchanged.
+- `scp` to a remote destination (`host:path`, `user@host:path`), and `scp` to a local destination outside the workspace or in `.git`.
+- `sort -o FILE`, `sort --output FILE`, `time -o FILE` and the output operand of `uniq IN OUT`, when the file is outside the workspace or in `.git`.
+- `git rm -r .` and other `git rm` with a whole-tree pathspec (`git rm --cached` and `git rm --dry-run` are unchanged), and `rm -rf */*` (a run of bare globs from the workspace root).
+- `ash`, `mksh`, `tcsh`, `csh`, `yash` and `posh` run with `-c`, with `-s`, or reading a script from stdin, like `bash` and `sh` already did.
+
 ## [8.1.4] - 2026-12-03
 
 ### Fixed
