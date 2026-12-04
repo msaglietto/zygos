@@ -185,15 +185,12 @@ A piece is destructive when any of these holds.
   repository with hooks in the workspace. Trailing slashes and `.` components
   do not hide it (`cp -a repo/.git/. backup/`, `.git/./`), and the last
   component is matched like any path component, so a glob that could expand to
-  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). One level of braces
-  in the last component is split into prefix + alternative + suffix, and each
-  word is matched that way: `cp -r {.git,x} dest/`, `cp -r x/{.g*,y} d/`,
-  `cp -r {.GIT,x} dest/`, `rsync -a host:{.git,x} build/`, `cp -r .{g,x}it .`
-  and `cp -r {.g,x}it .` ask, while `cp {.gitignore,.gitattributes} dest/`,
-  `cp -r tmpl/{.github,src} .`, `cp {a,b}*.txt dest/` and `cp -r {src,tests}
-  build/` are fine. Nested or unclosed braces, a second brace group in the same
-  component, more than 64 alternatives and a word longer than 512 bytes cannot
-  be split cleanly and count as `.git`. `cp .gitignore x`,
+  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). Braces are literal
+  text here: a source component with `{` or `}` counts only through a `*`, `?`
+  or `[` glob that matches `.git` as a dot-led pattern, so `cp
+  "build/${APP}-${VERSION}.zip" dist/`, `cp src/{foo,bar}.{c,h} lib/`, `cp
+  {a,b}*.txt dest/` and `cp -a 'templates/{{cookiecutter.project_slug}}'
+  staging/` are fine (see Known limits). `cp .gitignore x`,
   `cp -r src/.github .` and `cp -r ../tmpl/.env* .` are fine. After `-t DIR`
   the sources are read option by option, so the argument of `-S` or `--suffix`
   (`cp -S .git -t backup file.txt`) is not a source. `rsync -n` and `--dry-run`
@@ -321,6 +318,15 @@ Not caught, by choice or for lack of a parser:
   `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`.
 - `tar -P`/`--absolute-names` extraction writes to the absolute paths named
   in the archive, which this scan cannot see: `tar -xPf a.tar` is not caught.
+- A `cp`, `rsync` or `scp` source that a brace list or a parameter expansion
+  could spell as `.git` is not read as `.git`: `{.git,x}`, `{.GIT,x}`,
+  `host:{.git,x}`, `.{g,x}it`, `{.g,x}it`, `{x/.git,y}`, `{a,{b,.git}}`,
+  `{a,b}{c,.git}`, `.git{,.bak}`, `../t/{.github,.git}`, `repo/.git/{,hooks}`,
+  an unclosed `{a,b`, `x/{.g*,y}` and `${DIR}`. Braces are literal in this
+  check, because splitting them asked on ordinary names (`${VAR}`,
+  `{foo,bar}.{c,h}`, `{{cookiecutter.slug}}`). Crafted, left alone. (The
+  writers' own operands keep the older rule: a brace-led word is a possible
+  `.git`, see `mkdir -p src/{a,b}` below.)
 - `pager.<cmd>` (`git -c pager.log='rm -rf x' log`) is not read.
 - A persistent `git config KEY VALUE` (`git config core.pager 'rm -rf x'`)
   writes the key for every later git command and is not read.
@@ -422,7 +428,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: 761 commands in
+1. `table: a command line classifies as expected`: 777 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,

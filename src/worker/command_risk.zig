@@ -1086,58 +1086,17 @@ fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
 
 /// Whether the operand names a `.git` directory, or a glob that could: the last
 /// component, any case, ignoring trailing slashes, `.` components (`.git/.`,
-/// `.git/./`) and an rsync `host:` prefix.
+/// `.git/./`) and an rsync `host:` prefix. Braces are literal text here: a
+/// component with one is `.git` only through its `*`, `?` or `[` glob, matched
+/// as a dot-led pattern, so `${VAR}` and `{a,b}.c` are ordinary names. Linear
+/// in the operand, no allocation.
 fn endsGit(path: []const u8) bool {
-    var p = trimDots(path);
-    // One level of `{a,b,...}` is split into prefix + alternative + suffix and
-    // each word is judged on its own. Nested or unclosed braces, a second group
-    // in the same component, more than `max_brace_alts` alternatives and a word
-    // that does not fit the buffer cannot be split cleanly: they count as `.git`.
-    while (true) {
-        const open = std.mem.indexOfScalar(u8, p, '{') orelse return plainGit(p);
-        const close = std.mem.indexOfScalarPos(u8, p, open + 1, '}') orelse return true;
-        const inner = p[open + 1 .. close];
-        if (std.mem.indexOfScalar(u8, inner, '{') != null) return true;
-        const suffix = p[close + 1 ..];
-        // The braces sit before the last component: only what follows counts.
-        if (std.mem.indexOfAny(u8, suffix, "/:") != null) {
-            p = suffix;
-            continue;
-        }
-        if (std.mem.indexOfAny(u8, suffix, "{}") != null) return true;
-        const start = if (std.mem.lastIndexOfAny(u8, p[0..open], "/:")) |c| c + 1 else 0;
-        const prefix = p[start..open];
-        var buf: [512]u8 = undefined;
-        var count: usize = 0;
-        var it = std.mem.splitScalar(u8, inner, ',');
-        while (it.next()) |alt| {
-            count += 1;
-            if (count > max_brace_alts) return true;
-            const len = prefix.len + alt.len + suffix.len;
-            if (len > buf.len) return true;
-            @memcpy(buf[0..prefix.len], prefix);
-            @memcpy(buf[prefix.len..][0..alt.len], alt);
-            @memcpy(buf[prefix.len + alt.len ..][0..suffix.len], suffix);
-            if (plainGit(buf[0..len])) return true;
-        }
-        return false;
-    }
-}
-
-const max_brace_alts = 64;
-
-/// `path` without trailing slashes and `.` components (`a/.git/./` is `a/.git`).
-fn trimDots(path: []const u8) []const u8 {
     var p = std.mem.trimEnd(u8, path, "/");
     while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
-    return p;
-}
-
-/// Whether the last component of a path with no braces can be `.git`.
-fn plainGit(path: []const u8) bool {
-    const p = trimDots(path);
     const cut = std.mem.lastIndexOfAny(u8, p, "/:");
-    return couldBeGit(if (cut) |c| p[c + 1 ..] else p);
+    const comp = if (cut) |c| p[c + 1 ..] else p;
+    if (std.mem.indexOfAny(u8, comp, "{}") == null) return couldBeGit(comp);
+    return std.mem.indexOfAny(u8, comp, "*?[") != null and comp[0] == '.' and globMatchesGit(comp, ".git");
 }
 
 /// One destination operand: a path, or for rsync also a remote spec.
@@ -2457,11 +2416,11 @@ const table = [_]Row{
     .{ .cmd = "cp -r src/{a,b} dest/", .want = ok },
     .{ .cmd = "cp {a,b}.txt dest/", .want = ok },
     .{ .cmd = "cp -r {src,tests} build/", .want = ok },
-    .{ .cmd = "cp -r {.git,x} dest/", .want = bad },
-    .{ .cmd = "cp -r x/{.g*,y} d/", .want = bad },
-    .{ .cmd = "cp -r {.GIT,x} dest/", .want = bad },
+    .{ .cmd = "cp -r {.git,x} dest/", .want = ok }, // crafted: braces are literal
+    .{ .cmd = "cp -r x/{.g*,y} d/", .want = ok }, // crafted: the component starts with `{`
+    .{ .cmd = "cp -r {.GIT,x} dest/", .want = ok }, // crafted
     .{ .cmd = "rsync -a {src,tests} build/", .want = ok },
-    .{ .cmd = "rsync -a host:{.git,x} build/", .want = bad },
+    .{ .cmd = "rsync -a host:{.git,x} build/", .want = ok }, // crafted
     // round 2: one level of braces is split into its alternatives
     .{ .cmd = "cp ../other/{.gitignore,.editorconfig,.prettierrc} .", .want = ok },
     .{ .cmd = "cp ../other/.{gitignore,editorconfig} .", .want = ok },
@@ -2470,15 +2429,32 @@ const table = [_]Row{
     .{ .cmd = "cp -a {.gitignore,.github} template/", .want = ok },
     .{ .cmd = "cp {.gitignore,.gitattributes} dest/", .want = ok },
     .{ .cmd = "cp {a,b}*.txt dest/", .want = ok },
-    .{ .cmd = "cp -r .{g,x}it .", .want = bad },
-    .{ .cmd = "cp -r {.g,x}it .", .want = bad },
-    .{ .cmd = "cp -r ../t/{.github,.git} .", .want = bad },
-    .{ .cmd = "cp {x/.git,y} d/", .want = bad },
-    .{ .cmd = "cp .git{,.bak} d/", .want = bad },
-    .{ .cmd = "cp {a,{b,.git}} d/", .want = bad },
-    .{ .cmd = "cp {a,b d/", .want = bad },
-    .{ .cmd = "cp {a,b}{c,.git} d/", .want = bad },
+    // round 3: braces are literal text; only `*`, `?` and `[` globs count
+    .{ .cmd = "cp -r .{g,x}it .", .want = ok }, // crafted
+    .{ .cmd = "cp -r {.g,x}it .", .want = ok }, // crafted
+    .{ .cmd = "cp -r ../t/{.github,.git} .", .want = ok }, // crafted
+    .{ .cmd = "cp {x/.git,y} d/", .want = ok }, // crafted
+    .{ .cmd = "cp .git{,.bak} d/", .want = ok }, // crafted
+    .{ .cmd = "cp {a,{b,.git}} d/", .want = ok }, // crafted
+    .{ .cmd = "cp {a,b d/", .want = ok }, // crafted
+    .{ .cmd = "cp {a,b}{c,.git} d/", .want = ok }, // crafted
+    .{ .cmd = "cp -r repo/.git/{,hooks} d/", .want = ok }, // crafted
     .{ .cmd = "cp {a,b}/{c,d} dest/", .want = ok },
+    .{ .cmd = "cp \"build/${APP}-${VERSION}.zip\" dist/", .want = ok },
+    .{ .cmd = "cp \"${NAME}-${VERSION}.tar.gz\" release/", .want = ok },
+    .{ .cmd = "cp dist/${PKG}_${VER}.whl wheels/", .want = ok },
+    .{ .cmd = "rsync -a \"${SRC}${SUB}/\" build/", .want = ok },
+    .{ .cmd = "cp \"${NAME}.${EXT}\" out/", .want = ok },
+    .{ .cmd = "cp src/{foo,bar}.{c,h} lib/", .want = ok },
+    .{ .cmd = "cp {a,b}.{txt,md} dest/", .want = ok },
+    .{ .cmd = "rsync -av src/{a,b}.{c,h} build/", .want = ok },
+    .{ .cmd = "cp -t out/ src/{foo,bar}.{c,h}", .want = ok },
+    .{ .cmd = "cp -a 'templates/{{cookiecutter.project_slug}}' staging/", .want = ok },
+    .{ .cmd = "cp src/*.{ts,tsx} dest/", .want = ok },
+    .{ .cmd = "cp -r ../repo/.git .", .want = bad },
+    .{ .cmd = "cp -a repo/.git/. backup/", .want = bad },
+    .{ .cmd = "cp -r ../tmpl/.git* .", .want = bad },
+    .{ .cmd = "cp -r ../tmpl/.[g]it .", .want = bad },
     // command -v cd is a lookup, not a cd
     .{ .cmd = "cd build && command -v cd | cat && touch ../build.log", .want = ok },
     .{ .cmd = "cd build && command -V cd | cat && touch ../build.log", .want = ok },
