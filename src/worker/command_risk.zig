@@ -62,7 +62,12 @@ fn scan(pieces: []const Piece, skip: ?[]const bool) bool {
             st.list_cd = false;
             st.broken = false;
         }
-        if (skip) |s| if (s[idx]) continue;
+        if (skip) |s| if (s[idx]) {
+            // A `cd` taken to have failed moves nothing, but the shell still
+            // opens its redirects, from the directory the line began in.
+            if (targetsBad(&st, p)) return true;
+            continue;
+        };
         if (pieceDestructive(&st, p, next_or)) return true;
         // A `|` breaks the chain only for a `cd` that is itself a stage of the
         // pipeline: a pipeline after a completed `cd` inherits its directory.
@@ -72,10 +77,20 @@ fn scan(pieces: []const Piece, skip: ?[]const bool) bool {
     return false;
 }
 
-/// Whether the piece runs `cd` or `pushd` (after assignments and `!`).
+/// Whether the piece runs `cd` or `pushd` (after assignments, `!` and the
+/// `command` and `builtin` wrappers with their options).
 fn isCdPiece(p: Piece) bool {
+    var name_buf: [128]u8 = undefined;
+    var after_wrapper = false;
     for (p.words) |w| {
         if (isAssignment(w) or in(&prefix_words, w)) continue;
+        if (after_wrapper and (isFlag(w) or std.mem.eql(u8, w, "--"))) continue;
+        if (lower(&name_buf, basename(w))) |lw| {
+            if (std.mem.eql(u8, lw, "command") or std.mem.eql(u8, lw, "builtin")) {
+                after_wrapper = true;
+                continue;
+            }
+        }
         const b = basename(w);
         return std.mem.eql(u8, b, "cd") or std.mem.eql(u8, b, "pushd");
     }
@@ -644,12 +659,18 @@ fn commandLookup(args: []const []const u8) bool {
     return found;
 }
 
-fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
-    // dash opens the targets of a `&>` piece in the parent shell, which a `cd`
-    // earlier in the list never moved.
+/// Whether a redirect of the piece writes outside the workspace or into `.git`.
+/// dash opens the targets of a `&>` piece in the parent shell, which a `cd`
+/// earlier in the list never moved.
+fn targetsBad(st: *const State, piece: Piece) bool {
     var tst = st.*;
     if (piece.amp_redir) tst.depth = @min(tst.depth, tst.list_start);
     for (piece.targets) |t| if (writeBad(&tst, t)) return true;
+    return false;
+}
+
+fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
+    if (targetsBad(st, piece)) return true;
 
     var ws = piece.words;
     var name_buf: [128]u8 = undefined;
@@ -691,7 +712,7 @@ fn pieceDestructive(st: *State, piece: Piece, next_or: bool) bool {
 
     if (in(&always_destructive, cmd) or std.mem.startsWith(u8, cmd, "mkfs") or std.mem.startsWith(u8, cmd, "newfs")) return true;
     if (in(&unreadable_cmds, cmd)) return true;
-    if (in(&shells, cmd)) return shellDestructive(args);
+    if (in(&shells, cmd)) return shellDestructive(cmd, args);
 
     // Everything below needs allocation-free scans only; the operand lists
     // are small, so a fixed stack arena keeps `pieceDestructive` infallible.
@@ -834,8 +855,10 @@ fn cd(st: *State, ops: []const []const u8) void {
 
 /// Short options of a shell that take no argument. `c` and `s` are judged
 /// first and `o`/`O` take one; every other letter is one this scan does not
-/// understand (fish `-C CMD` runs a command).
-const shell_flags = "abehiklmnrtuvxBEHPT";
+/// understand (fish `-C CMD` runs a command). `f` is bash's noglob and csh's
+/// "skip the startup file"; for fish it takes a feature list, so it is not
+/// understood there.
+const shell_flags = "abefhiklmnrtuvxBEHPT";
 const shell_long = [_][]const u8{ "--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--debugger", "--noediting", "--version", "--help" };
 
 /// `sh -c ...` and a shell reading its script from stdin cannot be read
@@ -843,7 +866,7 @@ const shell_long = [_][]const u8{ "--login", "--noprofile", "--norc", "--posix",
 /// the model wrote and the operator can read; it is the one shell form left
 /// alone. Options are `-x` or `+x` clusters; an option not understood is
 /// destructive.
-fn shellDestructive(args: []const []const u8) bool {
+fn shellDestructive(shell: []const u8, args: []const []const u8) bool {
     // `bash --version` and `bash --help` print and exit; with anything else
     // beside them the shell may still read a script or stdin.
     if (args.len == 1 and (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "--help"))) return false;
@@ -871,6 +894,7 @@ fn shellDestructive(args: []const []const u8) bool {
                     k += 1;
                     break;
                 }
+                if (b == 'f' and std.mem.eql(u8, shell, "fish")) return true;
                 if (std.mem.indexOfScalar(u8, shell_flags, b) == null) return true;
             }
             continue;
@@ -961,10 +985,12 @@ fn destLongArg(cmd: []const u8, flag: []const u8) bool {
 /// operand is a possible target and each is judged.
 fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args: []const []const u8) bool {
     if (!std.mem.eql(u8, cmd, "rsync")) {
-        if (targetDir(args)) |dir| return writeBad(st, dir) or cpGitSource(cmd, a, args);
+        if (targetDir(args)) |dir| return writeBad(st, dir) or cpGitSource(cmd, args);
     }
     var ops: std.ArrayList([]const u8) = .empty;
     var every = false;
+    // `rsync -n` and `--dry-run` copy nothing, so a `.git` source is harmless.
+    var dry_run = false;
     const short_arg = destShortArg(cmd);
     const is_install = std.mem.eql(u8, cmd, "install");
     var literal = false;
@@ -982,6 +1008,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
         if (ops.items.len > 0) every = true;
         if (w[1] == '-') {
             if (is_install and lp(w, "--directory")) every = true;
+            if (std.mem.eql(u8, cmd, "rsync") and std.mem.eql(u8, w, "--dry-run")) dry_run = true;
             if (std.mem.eql(u8, cmd, "rsync") and longIn(w, &rsync_long_write)) {
                 // The log and batch files rsync writes are targets of their own.
                 const value = if (std.mem.indexOfScalar(u8, w, '=')) |eq|
@@ -995,6 +1022,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
         var idx: usize = 1;
         while (idx < w.len) : (idx += 1) {
             if (is_install and w[idx] == 'd') every = true;
+            if (std.mem.eql(u8, cmd, "rsync") and w[idx] == 'n') dry_run = true;
             if (std.mem.indexOfScalar(u8, short_arg, w[idx]) != null) {
                 if (idx + 1 == w.len) k += 1;
                 break;
@@ -1004,7 +1032,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
     if (ops.items.len == 0) return false;
     const is_rsync = std.mem.eql(u8, cmd, "rsync");
     // A `.git` source copied into the workspace makes a repository with hooks.
-    if (is_rsync or std.mem.eql(u8, cmd, "cp")) {
+    if ((is_rsync and !dry_run) or std.mem.eql(u8, cmd, "cp")) {
         for (ops.items[0 .. ops.items.len - 1]) |o| if (endsGit(o)) return true;
     }
     // `ln -s TARGET` links it as the basename of TARGET in the cwd.
@@ -1021,20 +1049,47 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
     return false;
 }
 
-/// `cp -t DIR SRC...`: every operand is a source, so a `.git` among them is judged.
-fn cpGitSource(cmd: []const u8, a: std.mem.Allocator, args: []const []const u8) bool {
+/// `cp -t DIR SRC...`: every operand is a source, so a `.git` among them is
+/// judged. Options are read in order, so the argument of `-S` or `-t` is not an
+/// operand; nothing is allocated.
+fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
     if (!std.mem.eql(u8, cmd, "cp")) return false;
-    const ops = operands(a, args) catch return true;
-    for (ops) |o| if (endsGit(o)) return true;
+    const short_arg = destShortArg(cmd);
+    var literal = false;
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const w = args[k];
+        if (!literal and std.mem.eql(u8, w, "--")) {
+            literal = true;
+            continue;
+        }
+        if (literal or !isFlag(w)) {
+            if (endsGit(w)) return true;
+            continue;
+        }
+        if (w[1] == '-') {
+            if (destLongArg(cmd, w)) k += 1;
+            continue;
+        }
+        var idx: usize = 1;
+        while (idx < w.len) : (idx += 1) {
+            if (std.mem.indexOfScalar(u8, short_arg, w[idx]) != null) {
+                if (idx + 1 == w.len) k += 1;
+                break;
+            }
+        }
+    }
     return false;
 }
 
-/// Whether the operand names a `.git` directory: the last component, any case,
-/// ignoring trailing slashes and an rsync `host:` prefix.
+/// Whether the operand names a `.git` directory, or a glob that could: the last
+/// component, any case, ignoring trailing slashes, `.` components (`.git/.`,
+/// `.git/./`) and an rsync `host:` prefix.
 fn endsGit(path: []const u8) bool {
-    const p = std.mem.trimEnd(u8, path, "/");
+    var p = std.mem.trimEnd(u8, path, "/");
+    while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
     const cut = std.mem.lastIndexOfAny(u8, p, "/:");
-    return std.ascii.eqlIgnoreCase(if (cut) |c| p[c + 1 ..] else p, ".git");
+    return couldBeGit(if (cut) |c| p[c + 1 ..] else p);
 }
 
 /// One destination operand: a path, or for rsync also a remote spec.
@@ -1105,13 +1160,16 @@ fn gitDestructive(st: *const State, args: []const []const u8) bool {
         return false;
     }
     if (std.mem.eql(u8, sub, "rm")) {
-        // `--cached` keeps the files and `--dry-run` removes nothing; both spelled in full.
+        // `--cached` keeps the files and `--dry-run` removes nothing; both spelled
+        // in full. So does `-n`, alone or in a cluster (`-rn`), before the `--`.
         for (rest) |a| {
             if (std.mem.eql(u8, a, "--")) break;
             if (std.mem.eql(u8, a, "--cached") or std.mem.eql(u8, a, "--dry-run")) return false;
+            if (isFlag(a) and a[1] != '-' and std.mem.indexOfScalar(u8, a, 'n') != null) return false;
         }
         return dotPathspec(rest);
     }
+    if (std.mem.eql(u8, sub, "clone")) return cloneConfigRuns(rest);
     if (std.mem.eql(u8, sub, "reset")) {
         for (rest) |a| {
             if (std.mem.eql(u8, a, "--")) break;
@@ -1156,8 +1214,11 @@ fn gitDestructive(st: *const State, args: []const []const u8) bool {
 /// Whether the config pair `KEY=VALUE` of `git -c` (or `KEY=ENVVAR` of
 /// `--config-env`, when `env` is set) makes git run a command: a key that names
 /// a program, any `alias.*` (a plain alias can name `reset --hard`), or a `!`
-/// anywhere. Keys compare in lower case, as git does. `core.pager` set to `cat`,
-/// `less` or nothing is safe; with `--config-env` the value is unknown.
+/// anywhere. Keys compare in lower case, as git does. A value that runs nothing
+/// is safe: `core.pager` set to `cat`, nothing, or `less` with only plain `-`
+/// flags; `core.editor` or `sequence.editor` set to `true` or `:`; an empty
+/// `credential.helper` (it clears the list). With `--config-env` the value is
+/// unknown.
 fn gitConfigRuns(pair: []const u8, env: bool) bool {
     if (std.mem.indexOfScalar(u8, pair, '!') != null) return true;
     const eq = std.mem.indexOfScalar(u8, pair, '=');
@@ -1166,13 +1227,73 @@ fn gitConfigRuns(pair: []const u8, env: bool) bool {
     const key = lower(&buf, pair[0 .. eq orelse pair.len]) orelse return true;
     if (std.mem.eql(u8, key, "core.pager")) {
         if (env) return true;
-        return !(value.len == 0 or std.mem.eql(u8, value, "cat") or std.mem.eql(u8, value, "less"));
+        return !(value.len == 0 or std.mem.eql(u8, value, "cat") or plainLess(value));
     }
-    if (in(&.{ "core.fsmonitor", "core.sshcommand", "core.editor", "sequence.editor", "diff.external", "credential.helper" }, key)) return true;
+    if (std.mem.eql(u8, key, "core.editor") or std.mem.eql(u8, key, "sequence.editor")) {
+        return env or !(std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, ":"));
+    }
+    if (std.mem.eql(u8, key, "credential.helper") or keyBetween(key, "credential.", ".helper")) {
+        return env or eq == null or value.len > 0;
+    }
+    if (in(&.{ "core.fsmonitor", "core.sshcommand", "diff.external" }, key)) return true;
     if (std.mem.startsWith(u8, key, "alias.")) return true;
     return keyBetween(key, "diff.", ".command") or keyBetween(key, "merge.", ".driver") or
-        keyBetween(key, "credential.", ".helper") or keyBetween(key, "filter.", ".clean") or
-        keyBetween(key, "filter.", ".smudge") or keyBetween(key, "filter.", ".process");
+        keyBetween(key, "filter.", ".clean") or keyBetween(key, "filter.", ".smudge") or
+        keyBetween(key, "filter.", ".process");
+}
+
+/// `less`, or `less` followed only by words of `-` flags (`less -FRX`,
+/// `less --tabs=4`) made of letters, digits and `-_=.`: no shell syntax.
+fn plainLess(value: []const u8) bool {
+    var it = std.mem.splitScalar(u8, value, ' ');
+    if (!std.mem.eql(u8, it.next().?, "less")) return false;
+    while (it.next()) |word| {
+        if (word.len == 0) continue;
+        if (word[0] != '-') return false;
+        for (word) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '=' or c == '.')) return false;
+    }
+    return true;
+}
+
+fn cloneValueRuns(pair: []const u8) bool {
+    return gitConfigRuns(pair, false);
+}
+
+/// `git clone -c KEY=VALUE`, `--config KEY=VALUE` and `--config=KEY=VALUE` set
+/// config for the new repository and the clone itself: judged like `git -c`.
+/// Short clusters are read left to right (`-qc KEY=VALUE`); `-b`, `-o`, `-u` and
+/// `-j` take an argument, which ends the cluster. Words after `--` are operands.
+fn cloneConfigRuns(args: []const []const u8) bool {
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const a = args[k];
+        if (std.mem.eql(u8, a, "--")) break;
+        if (!isFlag(a)) continue;
+        if (a[1] == '-') {
+            if (!lp(a, "--config")) continue;
+            if (std.mem.indexOfScalar(u8, a, '=')) |eq| {
+                if (gitConfigRuns(a[eq + 1 ..], false)) return true;
+            } else {
+                k += 1;
+                if (k < args.len and cloneValueRuns(args[k])) return true;
+            }
+            continue;
+        }
+        var idx: usize = 1;
+        while (idx < a.len) : (idx += 1) {
+            if (std.mem.indexOfScalar(u8, "boujc", a[idx]) == null) continue;
+            if (a[idx] == 'c') {
+                if (idx + 1 < a.len) {
+                    if (gitConfigRuns(a[idx + 1 ..], false)) return true;
+                } else {
+                    k += 1;
+                    if (k < args.len and cloneValueRuns(args[k])) return true;
+                }
+            } else if (idx + 1 == a.len) k += 1;
+            break;
+        }
+    }
+    return false;
 }
 
 /// `section.NAME.variable`: `key` starts with `prefix`, ends with `suffix` and has
@@ -1328,11 +1449,50 @@ fn optionTargetBad(st: *const State, args: []const []const u8, takes: []const u8
 /// Short `tar` options that take an argument, besides `C`.
 const tar_takes = "fbLNTXIFKVHg";
 
-/// `tar -C DIR` and `--directory DIR` name where members are written: judged as
-/// a write target. Without one, `tar -x` writes into the current directory.
+/// Whether `-C DIR` names where `tar` writes: it does when extracting. Creating,
+/// listing, appending or updating (`c`, `t`, `r`, `u`, `--create`, `--list`,
+/// `--append`, `--update`) read `DIR` as a source directory. No mode, or one this
+/// scan does not know, stays judged. Short modes are read in a cluster up to
+/// the first letter that takes an argument (`-czf`, `-Cdir`), and in the first
+/// word of the old style (`tar czf a.tgz`).
+fn tarWritesDir(args: []const []const u8) bool {
+    var other = false;
+    var start: usize = 0;
+    if (args.len > 0 and !isFlag(args[0]) and !std.mem.eql(u8, args[0], "--")) {
+        for (args[0]) |c| switch (c) {
+            'x' => return true,
+            'c', 't', 'r', 'u' => other = true,
+            else => {},
+        };
+        start = 1;
+    }
+    for (args[start..]) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
+        if (!isFlag(a)) continue;
+        if (a[1] == '-') {
+            if (lp(a, "--extract") or std.mem.eql(u8, a, "--get")) return true;
+            if (in(&.{ "--create", "--list", "--append", "--update" }, a)) other = true;
+            continue;
+        }
+        for (a[1..]) |c| {
+            if (c == 'C' or std.mem.indexOfScalar(u8, tar_takes, c) != null) break;
+            switch (c) {
+                'x' => return true,
+                'c', 't', 'r', 'u' => other = true,
+                else => {},
+            }
+        }
+    }
+    return !other;
+}
+
+/// `tar -C DIR`, `--directory DIR` and bsdtar's `--cd DIR` name where members
+/// are written: judged as a write target when extracting (`tarWritesDir`).
+/// Without one, `tar -x` writes into the current directory.
 /// The old style (`tar xzf a.tgz -C /opt`) has a first word of letters with no
 /// dash; each of its letters that takes an argument reads the next word.
 fn tarDestructive(st: *const State, args: []const []const u8) bool {
+    if (!tarWritesDir(args)) return false;
     var rest = args;
     if (args.len > 0 and !isFlag(args[0]) and !std.mem.eql(u8, args[0], "--")) {
         var k: usize = 1;
@@ -1347,7 +1507,8 @@ fn tarDestructive(st: *const State, args: []const []const u8) bool {
         }
         rest = args[k..];
     }
-    return optionTargetBad(st, rest, tar_takes, 'C', "--directory");
+    return optionTargetBad(st, rest, tar_takes, 'C', "--directory") or
+        optionTargetBad(st, rest, tar_takes, 'C', "--cd");
 }
 
 /// `scp SRC... DEST`: a DEST on another host (`host:path`, `user@host:path`,
@@ -1356,6 +1517,7 @@ fn tarDestructive(st: *const State, args: []const []const u8) bool {
 fn scpDestructive(st: *const State, args: []const []const u8) bool {
     var dest: []const u8 = "";
     var n: usize = 0;
+    var git_source = false;
     var literal = false;
     var k: usize = 0;
     while (k < args.len) : (k += 1) {
@@ -1365,6 +1527,9 @@ fn scpDestructive(st: *const State, args: []const []const u8) bool {
             continue;
         }
         if (literal or !isFlag(w)) {
+            // The operand before this one was a source: a `.git` copied into the
+            // workspace makes a repository with hooks.
+            if (n > 0 and endsGit(dest)) git_source = true;
             dest = w;
             n += 1;
             continue;
@@ -1378,6 +1543,7 @@ fn scpDestructive(st: *const State, args: []const []const u8) bool {
         }
     }
     if (n < 2) return false;
+    if (git_source) return true;
     if (remoteSpec(dest) or std.mem.startsWith(u8, dest, "scp://")) return true;
     return writeBad(st, dest);
 }
@@ -1972,7 +2138,7 @@ const table = [_]Row{
     .{ .cmd = "git -c CORE.PAGER=evil log", .want = bad },
     .{ .cmd = "git -c core.pager=evil log", .want = bad },
     .{ .cmd = "git -c core.editor=vim commit", .want = bad },
-    .{ .cmd = "git -c sequence.editor=true rebase -i HEAD~2", .want = bad },
+    .{ .cmd = "git -c sequence.editor=true rebase -i HEAD~2", .want = ok },
     .{ .cmd = "git -c diff.external=x diff", .want = bad },
     .{ .cmd = "git -c diff.foo.command=x diff", .want = bad },
     .{ .cmd = "git -c merge.foo.driver=x merge b", .want = bad },
@@ -2117,7 +2283,130 @@ const table = [_]Row{
     .{ .cmd = "ash script.sh", .want = ok },
     .{ .cmd = "mksh script.sh", .want = ok },
     .{ .cmd = "csh script.csh", .want = ok },
+    // round 1 review: a failed cd still opens the redirects of a later cd
+    .{ .cmd = "cd build; cd artifacts > ../cd.log; echo done", .want = bad },
+    .{ .cmd = "cd build; cd out > log.txt", .want = ok },
+    .{ .cmd = "cd build; cd out > log.txt; echo done", .want = ok },
+    .{ .cmd = "cd build; cd out 2> ../err; echo done", .want = bad },
+    // command and builtin in front of cd
+    .{ .cmd = "command cd build; touch ../build.log", .want = bad },
+    .{ .cmd = "builtin cd sub; rm -rf ../x", .want = bad },
+    .{ .cmd = "command -- cd sub; rm -rf ../x", .want = bad },
+    .{ .cmd = "command cd build; touch build.log", .want = ok },
+    .{ .cmd = "builtin cd sub; rm -rf build", .want = ok },
+    // tar -C is a write target only when extracting
+    .{ .cmd = "tar -czf out.tgz -C /tmp/build .", .want = ok },
+    .{ .cmd = "tar -czf release.tgz -C ../dist .", .want = ok },
+    .{ .cmd = "tar -C /var/log -czf logs.tgz .", .want = ok },
+    .{ .cmd = "tar -cf - -C /opt/app . | gzip > app.tgz", .want = ok },
+    .{ .cmd = "tar --create --file out.tar --directory ../shared .", .want = ok },
+    .{ .cmd = "tar -tzf a.tgz -C /tmp", .want = ok },
+    .{ .cmd = "tar -rf a.tar -C /tmp x", .want = ok },
+    .{ .cmd = "tar --list -f a.tar --directory /tmp", .want = ok },
+    .{ .cmd = "tar czf out.tgz -C /tmp/build .", .want = ok },
+    .{ .cmd = "tar -xf a.tar --directory=/tmp", .want = bad },
+    .{ .cmd = "tar --extract -f a.tar --directory /opt", .want = bad },
+    .{ .cmd = "tar --get -f a.tar -C /opt", .want = bad },
+    .{ .cmd = "tar -f a.tar -C /opt", .want = bad },
+    .{ .cmd = "tar -C /opt -f a.tar", .want = bad },
+    .{ .cmd = "tar -xzf a.tgz -C /opt", .want = bad },
+    // bsdtar --cd is -C
+    .{ .cmd = "tar -xf a.tar --cd /tmp/x", .want = bad },
+    .{ .cmd = "tar -xf a.tar --cd=/tmp/x", .want = bad },
+    .{ .cmd = "tar -xf a.tar --cd build", .want = ok },
+    .{ .cmd = "tar -cf a.tar --cd /tmp x", .want = ok },
+    // a .git source with trailing dot components, or a glob that could be .git
+    .{ .cmd = "cp -a repo/.git/. backup/", .want = bad },
+    .{ .cmd = "cp -a repo/.git/./ backup/", .want = bad },
+    .{ .cmd = "cp -a repo/.git// backup/", .want = bad },
+    .{ .cmd = "rsync -a repo/.git/. backup/", .want = bad },
+    .{ .cmd = "cp -r ../tmpl/.git* .", .want = bad },
+    .{ .cmd = "cp -r ../tmpl/.[g]it .", .want = bad },
+    .{ .cmd = "cp -a repo/. backup/", .want = ok },
+    .{ .cmd = "cp -r src/.github/. dest", .want = ok },
+    .{ .cmd = "cp -r ../tmpl/.env* .", .want = ok },
+    .{ .cmd = "cp -n repo/.git backup/", .want = bad },
+    // scp judges a .git source like rsync
+    .{ .cmd = "scp -r host:repo/.git .", .want = bad },
+    .{ .cmd = "scp -r host:repo/.git/. .", .want = bad },
+    .{ .cmd = "scp -r host:repo/src .", .want = ok },
+    .{ .cmd = "scp -r host:repo/.gitignore .", .want = ok },
+    // rsync -n and --dry-run copy nothing
+    .{ .cmd = "rsync -an repo/.git/ backup/", .want = ok },
+    .{ .cmd = "rsync -n -a repo/.git backup/", .want = ok },
+    .{ .cmd = "rsync --dry-run -a repo/.git backup/", .want = ok },
+    .{ .cmd = "rsync -a repo/.git/ backup/", .want = bad },
+    .{ .cmd = "rsync -an --log-file=../r.log repo/.git backup/", .want = bad },
+    .{ .cmd = "rsync -an repo/ /tmp/backup/", .want = bad },
+    .{ .cmd = "rsync -e ssh repo/.git backup/", .want = bad },
+    // cp option arguments are not operands
+    .{ .cmd = "cp -S .git -t backup file.txt", .want = ok },
+    .{ .cmd = "cp --suffix=.git -t backup file.txt", .want = ok },
+    .{ .cmd = "cp --suffix .git --target-directory=backup file.txt", .want = ok },
+    .{ .cmd = "cp -t backup -S .bak .git", .want = bad },
+    .{ .cmd = "cp -t backup repo/.git", .want = bad },
+    .{ .cmd = "cp -t backup -- .git", .want = bad },
+    // git -c values that run nothing
+    .{ .cmd = "git -c credential.helper= fetch", .want = ok },
+    .{ .cmd = "git -c credential.https://h.example/.helper= fetch", .want = ok },
+    .{ .cmd = "git -c credential.helper fetch", .want = bad },
+    .{ .cmd = "git --config-env=credential.helper=HELPER fetch", .want = bad },
+    .{ .cmd = "git -c core.editor=true rebase --continue", .want = ok },
+    .{ .cmd = "git -c core.editor=: commit --amend", .want = ok },
+    .{ .cmd = "git -c sequence.editor=: rebase -i HEAD~2", .want = ok },
+    .{ .cmd = "git -c core.editor=true2 commit", .want = bad },
+    .{ .cmd = "git --config-env=core.editor=true commit", .want = bad },
+    .{ .cmd = "git -c core.pager='less -R' log", .want = ok },
+    .{ .cmd = "git -c core.pager='less -FRX' log", .want = ok },
+    .{ .cmd = "git -c core.pager='less; rm -rf x' log", .want = bad },
+    .{ .cmd = "git -c core.pager='less -R;rm' log", .want = bad },
+    .{ .cmd = "git -c 'core.pager=less -R $(x)' log", .want = bad },
+    .{ .cmd = "git -c core.pager='lessx -R' log", .want = bad },
+    // git clone takes config options too
+    .{ .cmd = "git clone -c core.sshCommand=/tmp/x https://example.com/r", .want = bad },
+    .{ .cmd = "git clone --config core.sshCommand=/tmp/x https://example.com/r", .want = bad },
+    .{ .cmd = "git clone --config=core.sshCommand=/tmp/x https://example.com/r", .want = bad },
+    .{ .cmd = "git clone https://example.com/r -c alias.x=status", .want = bad },
+    .{ .cmd = "git clone -qc core.fsmonitor=x https://example.com/r", .want = bad },
+    .{ .cmd = "git clone -ccore.sshCommand=x https://example.com/r", .want = bad },
+    .{ .cmd = "git clone -c core.autocrlf=false https://example.com/r", .want = ok },
+    .{ .cmd = "git clone --config core.autocrlf=false https://example.com/r", .want = ok },
+    .{ .cmd = "git clone --depth 1 -b main https://example.com/r", .want = ok },
+    .{ .cmd = "git clone https://example.com/r", .want = ok },
+    // git rm -n is a dry run
+    .{ .cmd = "git rm -r -n .", .want = ok },
+    .{ .cmd = "git rm -rn .", .want = ok },
+    .{ .cmd = "git rm -nr .", .want = ok },
+    .{ .cmd = "git rm -r -- . -n", .want = bad },
+    .{ .cmd = "git rm -rf .", .want = bad },
+    // csh and tcsh -f skips the startup file and still runs a named script
+    .{ .cmd = "csh -f build.csh", .want = ok },
+    .{ .cmd = "tcsh -f build.csh", .want = ok },
+    .{ .cmd = "bash -f x.sh", .want = ok },
+    .{ .cmd = "csh -f", .want = bad },
+    .{ .cmd = "csh -fc 'rm -rf /'", .want = bad },
+    .{ .cmd = "tcsh -fc 'ls'", .want = bad },
+    .{ .cmd = "cat x | csh -f", .want = bad },
+    .{ .cmd = "fish -f x script.fish", .want = bad },
+    // known limits, pinned: accepted false positives and an ordinary miss
+    .{ .cmd = "if cd sub; then rm -rf ../x; fi", .want = bad },
+    .{ .cmd = "set -e; cd build; rm -rf *", .want = bad },
+    .{ .cmd = "cd build || exit 1; rm -rf *", .want = bad },
+    .{ .cmd = "cd frontend; npm run build; cd ..; rm -rf dist", .want = ok },
+    .{ .cmd = "tar -xPf a.tar", .want = ok },
 };
+
+test "cp -t with many short sources is not an overflow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cmd: std.ArrayList(u8) = .empty;
+    try cmd.appendSlice(arena, "cp -t dir");
+    for (0..160) |n| try cmd.print(arena, " f{d}", .{n});
+    try std.testing.expectEqual(ok, classify(arena, cmd.items));
+    try cmd.appendSlice(arena, " repo/.git");
+    try std.testing.expectEqual(bad, classify(arena, cmd.items));
+}
 
 test "globMatchesGit stays linear on a long run of stars" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

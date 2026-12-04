@@ -8,18 +8,18 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ## [8.1.5] - 2026-12-03
 
-### Changed
+### Fixed
 
-These commands now ask under the built-in seed, and under a `.policy` rule with `.risk = .destructive`. Before, they ran without a prompt.
+The bash risk classifier let these commands through without a prompt. Each now classifies as destructive, so it asks under the built-in seed. A `.policy` rule with `.risk = .destructive` matches them too and gives its own verdict: it prompts when that verdict is `.ask`, and allows or denies when it is `.allow` or `.deny`.
 
-- `git -c KEY=VALUE` and `git --config-env KEY=ENVVAR` with a key that runs a command: `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `sequence.editor`, `diff.external`, `diff.*.command`, `merge.*.driver`, `filter.*.clean`, `filter.*.smudge`, `filter.*.process`, `credential.helper`, and any `alias.*`. Keys compare ignoring case. `core.pager` set to `cat`, `less` or nothing still runs without a prompt, and so do keys such as `user.name`.
-- `cp` and `rsync` of a `.git` directory into the workspace (`cp -r ../x/.git .`, `rsync -a src/.git ./`).
-- `cd DIR; CMD` and `cd DIR` followed by a newline: the line also asks when CMD would delete or write outside the workspace (or delete a bare glob) if the `cd` failed (`cd sub; rm -rf ../x`). `cd DIR && CMD` is unchanged.
-- `tar` with `-C DIR` or `--directory DIR` that points outside the workspace or into `.git`, including `tar xzf a.tgz -C /opt`. `tar -x` with no `-C` is unchanged.
+- `git -c KEY=VALUE` and `git --config-env KEY=ENVVAR` with a key that runs a command: `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `sequence.editor`, `diff.external`, `diff.*.command`, `merge.*.driver`, `filter.*.clean`, `filter.*.smudge`, `filter.*.process`, `credential.helper`, `credential.*.helper`, and any `alias.*`. Keys compare ignoring case. Values that run nothing still go through without a prompt: `core.pager` set to `cat`, nothing, `less` or `less` with plain `-` flags (`less -FRX`), `core.editor` or `sequence.editor` set to `true` or `:`, an empty `credential.helper` or `credential.*.helper`, and keys such as `user.name`. `git clone -c KEY=VALUE`, `--config KEY=VALUE` and `--config=KEY=VALUE` are judged the same way.
+- `cp`, `rsync` and `scp` of a `.git` directory into the workspace (`cp -r ../x/.git .`, `rsync -a src/.git ./`, `scp -r host:repo/.git .`), including with trailing `/.` components (`cp -a repo/.git/. backup/`) or a glob that could expand to `.git` (`cp -r ../tmpl/.git* .`). `rsync -n` and `--dry-run` copy nothing and are not flagged, and the argument of `cp -S` or `--suffix` is no longer taken for a source.
+- `cd DIR; CMD` and `cd DIR` followed by a newline: the line also asks when CMD would delete or write outside the workspace (or delete a bare glob) if the `cd` failed (`cd sub; rm -rf ../x`), and when a later `cd` piece redirects outside from the original directory (`cd build; cd artifacts > ../cd.log`). `command cd` and `builtin cd` count as `cd`. `cd DIR && CMD` is unchanged.
+- `tar -C DIR`, `--directory DIR` and `--cd DIR` that point outside the workspace or into `.git` when `tar` extracts, including `tar xzf a.tgz -C /opt`. `tar -x` with no `-C` is unchanged, and so is `tar` that creates, lists, appends or updates (`tar -czf out.tgz -C /tmp/build .`), where `-C` names a source directory.
 - `scp` to a remote destination (`host:path`, `user@host:path`), and `scp` to a local destination outside the workspace or in `.git`.
 - `sort -o FILE`, `sort --output FILE`, `time -o FILE` and the output operand of `uniq IN OUT`, when the file is outside the workspace or in `.git`.
-- `git rm -r .` and other `git rm` with a whole-tree pathspec (`git rm --cached` and `git rm --dry-run` are unchanged), and `rm -rf */*` (a run of bare globs from the workspace root).
-- `ash`, `mksh`, `tcsh`, `csh`, `yash` and `posh` run with `-c`, with `-s`, or reading a script from stdin, like `bash` and `sh` already did.
+- `git rm -r .` and other `git rm` with a whole-tree pathspec (`git rm --cached`, `git rm --dry-run` and `git rm -n` are unchanged), and `rm -rf */*` (a run of bare globs from the workspace root).
+- `ash`, `mksh`, `tcsh`, `csh`, `yash` and `posh` run with `-c`, with `-s`, or reading a script from stdin, like `bash` and `sh` already did. `csh -f script.csh`, `tcsh -f script.csh` and `bash -f script.sh` run a named script file and are left alone, like `bash script.sh`.
 
 ## [8.1.4] - 2026-12-03
 

@@ -1212,7 +1212,7 @@ mutate "command_risk: cp judges its destination" "$CR" \
   "s#if \\(!every\\) return destBad\\(st, is_rsync, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
-  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\) or cpGitSource\\(cmd, a, args\\);\n##"
+  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\) or cpGitSource\\(cmd, args\\);\n##"
 
 mutate "command_risk: dd is irreversible" "$CR" \
   "s#always_destructive = \\[_\\]\\[\\]const u8\\{ \x22dd\x22, #always_destructive = [_][]const u8{ #"
@@ -1257,10 +1257,10 @@ mutate "command_risk: a command word with a variable is unreadable" "$CR" \
   "s#    if \\(std\\.mem\\.indexOfScalar\\(u8, word, \x27\x24\x27\\) != null\\) return true;\n##"
 
 mutate "command_risk: a shell is judged" "$CR" \
-  "s#return shellDestructive\\(args\\);#return false;#"
+  "s#return shellDestructive\\(cmd, args\\);#return false;#"
 
 mutate "command_risk: sh -c is unreadable" "$CR" \
-  "s#if \\(b == \x27c\x27 or b == \x27s\x27\\) return true;##; s#= \x22abehiklm#= \x22cabehiklm#"
+  "s#if \\(b == \x27c\x27 or b == \x27s\x27\\) return true;##; s#= \x22abefhiklm#= \x22cabefhiklm#"
 
 mutate "command_risk: a shell that reads stdin is unreadable" "$CR" \
   "s#\\}\n    return true;\n\\}\n\n/// The \x60-t DIR\x60 operand#}\n    return false;\n}\n\n/// The \x60-t DIR\x60 operand#"
