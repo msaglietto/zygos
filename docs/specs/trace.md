@@ -129,12 +129,39 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   survives. A shape rule replaces `Bearer` tokens, `sk-`, `ghp_`, `gho_`,
   `github_pat_`, `xoxb-`, `xoxp-` keys and `AKIA` key ids. It is a
   best-effort scrub of a log that already holds the text, not a guarantee.
-  A quoted JSON key on one line, with a plain `"` before it, counts by the
-  name it spells even when it writes bytes as `\uXXXX`, so a key that spells `token` that way
-  has its quoted value replaced. The value closes at the first quote with
-  an even run of backslashes before it only where the older rules find no
-  match or a shorter one (`\u`-escaped keys, and values the older rule cut
-  short); where the older rule's span runs further, it is kept.
+  A quoted JSON key counts by the name it spells even when it writes bytes
+  as `\uXXXX`, so a key that spells `token` that way has its quoted value
+  replaced. A quote is read at an escape depth d from 0 to 3: a maximal run
+  of 2^d - 1 backslashes and a `"` (`"`, `\"`, `\\\"`, `\\\\\\\"`), so a
+  payload serialized up to three times is seen. Key, `:` and value share one
+  depth. Spaces and tabs may sit around the colon, and so may a line break:
+  a raw CR or LF at depth 0, or `\n`, `\r` or `\t` written with 2^(d-1)
+  backslashes at depth 1 and up. The value closes at the first quote that
+  closes depth d: a quote with more backslashes is content, one with fewer
+  means the string around it ended and nothing is redacted. A raw line
+  break inside the value, or an `\n` or `\r` written at a shallower level,
+  also stops it. A value that runs to the end of the input is redacted up
+  to the end, or up to a trailing `…[<n> bytes total]` suffix. The span is
+  used only where the older rules find no match or a shorter one
+  (`\u`-escaped keys, values the older rule cut short, pairs split by a line
+  break, escaped keys); where the older rule's span runs further, it is kept.
+  A pair on one line at depth 0 with a closed value is taken as it stands.
+  Any other pair (one that crosses a line break, sits at depth 1 or deeper,
+  or is cut off) must also look like JSON on both sides. Before the key
+  stands a `{`, or a `,` that follows a value (a closing quote at the same
+  depth, `}`, `]`, a digit, `true`, `false` or `null`). After a closed value
+  comes `}`, the end of the input, or a `,` followed by a quote at the same
+  depth or the end of the input.
+  Known limits, accepted: a quoted YAML key under another key, with its
+  value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of
+  the input with no `{` or `,` before it; depth 4 or more; a depth-1 line
+  break written as a raw LF; a `\u000a` line break; a cut-off value that
+  runs into a line break; single-quoted keys; and the older rule's quirk
+  where a value ending in an escaped backslash runs into the next field,
+  which only ever redacts more. A secret-looking name such as `keyboard`
+  inside real JSON is masked, as the older rule does on one line, and a
+  pair cut off in the middle of an object is masked to the end of the
+  input. YAML, prose and a pair at the start of the input are left alone.
 - Clip flag. `metadata.zygos.clipped` is true when the field ends with the
   `…[<n> bytes total]` suffix `clip()` appends, or a result's `bytes`
   exceeds `max_field_bytes`. The viewer shows that the payload is partial.
@@ -225,7 +252,11 @@ first reply?").
   `password`, ...) is replaced whole. A line with nothing to hide is written
   byte for byte. The scrub is best effort: it does not know a secret that
   has no key-like name or prefix. The system prompt and tool-call inputs are
-  scrubbed like the rest.
+  scrubbed like the rest. A string that does not parse as JSON (cut off by
+  the output clip, or JSON written over several lines and then cut) is
+  scrubbed as text by the same rules, including the line-break and
+  escape-depth rules above, so a pretty-printed `"password":` with its value
+  on the next line is hidden there too.
 - **Size.** At most 8 MiB per file (`transcript.max_bytes`); a writer that
   opens a file a resumed turn already wrote counts those bytes, and one that
   opens a file already at the cap writes nothing but the `end` line. The line
