@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.6] - 2026-12-04
+
+### Fixed
+
+- `grep` that hits its time limit after printing some matches now returns those matches, followed by `[... grep timed out after N s; the matches above are the ones found so far and the list may be incomplete; narrow "path" or "include" ...]`. Before, the matches were thrown away and the reply was only the timeout error, which is still the reply when grep had found nothing yet. A record the deadline cut in half is dropped, never shown (except a line longer than a shown line, which comes back cut, so a one-line file past the 1 MiB output cap still returns its match with the size note; a capped run with nothing to show reports the cap, not "No matches"), and grep now runs with `--line-buffered` so it flushes each line; matches it had not yet flushed can still be missing. Errors grep reported come before the timeout note.
+- On Linux the `grep` child's address space is capped at 1 GiB, best effort and never above a limit already in force, so a runaway allocation fails inside the child. A grep that dies with `memory exhausted`, `out of memory` or `cannot allocate memory` (judged on the message part of the diagnostic, so a file named like one is not mistaken) and no match now answers `grep failed: grep: memory exhausted (grep ran out of memory; use a simpler pattern or narrow "path" or "include")`, and with matches it keeps them and adds the usual error note. macOS does not enforce the limit reliably, so nothing is capped there beyond the time limit and the 1 MiB output read. On Linux one huge line can reach the cap and end a recursive search early.
+- A file name that contains a newline is now shown as one path, with the newline written `\n`, by `grep` and `glob`, also when the workspace root itself holds a newline. Before, it printed as two lines, so the second half looked like a separate path. `grep` now runs with `--null`, and its stdout is read as strict `PATH\0LINE:TEXT\n` records; a stdout line that is not one (old GNU grep's `Binary file X matches`) is kept as a note. Its stderr has its own pipe, so a `grep:` diagnostic can no longer be taken for, or swallow part of, a match, and a diagnostic that names a file with a newline is one error, not a match.
+
 ## [8.1.5] - 2026-12-03
 
 ### Fixed
