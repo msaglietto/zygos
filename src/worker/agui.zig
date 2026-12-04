@@ -588,67 +588,527 @@ fn baseSpan(s: []const u8, p: usize) ?Span {
     return namedValue(s, p) orelse shapedSecret(s, p);
 }
 
-/// The value of a quoted JSON pair `"name":"value"` on one line when a plain
-/// quote (no backslash before it) opens at `i`, the name looks secret, and
-/// the base rules do not already cover it. The name may spell bytes as
-/// `\uXXXX`. Only spaces and tabs sit around the colon. The value closes at
-/// the first quote with an even backslash run before it, and no raw line
-/// break may come first. It reaches only what the base rules leave alone:
-/// any base match inside the pair that is not within the value makes this
-/// return null.
-fn jsonField(s: []const u8, i: usize) ?Span {
-    if (s[i] != '"' or (i > 0 and s[i - 1] == '\\')) return null;
+/// Deepest escape level a quote is read at: a payload serialized three
+/// times, where a quote is seven backslashes and a quote.
+const max_quote_depth = 3;
 
-    // The key, entered once at its opening quote. A full buffer is checked
-    // and cut back to the tail that a word spanning the cut would need.
-    var name_buf: [256]u8 = undefined;
-    var n: usize = 0;
-    var secret = false;
-    var k = i + 1;
-    while (k < s.len and s[k] != '"') {
-        var ch = s[k];
-        var width: usize = 1;
-        if (!isIdent(ch)) {
-            ch = escapedIdent(s, k) orelse return null;
-            width = 6;
-        }
-        if (n == name_buf.len) {
-            secret = secret or isSecretName(name_buf[0..n]);
-            const keep = longest_secret_name - 1;
-            std.mem.copyForwards(u8, name_buf[0..keep], name_buf[n - keep .. n]);
-            n = keep;
-        }
-        name_buf[n] = ch;
-        n += 1;
-        k += width;
+fn pow2(d: usize) usize {
+    return @as(usize, 1) << @as(u6, @intCast(d));
+}
+
+/// The escape depth of the quote token that starts at `i`: a maximal run of
+/// 2^d - 1 backslashes (none for d = 0) and a `"`. Null when `i` starts no
+/// such token or d is past `max_quote_depth`.
+fn quoteDepth(s: []const u8, i: usize) ?usize {
+    if (i >= s.len or (s[i] != '"' and s[i] != '\\')) return null;
+    if (i > 0 and s[i - 1] == '\\') return null;
+    var run: usize = 0;
+    while (run < 8 and i + run < s.len and s[i + run] == '\\') run += 1;
+    if (i + run >= s.len or s[i + run] != '"') return null;
+    if (!std.math.isPowerOfTwo(run + 1)) return null;
+    const d: usize = @ctz(run + 1);
+    return if (d <= max_quote_depth) d else null;
+}
+
+/// The depth a `"` at `q` closes: the trailing zero bits of the whole
+/// backslash run before it, plus one. The run is counted in full, because a
+/// value that ends in literal backslashes has a long one at depth 2 and 3.
+/// Linear: it is called once per pair that already parsed, for the quote
+/// before the comma before its key, and each quote is that for one key only.
+fn closeDepth(s: []const u8, q: usize) usize {
+    var run: usize = 0;
+    while (q > run and s[q - 1 - run] == '\\') run += 1;
+    return @ctz(run + 1);
+}
+
+/// Whether `s[at..]` starts a gap byte at depth `d`: a space or tab, at
+/// depth 0 a raw CR or LF, and at depth 1 and up a line break or tab written
+/// as 2^(d-1) backslashes and `n`, `r` or `t`. Returns the gap's width, and
+/// sets `crossed` for a line break.
+fn gapAt(s: []const u8, at: usize, d: usize, crossed: *bool) usize {
+    const c = s[at];
+    if (c == ' ' or c == '\t') return 1;
+    if (d == 0) {
+        if (c != '\n' and c != '\r') return 0;
+        crossed.* = true;
+        return 1;
     }
-    if (k >= s.len) return null;
-    if (!secret and !isSecretName(name_buf[0..n])) return null;
+    if (c != '\\') return 0;
+    const w = pow2(d - 1);
+    var run: usize = 0;
+    while (run <= w and at + run < s.len and s[at + run] == '\\') run += 1;
+    if (run != w or at + run >= s.len) return 0;
+    const e = s[at + run];
+    if (e != 'n' and e != 'r' and e != 't') return 0;
+    if (e != 't') crossed.* = true;
+    return run + 1;
+}
 
-    var j = skipSpaces(s, k + 1);
+fn skipGap(s: []const u8, from: usize, d: usize, crossed: *bool) usize {
+    var k = from;
+    while (k < s.len) {
+        const w = gapAt(s, k, d, crossed);
+        if (w == 0) break;
+        k += w;
+    }
+    return k;
+}
+
+/// `skipGap` run backwards: the end of what lies before the gap that ends
+/// at `end`.
+fn skipGapBack(s: []const u8, end: usize, d: usize) usize {
+    var e = end;
+    while (e > 0) {
+        const c = s[e - 1];
+        if (c == ' ' or c == '\t' or (d == 0 and (c == '\n' or c == '\r'))) {
+            e -= 1;
+            continue;
+        }
+        if (d == 0 or (c != 'n' and c != 'r' and c != 't')) break;
+        const w = pow2(d - 1);
+        var run: usize = 0;
+        while (run <= w and e - 1 > run and s[e - 2 - run] == '\\') run += 1;
+        if (run != w) break;
+        e -= run + 1;
+    }
+    return e;
+}
+
+fn isNumberByte(c: u8) bool {
+    return std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "-+.eE", c) != null;
+}
+
+/// Whether `t` is one whole JSON number: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+fn isJsonNumber(t: []const u8) bool {
+    var i: usize = 0;
+    if (i < t.len and t[i] == '-') i += 1;
+    if (i >= t.len or !std.ascii.isDigit(t[i])) return false;
+    if (t[i] == '0') {
+        i += 1;
+    } else {
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    }
+    if (i < t.len and t[i] == '.') {
+        i += 1;
+        const from = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == from) return false;
+    }
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        i += 1;
+        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+        const from = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == from) return false;
+    }
+    return i == t.len;
+}
+
+/// Where the string whose closing quote is at `q` opens at depth `d`: the
+/// first depth-`d` quote token before it, skipping deeper (content) quotes.
+/// A shallower quote or a raw line break means it is no string. Linear: the
+/// scan covers the one string before one comma before one key, and a quote
+/// token is that string's closing quote for at most one key, so no two scans
+/// cross the same bytes.
+fn stringStart(s: []const u8, q: usize, d: usize) ?usize {
+    if (closeDepth(s, q) != d) return null;
+    var k = q;
+    while (k > 0) {
+        k -= 1;
+        if (s[k] == '\n' or s[k] == '\r') return null;
+        if ((s[k] == 'n' or s[k] == 'r') and k > 0 and s[k - 1] == '\\') {
+            // A line break written at a shallower level ends the string.
+            var run: usize = 0;
+            while (run < k and s[k - 1 - run] == '\\') run += 1;
+            if (@ctz(run) < d) return null;
+        }
+        if (s[k] != '"') continue;
+        const level = closeDepth(s, k);
+        if (level == d) return k - (pow2(d) - 1);
+        if (level < d) return null;
+    }
+    return null;
+}
+
+/// Where the whole JSON number, `true`, `false` or `null` that ends at `e`
+/// starts. A number is the maximal run of number bytes, and all of it.
+fn literalStart(s: []const u8, e: usize) ?usize {
+    for ([_][]const u8{ "true", "false", "null" }) |word| {
+        if (std.mem.endsWith(u8, s[0..e], word)) return e - word.len;
+    }
+    var q = e;
+    while (q > 0 and isNumberByte(s[q - 1])) q -= 1;
+    return if (q < e and isJsonNumber(s[q..e])) q else null;
+}
+
+/// Whether the key whose opening token starts at `i` stands where a JSON
+/// pair does: after a `{`, after a `}` or `]` and a `,`, or after a `,` that
+/// follows a member value. A member value comes after a `:`, so the string
+/// (a closing quote at depth `d`), number, `true`, `false` or `null` before
+/// the `,` must itself follow a `:` over the depth-`d` gap.
+fn pairOpens(s: []const u8, i: usize, d: usize) bool {
+    var e = skipGapBack(s, i, d);
+    if (e == 0) return false;
+    if (s[e - 1] == '{') return true;
+    if (s[e - 1] != ',') return false;
+    e = skipGapBack(s, e - 1, d);
+    if (e == 0) return false;
+    const b = s[e - 1];
+    if (b == '}' or b == ']') return true;
+    const start = (if (b == '"') stringStart(s, e - 1, d) else literalStart(s, e)) orelse return false;
+    const g = skipGapBack(s, start, d);
+    return g > 0 and s[g - 1] == ':';
+}
+
+/// Whether `s` from `e` up to `limit` is only backslashes: a clip cut inside
+/// an escape (the `\` of `\n`, or of the next key's `\"`).
+fn onlyBackslashesTo(s: []const u8, e: usize, limit: usize) bool {
+    var k = e;
+    while (k < limit and s[k] == '\\') k += 1;
+    return k >= limit;
+}
+
+/// Whether the pair whose value token ends before `from` is followed by what
+/// closes a JSON pair: `}`, the end of the input, or a `,` and then another
+/// quote token at depth `d` or the end of the input. A trailing clip suffix
+/// is the end of the input, and so is a stub of backslashes before it.
+fn pairCloses(s: []const u8, from: usize, d: usize) bool {
+    const limit = clipSuffixStart(s) orelse s.len;
+    var ignored = false;
+    var e = skipGap(s, from, d, &ignored);
+    if (onlyBackslashesTo(s, e, limit) or s[e] == '}') return true;
+    if (s[e] != ',') return false;
+    e = skipGap(s, e + 1, d, &ignored);
+    if (onlyBackslashesTo(s, e, limit)) return true;
+    return if (quoteDepth(s, e)) |qd| qd == d else false;
+}
+
+/// The length of the value bytes `v` at depth `d` once each escape sequence
+/// the innermost string writes is decoded: `\\`, `\"` and `\n` are one byte,
+/// and `\uXXXX` is the UTF-8 length of its character (1 to 3 bytes; a
+/// surrogate pair, high then low, is one 4-byte character).
+fn decodedLen(v: []const u8, d: usize) usize {
+    const u = pow2(d); // backslashes that write one backslash
+    var n: usize = 0;
+    var k: usize = 0;
+    while (k < v.len) {
+        if (v[k] != '\\') {
+            n += 1;
+            k += 1;
+            continue;
+        }
+        var r: usize = 0;
+        while (k + r < v.len and v[k + r] == '\\') r += 1;
+        k += r;
+        if (k < v.len and v[k] == '"') {
+            // A content quote: m backslash characters (m odd), then the quote.
+            k += 1;
+            n += if ((r + 1) % (2 * u) == 0) ((r + 1) / u) / 2 else r + 1;
+        } else if (k + 5 <= v.len and v[k] == 'u' and hex4(v, k + 1) != null and splitEscapeRun(r, u) != null) {
+            // A `\uXXXX` after literal backslash pairs. The escape may be an
+            // outer serializer's: fewer backslashes than this depth uses for
+            // a backslash, but still one character.
+            const split = splitEscapeRun(r, u).?;
+            n += split.pairs;
+            k += 1;
+            n += unicodeEscapeLen(v, &k, split.escape);
+        } else if (r % u != 0) {
+            n += r;
+        } else {
+            const m = r / u;
+            n += m / 2;
+            if (m % 2 == 1 and k < v.len) {
+                // `\c` is one byte; `\uXXXX` is the bytes of its character.
+                const was_u = v[k] == 'u';
+                k += 1;
+                if (was_u) {
+                    n += unicodeEscapeLen(v, &k, u);
+                } else {
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+/// A run of `r` backslashes before a `u` at a depth where one backslash
+/// character is `u` backslashes, split into literal backslashes (`pairs` is
+/// how many they decode to) and the run of the escape itself, a power of two
+/// no longer than `u`. Null when the run does not split that way.
+fn splitEscapeRun(r: usize, u: usize) ?struct { pairs: usize, escape: usize } {
+    if (r == 0) return null;
+    var escape = r % u;
+    var chars = r / u; // literal backslash characters
+    if (escape == 0) {
+        escape = u;
+        chars -= 1;
+    }
+    if (!std.math.isPowerOfTwo(escape) or chars % 2 != 0) return null;
+    return .{ .pairs = chars / 2, .escape = escape };
+}
+
+/// The code of the four hex digits at `v[at..]`, if they are four.
+fn hex4(v: []const u8, at: usize) ?u32 {
+    if (at + 4 > v.len) return null;
+    var code: u32 = 0;
+    for (v[at .. at + 4]) |c| {
+        const digit = std.fmt.charToDigit(c, 16) catch return null;
+        code = code * 16 + digit;
+    }
+    return code;
+}
+
+/// The UTF-8 length of the `\uXXXX` whose `u` was just read (`k` is past it),
+/// and moves `k` past the digits. A surrogate pair, whose second `u` follows
+/// `run` backslashes (one backslash character written at this depth), is one
+/// 4-byte character.
+fn unicodeEscapeLen(v: []const u8, k: *usize, run: usize) usize {
+    const code = hex4(v, k.*) orelse return 1;
+    k.* += 4;
+    if (code >= 0xD800 and code <= 0xDBFF) {
+        const second = k.* + run + 1;
+        if (second + 4 <= v.len and v[second - 1] == 'u') {
+            const all_slashes = for (v[k.*..][0..run]) |c| {
+                if (c != '\\') break false;
+            } else true;
+            const low = hex4(v, second) orelse 0;
+            if (all_slashes and low >= 0xDC00 and low <= 0xDFFF) {
+                k.* = second + 4;
+                return 4;
+            }
+        }
+        return 3;
+    }
+    return if (code < 0x80) 1 else if (code < 0x800) 2 else 3;
+}
+
+/// `end` is where the value's bytes stop, `next` where the scan goes on.
+const Value = struct { end: usize, next: usize, closed: bool };
+
+/// Where a value that opened at `start` ends at depth `d`. A quote whose run
+/// closes depth `d` ends it; a deeper one is content; a shallower one means
+/// the string holding this one ended, and a raw line break (or one written
+/// at a shallower level) is not allowed inside a string. A value that runs
+/// to the end of the input stops before a trailing `…[<n> bytes total]`.
+fn valueEnd(s: []const u8, start: usize, d: usize) ?Value {
+    var run: usize = 0;
+    for (s[start..], start..) |c, k| {
+        switch (c) {
+            '\\' => run += 1,
+            '\n', '\r' => return null,
+            '"' => {
+                const level: usize = @ctz(run + 1);
+                if (level == d) return .{ .end = k - (pow2(d) - 1), .next = k + 1, .closed = true };
+                if (level < d) return null;
+                run = 0;
+            },
+            'n', 'r' => {
+                if (run > 0 and @ctz(run) < d) return null;
+                run = 0;
+            },
+            else => run = 0,
+        }
+    }
+    const cut = clipSuffixStart(s) orelse s.len;
+    return .{ .end = if (cut >= start) cut else s.len, .next = s.len, .closed = false };
+}
+
+/// Longest byte count `trace.clip` can write: a usize has 20 digits.
+const max_clip_digits = 20;
+
+/// Where a trailing `…[<digits> bytes total]` starts, if `s` ends with one.
+/// Constant time: it reads the tail and at most `max_clip_digits` digits, so
+/// a caller may ask once per pair without a rescan of a long digit run.
+fn clipSuffixStart(s: []const u8) ?usize {
+    const tail = " bytes total]";
+    if (!std.mem.endsWith(u8, s, tail)) return null;
+    const digits_end = s.len - tail.len;
+    var i = digits_end;
+    while (i > 0 and digits_end - i <= max_clip_digits and std.ascii.isDigit(s[i - 1])) i -= 1;
+    if (i == digits_end or digits_end - i > max_clip_digits) return null;
+    if (!std.mem.endsWith(u8, s[0..i], "…[")) return null;
+    return i - "…[".len;
+}
+
+/// The value of a quoted JSON pair `"name":"value"` when a quote token at
+/// depth d (see `quoteDepth`) opens at `i`, the name looks secret, and the
+/// base rules do not already cover it. The name may spell bytes as `\uXXXX`.
+/// Spaces and tabs sit around the colon, and so does a line break (raw at
+/// depth 0, escaped at depth 1 and up). The value closes at the first quote
+/// that closes depth d.
+///
+/// A pair on one line at depth 0 whose value closes is taken as is. Any
+/// other pair, one that crosses a line break, sits in an escaped payload, or
+/// is cut off at the end of the input, must also stand in JSON: after `{` or
+/// after `,` and a value, and (when it closes) before `}`, `,` and a quote
+/// token, or the end of the input. YAML and prose do not meet that.
+///
+/// It never masks less than the base rules. A base match that starts in the
+/// value and runs past it extends the span to its end. A match in the key
+/// (the tail of `secret:production_db`) starts the span early, on the checked
+/// paths; on one line at depth 0 the pair is left to the base rules.
+fn jsonField(s: []const u8, i: usize) ?Span {
+    const d = quoteDepth(s, i) orelse return null;
+    const token = pow2(d);
+
+    // The key, entered once at its opening token, up to its closing quote at
+    // this depth. Each backslash run is read whole, then the byte after it.
+    var name: NameBuf = .{};
+    // A key with a space or any other byte outside the identifier set counts
+    // only where the JSON around the pair is checked.
+    var spaced = false;
+    var loose = false;
+    var k = i + token;
+    var key_end: usize = 0;
+    while (true) {
+        if (k >= s.len) return null;
+        const c = s[k];
+        if (c != '"' and c != '\\') {
+            if (c == ' ') {
+                spaced = true;
+            } else if (!isIdent(c)) {
+                // A raw line break ends a key.
+                if (c == '\n' or c == '\r') return null;
+                loose = true;
+            }
+            name.push(c);
+            k += 1;
+            continue;
+        }
+        var run: usize = 0;
+        while (k + run < s.len and s[k + run] == '\\') run += 1;
+        const q = k + run;
+        if (q >= s.len) return null;
+        if (s[q] == '"') {
+            // A quote closes the level its backslash run says: this depth
+            // ends the key, a deeper one is content, a shallower one means
+            // the string around the key ended.
+            const level: usize = @ctz(run + 1);
+            if (level < d) return null;
+            if (level == d) {
+                for (0..run - (token - 1)) |_| name.push('\\');
+                if (run > token - 1) loose = true;
+                key_end = q + 1;
+                break;
+            }
+            for (0..run) |_| name.push('\\');
+            name.push('"');
+            loose = true;
+            k = q + 1;
+            continue;
+        }
+        // A line break written at a shallower level ends the key.
+        if ((s[q] == 'n' or s[q] == 'r') and run > 0 and @ctz(run) < d) return null;
+        // A `\u` escape is literal backslash pairs, then a run of 1, 2, 4 or
+        // 8 backslashes (no more than this depth writes) and the `\uXXXX`.
+        const split = if (run > 0 and q + 5 <= s.len and s[q] == 'u' and hex4(s, q + 1) != null)
+            splitEscapeRun(run, token)
+        else
+            null;
+        if (split) |sp| {
+            // The escape spells an identifier byte, a space (u0020), or some
+            // other character, which is one byte that no secret name holds;
+            // its hex digits never join the name.
+            if (sp.pairs > 0) loose = true;
+            for (0..sp.pairs) |_| name.push('\\');
+            if (escapedIdent(s, q - 1)) |e| {
+                name.push(e);
+            } else if (std.mem.eql(u8, s[q + 1 ..][0..4], "0020")) {
+                spaced = true;
+                name.push(' ');
+            } else {
+                loose = true;
+                name.push(0);
+            }
+            k = q + 5;
+        } else if (run % token == 0 and (run / token) % 2 == 1 and std.mem.indexOfScalar(u8, "tnrbf/", s[q]) != null) {
+            // A short escape (`\t`, `\n`...) at this depth's width: one byte
+            // that is no part of a name, after any literal backslash pairs.
+            loose = true;
+            for (0..(run / token - 1) / 2) |_| name.push('\\');
+            name.push(0);
+            k = q + 1;
+        } else {
+            // Not an escape: the whole run is key bytes, not decoded again
+            // from the middle.
+            loose = true;
+            for (0..run) |_| name.push('\\');
+            k = q;
+        }
+    }
+    if (!name.isSecret()) return null;
+
+    var crossed = false;
+    var j = skipGap(s, key_end, d, &crossed);
     if (j >= s.len or s[j] != ':') return null;
-    j = skipSpaces(s, j + 1);
-    if (j >= s.len or s[j] != '"') return null;
-    const start = j + 1;
-    const end = jsonClose(s, start) orelse return null;
+    j = skipGap(s, j + 1, d, &crossed);
+    if ((quoteDepth(s, j) orelse return null) != d) return null;
+    const start = j + token;
+    const value = valueEnd(s, start, d) orelse return null;
+    const end = value.end;
     const all_digits = for (s[start..end]) |c| {
         if (!std.ascii.isDigit(c)) break false;
     } else true;
-    if (end - start < 8 or all_digits) return null;
+    const checked = crossed or d > 0 or !value.closed;
+    // The 8-byte minimum counts what the escapes decode to on the checked
+    // paths; a closed pair on one line at depth 0 counts raw bytes.
+    const len = if (checked) decodedLen(s[start..end], d) else end - start;
+    if (len < 8 or all_digits) return null;
+    if ((spaced or loose) and !checked) return null;
+    if (checked) {
+        if (!pairOpens(s, i, d)) return null;
+        if (value.closed and !pairCloses(s, value.next, d)) return null;
+    }
 
-    // Walk the base rules the way `redact` does: a match inside the pair
-    // must lie within the value, and its end is where the walk goes on.
+    // Walk the base rules the way `redact` does; the end of a match is where
+    // the walk goes on. A match that starts in the value and runs past it (a
+    // name inside the value, whose own value is the next field) grows the
+    // span to its end. A match that starts before the value (the tail of a
+    // key such as `secret:production_db`) moves the span's start back to it,
+    // so the text from there through the value is one mask.
+    var span_start = start;
+    var span_end = end;
     var p = i + 1;
-    while (p < end) {
+    while (p < span_end) {
         const base = baseSpan(s, p) orelse {
             p += 1;
             continue;
         };
-        if (base.start < start or base.end > end) return null;
+        if (base.start < start) {
+            // A closed pair on one line at depth 0 stays as the base rules
+            // have it: they mask the key's tail, this does not.
+            if (!checked) return null;
+            span_start = @min(span_start, base.start);
+        }
+        span_end = @max(span_end, base.end);
         p = @max(base.end, p + 1);
     }
-    return .{ .start = start, .end = end };
+    return .{ .start = span_start, .end = span_end };
 }
+
+/// The decoded bytes of a key, for the secret-name check. A full buffer is
+/// checked and cut back to the tail that a word spanning the cut would need.
+const NameBuf = struct {
+    buf: [256]u8 = undefined,
+    n: usize = 0,
+    secret: bool = false,
+
+    fn push(self: *NameBuf, ch: u8) void {
+        if (self.n == self.buf.len) {
+            self.secret = self.secret or isSecretName(self.buf[0..self.n]);
+            const keep = longest_secret_name - 1;
+            std.mem.copyForwards(u8, self.buf[0..keep], self.buf[self.n - keep .. self.n]);
+            self.n = keep;
+        }
+        self.buf[self.n] = ch;
+        self.n += 1;
+    }
+
+    fn isSecret(self: *const NameBuf) bool {
+        return self.secret or isSecretName(self.buf[0..self.n]);
+    }
+};
 
 const longest_secret_name = blk: {
     var longest: usize = 0;
@@ -661,25 +1121,6 @@ fn isSecretName(name: []const u8) bool {
         if (std.ascii.indexOfIgnoreCase(name, kw) != null) return true;
     }
     return false;
-}
-
-/// Where the value that opens at `start` ends: the first quote with an even
-/// run of backslashes before it. The returned index is where the closing
-/// quote is. A string holds no raw line break, so one ends the search.
-fn jsonClose(s: []const u8, start: usize) ?usize {
-    var run: usize = 0;
-    for (s[start..], start..) |c, k| {
-        switch (c) {
-            '\\' => run += 1,
-            '\n', '\r' => return null,
-            '"' => {
-                if (run % 2 == 0) return k;
-                run = 0;
-            },
-            else => run = 0,
-        }
-    }
-    return null;
 }
 
 const key_prefixes = [_][]const u8{ "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-" };
@@ -1133,14 +1574,541 @@ test "redact: a secret name spelled with \\u escapes is still a secret name" {
     try expectRedacted(benign, benign);
 }
 
+test "redact: a secret JSON value on the line after its key is redacted inside an object" {
+    const cases = [_][2][]const u8{
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"\n}", "{\n  \"password\":\n    \"[REDACTED]\"\n}" },
+        .{ "{\"password\"\n:\n\"hunter2hunter2\"}", "{\"password\"\n:\n\"[REDACTED]\"}" },
+        .{ "{\"password\"\r\n:\r\n\"hunter2hunter2\"}", "{\"password\"\r\n:\r\n\"[REDACTED]\"}" },
+        .{ "{\"password\": \n \"hunter2hunter2\"}", "{\"password\": \n \"[REDACTED]\"}" },
+        .{ "{\"password\":\"x\",\"api_key\":\n  \"abcdefgh1234\"}", "{\"password\":\"x\",\"api_key\":\n  \"[REDACTED]\"}" },
+        .{ "{\"secret\":\n\"abcdefgh\"\n,\"next\":1}", "{\"secret\":\n\"[REDACTED]\"\n,\"next\":1}" },
+        .{
+            "{\"password\":\n\"hunter2hunter2\",\n\"api_key\":\n\"abcdefgh1234\"}",
+            "{\"password\":\n\"[REDACTED]\",\n\"api_key\":\n\"[REDACTED]\"}",
+        },
+        .{ "{\"enabled\": true,\n \"token\":\n \"abcdefgh1234\"}", "{\"enabled\": true,\n \"token\":\n \"[REDACTED]\"}" },
+        .{ "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}", "{\"key_path\":\n\"[REDACTED]\",\"status\":\"ready\"}" },
+        .{ "```json\n{\n  \"api_key\":\n    \"abcdefgh1234\"\n}\n```", "```json\n{\n  \"api_key\":\n    \"[REDACTED]\"\n}\n```" },
+        // Cut after the value, or inside it: a pair cut mid-object is masked to the end.
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"", "{\n  \"password\":\n    \"[REDACTED]\"" },
+        .{ "{\n  \"password\":\n    \"hunter2hun", "{\n  \"password\":\n    \"[REDACTED]" },
+        // A secret-looking name in real JSON is masked, as the base rules do on one line.
+        .{ "{\"keyboard\":\n  \"Use arrow keys to navigate.\"}", "{\"keyboard\":\n  \"[REDACTED]\"}" },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a key and value split by escaped line breaks in a serialized payload are redacted" {
+    try expectRedacted(
+        \\{"output":"{\"password\"\n:\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"password\"\n:\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"exit_code":0,"output":"{\n  \"api_key\":\n    \"[REDACTED]\"\n}"}
+    ,
+        \\{"exit_code":0,"output":"{\n  \"api_key\":\n    \"abcdefgh1234\"\n}"}
+    );
+    // The value ends at its real closing quote: an escaped backslash before it.
+    try expectRedacted(
+        \\{"output":"{\"key_path\":\n\"[REDACTED]\",\"s\":1}"}
+    ,
+        \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+    );
+    // A run of three backslashes before a quote is a content quote.
+    try expectRedacted(
+        \\{"o":"{\"api_key\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"o":"{\"api_key\":\n\"abc\\\"defghij\"}"}
+    );
+}
+
+fn deepPair(comptime backslashes: usize, comptime value: []const u8) []const u8 {
+    const q = "\\" ** backslashes ++ "\"";
+    return "{" ++ q ++ "password" ++ q ++ ":" ++ q ++ value ++ q ++ "}";
+}
+
+test "redact: a secret key quoted at depth 2 or 3 has its value redacted at that depth" {
+    try expectRedacted(comptime deepPair(3, "[REDACTED]"), comptime deepPair(3, "hunter2hunter2"));
+    try expectRedacted(comptime deepPair(7, "[REDACTED]"), comptime deepPair(7, "hunter2hunter2"));
+    // Two levels inside a payload.
+    try expectRedacted(
+        \\{"output":"{\"body\":\"{\\\"api_key\\\":\\\"[REDACTED]\\\"}\"}"}
+    ,
+        \\{"output":"{\"body\":\"{\\\"api_key\\\":\\\"abcdefgh1234\\\"}\"}"}
+    );
+    // Depth 4 is past the cap.
+    const four = comptime deepPair(15, "hunter2hunter2");
+    try expectRedacted(four, four);
+}
+
+test "redact: a \\u-spelled key inside a serialized payload is a secret name" {
+    try expectRedacted(
+        \\{"output":"{\"to\u006ben\":\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"to\u006ben\":\"abcd1234efgh\"}"}
+    );
+}
+
+test "redact: a value clipped after a line break is redacted up to the clip suffix" {
+    try expectRedacted(
+        \\{"output":"{\n  \"password\":\n    \"[REDACTED]…[5000 bytes total]
+    ,
+        \\{"output":"{\n  \"password\":\n    \"hunter2hun…[5000 bytes total]
+    );
+}
+
+/// `text` written as the body of a JSON string, `n` times over.
+fn serialized(comptime n: usize, comptime text: []const u8) []const u8 {
+    const result = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var cur: []const u8 = text;
+        for (0..n) |_| {
+            var out: []const u8 = "";
+            for (cur) |c| out = out ++ switch (c) {
+                '\\' => "\\\\",
+                '"' => "\\\"",
+                '\n' => "\\n",
+                else => &[_]u8{c},
+            };
+            cur = out;
+        }
+        break :blk cur;
+    };
+    return result;
+}
+
+test "redact: a value cut by the clip suffix right after its closing quote is still redacted" {
+    const cases = [_][2][]const u8{
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\"…[5000 bytes total]" },
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\",…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\",…[5000 bytes total]" },
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"\n…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\"\n…[5000 bytes total]" },
+        .{
+            \\{"output":"{\n  \"password\":\n    \"hunter2hunter2\"…[5000 bytes total]
+            ,
+            \\{"output":"{\n  \"password\":\n    \"[REDACTED]\"…[5000 bytes total]
+        },
+        .{
+            \\{"output":"{\"body\":\"{\\\"password\\\":\\\"hunter2hunter2\\\"…[5000 bytes total]
+            ,
+            \\{"output":"{\"body\":\"{\\\"password\\\":\\\"[REDACTED]\\\"…[5000 bytes total]
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: the real trace clip cutting right after a value's closing quote leaves no secret" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const head = "{\"pad\":\"";
+    const rest = "\",\n  \"password\":\n    \"hunter2hunter2\"";
+    const pad = try a.alloc(u8, trace.max_field_bytes - head.len - rest.len);
+    @memset(pad, 'x');
+    const text = try std.fmt.allocPrint(a, "{s}{s}{s},\n  \"other\": 1\n}}", .{ head, pad, rest });
+    const clipped = try trace.clip(a, text);
+    try testing.expect(std.mem.endsWith(u8, clipped, " bytes total]"));
+    const out = try redact(a, clipped);
+    try testing.expect(std.mem.indexOf(u8, out, "hunter2hunter2") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"[REDACTED]\"…[") != null);
+}
+
+test "redact: a previous value ending in literal backslashes does not hide the next secret" {
+    // The key before the secret holds `C:\` spelled with 2 and with 8 backslash characters.
+    inline for (.{ 1, 2, 3 }) |depth| {
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\\\\\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\\\\\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        // Base does not see a pair split by a line break, so the opener must.
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\n\"password\":\n\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\n\"password\":\n\"hunter2hunter2\"}"),
+        );
+    }
+}
+
+test "redact: a literal after an escaped line break opens a pair at any depth" {
+    try expectRedacted(
+        \\{"output":"{\"enabled\":\ntrue,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"enabled\":\ntrue,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"enabled\":\ttrue,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"enabled\":\ttrue,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"x\":\rnull,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"x\":\rnull,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"body\":\"{\\\"enabled\\\":\\nfalse,\\n\\\"password\\\":\\n\\\"[REDACTED]\\\"}\"}"}
+    ,
+        \\{"output":"{\"body\":\"{\\\"enabled\\\":\\nfalse,\\n\\\"password\\\":\\n\\\"hunter2hunter2\\\"}\"}"}
+    );
+}
+
+test "redact: a key with spaces in it counts on the line-break path" {
+    try expectRedacted("{\"API Key\":\n\"[REDACTED]\"}", "{\"API Key\":\n\"hunter2hunter2\"}");
+    try expectRedacted(
+        \\{"o":"{\"my secret key\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"o":"{\"my secret key\":\n\"hunter2hunter2\"}"}
+    );
+}
+
+test "redact: a value of escapes is measured by what it decodes to" {
+    // `C:\tmp\` is 7 bytes once decoded; the base rules keep it too.
+    const short = comptime serialized(1, "{\"password\":\"C:\\\\tmp\\\\\"}");
+    try expectRedacted(short, short);
+    const short2 = comptime serialized(2, "{\"password\":\"C:\\\\tmp\\\\\"}");
+    try expectRedacted(short2, short2);
+    // One byte longer decodes to 8 and is masked.
+    try expectRedacted(
+        comptime serialized(1, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(1, "{\"password\":\"C:\\\\tmp\\\\x\"}"),
+    );
+}
+
+test "redact: a clip that cuts inside the escape after the value still masks it" {
+    const cases = [_][2][]const u8{
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\",\…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\",\…[5000 bytes total]
+        },
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\",\n  \…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\",\n  \…[5000 bytes total]
+        },
+        .{
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"hunter2hunter2\"\…[5000 bytes total]
+            ,
+            \\{"exit_code":0,"output":"{\n  \"password\":\n    \"[REDACTED]\"\…[5000 bytes total]
+        },
+        .{
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"hunter2hunter2\\\",\\\…[5000 bytes total]
+            ,
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"[REDACTED]\\\",\\\…[5000 bytes total]
+        },
+        .{
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"hunter2hunter2\\\",\\
+            ,
+            \\{"o":"{\"b\":\"{\\\"password\\\":\\\"[REDACTED]\\\",\\
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a depth-1 document clipped at every byte never shows the secret" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const doc = comptime serialized(1, "{\n  \"user\": \"bob\",\n  \"password\":\n    \"hunter2hunter2\",\n  \"x\": 1\n}");
+    const text = "{\"exit_code\":0,\"output\":\"" ++ doc ++ "\"}";
+    for (1..text.len + 1) |cut| {
+        for ([_][]const u8{ "", "…[5000 bytes total]" }) |suffix| {
+            const input = try std.mem.concat(a, u8, &.{ text[0..cut], suffix });
+            const out = try redact(a, input);
+            // From 8 bytes of the value on, nothing of it may remain.
+            if (std.mem.indexOf(u8, input, "hunter2h") != null) {
+                try testing.expect(std.mem.indexOf(u8, out, "hunter2h") == null);
+            }
+        }
+    }
+}
+
+test "redact: a pair opens only after a value that follows a colon" {
+    const prose = [_][]const u8{
+        "Pick 1, 2, \"password\":\n\"the field you need\"",
+        "Error codes: 400, 401,\n\"password\":\n\"must be at least 8 chars\"",
+        "Flags: true, false,\n\"password\":\n\"required field\"",
+        "updated: 2026-12-04,\n\"password\":\n  \"Shown on the sign-in page\"\n",
+        "Fields \"user\", \"password\":\n\"must be eight chars\"",
+        "Choose between \"A\", \"api key\":\n\"the one you created\"",
+        "help: >\n  After \"Sign in\", \"password\":\n  \"Choose a phrase you can remember\"…[2092 bytes total]",
+    };
+    for (prose) |p| try expectRedacted(p, p);
+    const masked = [_][2][]const u8{
+        .{ "{\"n\": -2.5e3,\n\"password\":\n\"hunter2hunter2\"}", "{\"n\": -2.5e3,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"n\": 0,\n\"password\":\n\"hunter2hunter2\"}", "{\"n\": 0,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"ok\": true,\n\"password\":\n\"hunter2hunter2\"}", "{\"ok\": true,\n\"password\":\n\"[REDACTED]\"}" },
+        .{ "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}", "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}" },
+        .{
+            comptime serialized(1, "{\"n\": -2.5e3,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"n\": -2.5e3,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"n\": 0,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"n\": 0,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"ok\": true,\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"ok\": true,\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(1, "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(1, "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(2, "{\"name\": \"bob\",\n\"password\":\n\"hunter2hunter2\"}"),
+            comptime serialized(2, "{\"name\": \"bob\",\n\"password\":\n\"[REDACTED]\"}"),
+        },
+    };
+    for (masked) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a base match that starts inside a value and runs past it is masked with the value" {
+    try expectRedacted(
+        "{\"password\":\n\"[REDACTED]\"field\":\"safe\"}",
+        "{\"password\":\n\"keep this token:\",\n        \"field\":\"safe\"}",
+    );
+}
+
+test "redact: a \\u escape counts as the bytes of the character it writes" {
+    // `sésame!` is 8 bytes once é is two; the literal form is masked by the base rule.
+    try expectRedacted("{\"password\":\"[REDACTED]\"}", "{\"password\":\"sésame!\"}");
+    try expectRedacted(
+        comptime serialized(2, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(2, "{\"password\":\"s\\u00e9same!\"}"),
+    );
+    try expectRedacted(
+        comptime serialized(1, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(1, "{\"password\":\"ab\\ud83d\\ude00cd\"}"),
+    );
+    // Seven bytes stay seven.
+    const short = comptime serialized(2, "{\"password\":\"s\\u00e9sam!\"}");
+    try expectRedacted(short, short);
+}
+
+test "redact: a key with any byte in it counts on the checked paths" {
+    const masked = [_][2][]const u8{
+        .{ "{\"db/password\":\n\"sample-value1\"}", "{\"db/password\":\n\"[REDACTED]\"}" },
+        .{ "{\"aws.secret_access_key\":\n\"abcdefgh12\"}", "{\"aws.secret_access_key\":\n\"[REDACTED]\"}" },
+        .{ "{\"a@b+c:token\":\n\"abcdefgh12\"}", "{\"a@b+c:token\":\n\"[REDACTED]\"}" },
+        .{
+            comptime serialized(1, "{\"db/password\":\n\"sample-value1\"}"),
+            comptime serialized(1, "{\"db/password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(2, "{\"x\":1,\"db/pass\\u0077ord\":\n\"sample-value1\"}"),
+            comptime serialized(2, "{\"x\":1,\"db/pass\\u0077ord\":\n\"[REDACTED]\"}"),
+        },
+    };
+    for (masked) |c| try expectRedacted(c[1], c[0]);
+    const kept = [_][]const u8{
+        "{\"db/host\":\n\"sample-value1\"}",
+        comptime serialized(1, "{\"db/host\":\n\"sample-value1\"}"),
+        // A raw line break, a bare quote at depth 1 and an escaped line break
+        // at depth 1 each end the key scan, with `password` left whole.
+        "{\"db/\npassword\":\n\"sample-value1\"}",
+        "{\"x\npassword\":\n\"sample-value1\"}",
+        \\{\"db/"password\":\n\"sample-value1\"}
+        ,
+        comptime serialized(1, "{\"db/\npassword\":\n\"sample-value1\"}"),
+        \\{"exit_code":0,"output":"{\n  \"Enter your password\n  below\": \"Press Enter to continue\"\n}"}
+        ,
+    };
+    for (kept) |p| try expectRedacted(p, p);
+}
+
+test "redact: a base match in the key does not stop the value from being masked" {
+    // The base rule masks the key's tail; the value is masked with it.
+    const cases = [_][2][]const u8{
+        .{ "{\"secret:production_db\":\n\"hunter2hunter2\"}", "{\"secret:[REDACTED]\"}" },
+        .{ "{\"aws:secret:production_db\":\n\"hunter2hunter2\"}", "{\"aws:secret:[REDACTED]\"}" },
+        .{ "{\"api_key=production_db\":\n\"hunter2hunter2\"}", "{\"api_key=[REDACTED]\"}" },
+        .{
+            \\{\"secret:production_db\":\"hunter2hunter2\"}
+            ,
+            \\{\"secret:[REDACTED]\"}
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a key ending in a literal backslash still closes" {
+    try expectRedacted("{\"db\\\\password\\\\\":\n\"[REDACTED]\"}", "{\"db\\\\password\\\\\":\n\"hunter2hunter2\"}");
+    inline for (.{ 1, 2 }) |depth| {
+        try expectRedacted(
+            serialized(depth, "{\"password\\\\\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"password\\\\\":\"hunter2hunter2\"}"),
+        );
+    }
+}
+
+test "redact: a run of literal backslash pairs and an outer \\u escape is counted by what it decodes to" {
+    // `C:\é` is 5 bytes: kept. `C:\éxyz` is 8: masked.
+    const kept =
+        \\{"output":"{\n  \"password\":\n    \"C:\\\\\u00e9\"\n}"}
+    ;
+    try expectRedacted(kept, kept);
+    try expectRedacted(
+        \\{"output":"{\n  \"password\":\n    \"[REDACTED]\"\n}"}
+    ,
+        \\{"output":"{\n  \"password\":\n    \"C:\\\\\u00e9xyz\"\n}"}
+    );
+    // Two levels: a literal backslash is 8 backslashes, the outer escape 2.
+    const head = comptime serialized(2, "{\"password\":\n\"C:\\\\");
+    const tail = comptime serialized(2, "\"}");
+    const short = head ++ "\\\\u00e9lo" ++ tail;
+    try expectRedacted(short, short);
+    try expectRedacted(
+        comptime serialized(2, "{\"password\":\n\"") ++ "[REDACTED]" ++ tail,
+        head ++ "\\\\u00e9lox" ++ tail,
+    );
+}
+
+test "redact: a key-tail base match merges into the mask only on the checked paths" {
+    // On one line at depth 0 the older output stands: the key's tail is masked, the value is not.
+    try expectRedacted(
+        "{\"[REDACTED]\\u006ben\":\"hunter2hunter2\",\"user\":\"bob\"}",
+        "{\"sk-abcdefghijklmnopqrstto\\u006ben\":\"hunter2hunter2\",\"user\":\"bob\"}",
+    );
+}
+
+test "redact: a short escape in a key is one byte that is not part of a name" {
+    // `\t` is a tab, so the key is `db/<TAB>oken`, not `db/token`.
+    const kept = "{\"db/\\token\":\n\"sample-value1\"}";
+    try expectRedacted(kept, kept);
+    const kept_deep = comptime serialized(1, "{\"db/\\token\":\n\"sample-value1\"}");
+    try expectRedacted(kept_deep, kept_deep);
+}
+
+test "redact: a \\u escape after literal backslash pairs in a key is decoded" {
+    // `a\token`: the escape is `t`, after one literal backslash.
+    try expectRedacted("{\"a\\\\\\u0074oken\":\n\"[REDACTED]\"}", "{\"a\\\\\\u0074oken\":\n\"abcdefgh1234\"}");
+    // `a\<FF>redential`: the escape is a form feed.
+    const kept = "{\"a\\\\\\u000credential\":\n\"abcdefghijk\"}";
+    try expectRedacted(kept, kept);
+}
+
+test "redact: a string before the comma stops at a line break written at a shallower level" {
+    const kept =
+        \\{"exit_code":0,"output":"Hint: \"Please enter\nyour details\", \"password\":\n\"Must be at least 8 characters\", \"confirm\""}
+    ;
+    try expectRedacted(kept, kept);
+}
+
+test "redact: the hex digits of a non-name escape in a key do not join the name" {
+    // `\u000c` is a form feed, so the key is FF + `redential`, not `credential`.
+    const kept = "{\"\\u000credential\":\n\"abcdefghijk\"}";
+    try expectRedacted(kept, kept);
+    const kept_deep = comptime serialized(1, "{\"\\u000credential\":\n\"abcdefghijk\"}");
+    try expectRedacted(kept_deep, kept_deep);
+    // `\u0063` is `c`, so the key is `credential`.
+    try expectRedacted("{\"\\u0063redential\":\n\"[REDACTED]\"}", "{\"\\u0063redential\":\n\"abcdefghijk\"}");
+}
+
+test "redact: an invalid backslash run in a key is skipped whole, not decoded from its middle" {
+    // The key is `a\u0074oken` written out, not `atoken`.
+    const flat = "{\"a\\\\u0074oken\":\n\"abcdefgh1234\"}";
+    try expectRedacted(flat, flat);
+    const deep = comptime serialized(1, "{\"a\\\\\\\\u0074oken\":\"abcdefgh1234\"}");
+    try expectRedacted(deep, deep);
+    // A real escape still decodes.
+    try expectRedacted("{\"a\\u0074oken\":\n\"[REDACTED]\"}", "{\"a\\u0074oken\":\n\"abcdefgh1234\"}");
+}
+
+test "redact: a \\u escape written by an outer serializer counts by its character" {
+    // Python's ensure_ascii around `sésam!` (7 bytes): kept; one more byte:
+    // masked. The value sits on its own line, so the base rule is out of it.
+    const short =
+        \\{"output":"{\n  \"password\":\n  \"s\u00e9sam!\"\n}"}
+    ;
+    try expectRedacted(short, short);
+    try expectRedacted(
+        \\{"output":"{\n  \"password\":\n  \"[REDACTED]\"\n}"}
+    ,
+        \\{"output":"{\n  \"password\":\n  \"s\u00e9sam!!\"\n}"}
+    );
+}
+
+test "redact: on the checked paths a depth-0 value is measured by what its escapes decode to" {
+    // 7 bytes decoded, spelled with an escape: kept. 8 decoded: masked.
+    const short = "{\"password\":\n\"s\\u00e9sam!\"}";
+    try expectRedacted(short, short);
+    try expectRedacted("{\"password\":\n\"[REDACTED]\"}", "{\"password\":\n\"s\\u00e9same!\"}");
+    // Written out, the same two values.
+    const raw_short = "{\"password\":\n\"sésam!\"}";
+    try expectRedacted(raw_short, raw_short);
+    try expectRedacted("{\"password\":\n\"[REDACTED]\"}", "{\"password\":\n\"sésame!\"}");
+    // On one line at depth 0 the count stays raw, as the older rule has it.
+    try expectRedacted("{\"password\":\"[REDACTED]\"}", "{\"password\":\"s\\u00e9sam!\"}");
+}
+
+test "redact: a surrogate pair after a literal backslash is one 4-byte character" {
+    // `a\😀` is 6 bytes: kept at depth 1 (crossed) and depth 2.
+    const two = comptime serialized(2, "{\"password\":\"a\\\\\\ud83d\\ude00\"}");
+    try expectRedacted(two, two);
+    const one = comptime serialized(1, "{\n  \"password\":\n  \"a\\\\\\ud83d\\ude00\"\n}");
+    try expectRedacted(one, one);
+    // Two more bytes and it is masked.
+    try expectRedacted(
+        comptime serialized(2, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(2, "{\"password\":\"abc\\\\\\ud83d\\ude00\"}"),
+    );
+}
+
+test "redact: a key with an escaped space counts like one with a space" {
+    try expectRedacted("{\"API Key\":\n\"[REDACTED]\"}", "{\"API Key\":\n\"abcdefgh12\"}");
+    try expectRedacted("{\"API\\u0020Key\":\n\"[REDACTED]\"}", "{\"API\\u0020Key\":\n\"abcdefgh12\"}");
+}
+
+test "redact: a number or literal before the comma opens a pair only as a whole JSON value" {
+    const prose = [_][]const u8{
+        "Pick option 2, \"password\":\n\"the field you need\"",
+        "v2,\n\"password\":\n\"must be at least 8 chars\"",
+    };
+    for (prose) |p| try expectRedacted(p, p);
+    try expectRedacted("{\"n\": 2,\n\"password\":\n\"[REDACTED]\"}", "{\"n\": 2,\n\"password\":\n\"hunter2hunter2\"}");
+    try expectRedacted("{\"a\":[1,2],\n\"password\":\n\"[REDACTED]\"}", "{\"a\":[1,2],\n\"password\":\n\"hunter2hunter2\"}");
+    try expectRedacted("{\"a\":[1,-2.5e3],\n\"password\":\n\"[REDACTED]\"}", "{\"a\":[1,-2.5e3],\n\"password\":\n\"hunter2hunter2\"}");
+    // JS, Python and YAML-flow literals with a quoted secret key are masked too.
+    try expectRedacted(
+        "{user: \"bob\", \"password\":\n\"[REDACTED]\"}",
+        "{user: \"bob\", \"password\":\n\"hunter2hunter2\"}",
+    );
+}
+
+/// The output of the base rules alone, with none of the JSON-field rules.
+fn redactBaseOnly(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (baseSpan(s, i)) |span| {
+            try out.appendSlice(arena, s[i..span.start]);
+            try out.appendSlice(arena, redacted);
+            i = span.end;
+        } else {
+            try out.append(arena, s[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
 const RedactRow = struct {
     in: []const u8,
     /// What 42a0b52 (before the JSON-field rules) wrote for `in`.
     base: []const u8,
-    /// What the code writes when it differs from `base`: only a plain quoted
-    /// JSON key on one line (spelled with `\u` escapes, or whose value base
-    /// cut short at an escaped backslash). Null means the output must equal
-    /// `base` byte for byte.
+    /// What the code writes when it differs from `base`: only a quoted JSON
+    /// pair that the JSON structure around it identifies (a key spelled with
+    /// `\u` escapes, a value base cut short at an escaped backslash, a line
+    /// break between key and value, or a key quoted one to three escape
+    /// levels deep). Null means the output must equal `base` byte for byte.
     want: ?[]const u8 = null,
 };
 
@@ -1176,6 +2144,7 @@ const redact_rows = [_]RedactRow{
     .{ // the value sits on the line after the colon: base leaves it
         .in = "{\n  \"password\":\n    \"hunter2hunter2\"\n}",
         .base = "{\n  \"password\":\n    \"hunter2hunter2\"\n}",
+        .want = "{\n  \"password\":\n    \"[REDACTED]\"\n}",
     },
     .{ // a quoted "value" after the line break is a key: its own value is scrubbed
         .in = "{\"secrets\":\n  \"api_token\": \"real12345678\"}",
@@ -1189,6 +2158,7 @@ const redact_rows = [_]RedactRow{
     .{ // an escaped key inside a serialized payload: base leaves it
         .in = "{\"output\":\"{\\\"to\\u006ben\\\":\\\"abcd1234efgh\\\"}\"}",
         .base = "{\"output\":\"{\\\"to\\u006ben\\\":\\\"abcd1234efgh\\\"}\"}",
+        .want = "{\"output\":\"{\\\"to\\u006ben\\\":\\\"[REDACTED]\\\"}\"}",
     },
     .{ .in = "{\"\\u006eame\":\"abcd1234efgh\"}", .base = "{\"\\u006eame\":\"abcd1234efgh\"}" },
     .{ .in = "SECRET='hunter two words';", .base = "SECRET='[REDACTED]';" },
@@ -1197,24 +2167,29 @@ const redact_rows = [_]RedactRow{
     .{ // line breaks around the colon: base leaves them
         .in = "{\"password\"\n:\n\"hunter2hunter2\"}",
         .base = "{\"password\"\n:\n\"hunter2hunter2\"}",
+        .want = "{\"password\"\n:\n\"[REDACTED]\"}",
     },
     .{
         .in = "{\"password\"\r\n:\r\n\"hunter2hunter2\"}",
         .base = "{\"password\"\r\n:\r\n\"hunter2hunter2\"}",
+        .want = "{\"password\"\r\n:\r\n\"[REDACTED]\"}",
     },
     .{
         .in = "{\"output\":\"{\\\"password\\\"\\n:\\n\\\"hunter2hunter2\\\"}\"}",
         .base = "{\"output\":\"{\\\"password\\\"\\n:\\n\\\"hunter2hunter2\\\"}\"}",
+        .want = "{\"output\":\"{\\\"password\\\"\\n:\\n\\\"[REDACTED]\\\"}\"}",
     },
-    // A quote escaped more than once is not a quote here: base leaves it.
+    // A quote escaped twice is a depth-2 quote: base leaves it, the pair is redacted.
     .{
         .in = "{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2hunter2\\\\\\\"}",
         .base = "{\\\\\\\"password\\\\\\\":\\\\\\\"hunter2hunter2\\\\\\\"}",
+        .want = "{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\"}",
     },
     .{ .in = "{\"password\":\"abc\\\"def ghijk\"}", .base = "{\"password\":\"[REDACTED]\"}" },
     .{
         .in = "{\"password\": \n \"hunter2hunter2\"}",
         .base = "{\"password\": \n \"hunter2hunter2\"}",
+        .want = "{\"password\": \n \"[REDACTED]\"}",
     },
     .{ .in = "{\"password\":\n  \"short\"}", .base = "{\"password\":\n  \"short\"}" },
     .{ .in = "\"tokens\":\n  \"input_tokens\": 1200", .base = "\"tokens\":\n  \"input_tokens\": 1200" },
@@ -1232,6 +2207,7 @@ const redact_rows = [_]RedactRow{
     .{
         .in = "{\"secret\":\n\"abcdefgh\"\n,\"next\":1}",
         .base = "{\"secret\":\n\"abcdefgh\"\n,\"next\":1}",
+        .want = "{\"secret\":\n\"[REDACTED]\"\n,\"next\":1}",
     },
     .{ .in = "Authorization: Bearer\nabcdefgh12345678", .base = "Authorization: Bearer\nabcdefgh12345678" },
     .{ .in = "{\"api\\u005ftoken\": \"abcdefgh1234\", \"x\": \"y\"}", .base = "{\"api\\u005ftoken\": \"[REDACTED]\", \"x\": \"y\"}" },
@@ -1249,10 +2225,12 @@ const redact_rows = [_]RedactRow{
     .{
         .in = "{\"password\":\n\"hunter2hunter2\",\n\"api_key\":\n\"abcdefgh1234\"}",
         .base = "{\"password\":\n\"hunter2hunter2\",\n\"api_key\":\n\"abcdefgh1234\"}",
+        .want = "{\"password\":\n\"[REDACTED]\",\n\"api_key\":\n\"[REDACTED]\"}",
     },
     .{
         .in = "{\"password\"\n\n   :\n\n\t\"hunter2hunter2\"}",
         .base = "{\"password\"\n\n   :\n\n\t\"hunter2hunter2\"}",
+        .want = "{\"password\"\n\n   :\n\n\t\"[REDACTED]\"}",
     },
     .{ // plain parity close: base stops at the escaped backslash and leaves a real value
         .in = "{\"api_key\":\"C:\\\\work\\\\\"}",
@@ -1267,6 +2245,7 @@ const redact_rows = [_]RedactRow{
     .{
         .in = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
         .base = "{\"key_path\":\n\"C:\\\\work\\\\\",\"status\":\"ready\"}",
+        .want = "{\"key_path\":\n\"[REDACTED]\",\"status\":\"ready\"}",
     },
     .{
         .in =
@@ -1274,6 +2253,9 @@ const redact_rows = [_]RedactRow{
         ,
         .base =
         \\{"output":"{\"key_path\":\n\"C:\\\\work\\\\\",\"s\":1}"}
+        ,
+        .want =
+        \\{"output":"{\"key_path\":\n\"[REDACTED]\",\"s\":1}"}
         ,
     },
     // Round-3 inputs: base leaves them, so does the code.
@@ -1327,12 +2309,106 @@ const redact_rows = [_]RedactRow{
         .base = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
         .want = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"[REDACTED]\"}",
     },
+    // Guards no other row kills: an opener, an unclosed value, a shallower
+    // line break, a gap of the wrong width, an escape run, a quote depth.
+    .{
+        .in =
+        \\log: \\\"password\\\":\\\"hunter2hunter2\\\" seen
+        ,
+        .base =
+        \\log: \\\"password\\\":\\\"hunter2hunter2\\\" seen
+        ,
+    },
+    .{
+        .in =
+        \\see "password":"hunter two words to the end
+        ,
+        .base =
+        \\see "password":"hunter two words to the end
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"{\"token\":\n\"abcdefgh\nijk\"}"}
+        ,
+        .base =
+        \\{"o":"{\"token\":\n\"abcdefgh\nijk\"}"}
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"{\"token\":\\n\"abcdefgh1234\"}"}
+        ,
+        .base =
+        \\{"o":"{\"token\":\\n\"abcdefgh1234\"}"}
+        ,
+    },
+    .{
+        .in =
+        \\{"to\\u006ben":"abcdefgh1234"}
+        ,
+        .base =
+        \\{"to\\u006ben":"abcdefgh1234"}
+        ,
+    },
+    .{
+        .in =
+        \\{\\\"to\\\u006ben\\\":\\\"abcdefgh1234\\\"}
+        ,
+        .base =
+        \\{\\\"to\\\u006ben\\\":\\\"abcdefgh1234\\\"}
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"x",\"token\":\n\"abcdefgh1234\"}
+        ,
+        .base =
+        \\{"o":"x",\"token\":\n\"abcdefgh1234\"}
+        ,
+    },
+    // A spaced key on one line with a closed value is not taken without context.
+    .{
+        .in = "he said \"my password is\":\"abcdefgh1234\" and left",
+        .base = "he said \"my password is\":\"abcdefgh1234\" and left",
+    },
+    // Depth 4 is past the cap.
+    .{ .in = deepPair(15, "hunter2hunter2"), .base = deepPair(15, "hunter2hunter2") },
+    // The depths differ: the value opens with a bare quote.
+    .{
+        .in = "{\"output\":\"{\\\"password\\\":\\n\"hunter2hunter2\"}",
+        .base = "{\"output\":\"{\\\"password\\\":\\n\"hunter2hunter2\"}",
+    },
+    // YAML and prose: no JSON structure around the pair.
+    .{ .in = "api_key:\n  abcdefgh1234", .base = "api_key:\n  abcdefgh1234" },
+    .{ .in = "password: >\n  hunter2hunter2", .base = "password: >\n  hunter2hunter2" },
+    .{
+        .in = "config:\n  \"api_key\":\n    \"abcdefgh1234\"",
+        .base = "config:\n  \"api_key\":\n    \"abcdefgh1234\"",
+    },
+    .{ .in = "```yaml\napi_key:\n  abcdefgh1234\n```", .base = "```yaml\napi_key:\n  abcdefgh1234\n```" },
+    .{ .in = "the password: \n is required", .base = "the password: \n is required" },
+    // Start of input, `[` and a cut pair after prose are not an opener.
+    .{
+        .in = "\"password\":\n\"hunter2hunter2\"",
+        .base = "\"password\":\n\"hunter2hunter2\"",
+    },
+    .{
+        .in = "[\n\"password\":\n\"hunter2hunter2\"}",
+        .base = "[\n\"password\":\n\"hunter2hunter2\"}",
+    },
+    .{
+        .in = "see \"password\":\n\"hunter2hun",
+        .base = "see \"password\":\n\"hunter2hun",
+    },
 };
 
-test "redact: output equals the 42a0b52 output except for same-line quoted JSON keys spelled with \\u escapes or values base cut short" {
+test "redact: output equals the 42a0b52 output except for quoted JSON pairs the structure around them identifies" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     for (redact_rows) |row| {
+        // `base` is what the unchanged base rules write, not a hand copy.
+        try testing.expectEqualStrings(row.base, try redactBaseOnly(arena_state.allocator(), row.in));
         try testing.expectEqualStrings(row.want orelse row.base, try redact(arena_state.allocator(), row.in));
     }
 }
@@ -1359,6 +2435,12 @@ test "redact: a secret name longer than any name buffer is still redacted" {
     );
 }
 
+fn repeatStr(a: std.mem.Allocator, piece: []const u8, times: usize) ![]u8 {
+    const out = try a.alloc(u8, piece.len * times);
+    for (0..times) |t| @memcpy(out[t * piece.len ..][0..piece.len], piece);
+    return out;
+}
+
 test "redact: hostile runs finish in linear time" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1378,12 +2460,52 @@ test "redact: hostile runs finish in linear time" {
         // A secret key whose value is a run of base-rule starts: each one
         // scans to the closing quote.
         "\"password\":\"" ++ "token:" ** (n / 6) ++ "\"",
+        // Line breaks and escape depths: each run must stay one pass.
+        "{\"password\":\n\"" ++ "token:" ** (n / 6) ++ "\"",
+        "{\\\"password\\\":\\n\\\"" ++ "token:" ** (n / 6) ++ "\\\"",
+        "{\\\\\\\"password\\\\\\\":\\\\n\\\\\\\"" ++ "token:" ** (n / 6) ++ "\\\\\\\"",
+        "\\\\\\\"" ** (n / 4),
+        "," ++ "\n" ** n ++ "\"password\":\n\"abcdefgh1234\"}",
+        "," ++ "\\n" ** (n / 2) ++ "\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",
+        // A long run of backslashes inside a key, scanned once.
+        "{\"a" ++ "\\" ** n ++ "x\":\n\"abcdefgh\"}",
+        "{\\\"a" ++ "\\" ** n ++ "x\\\":\\n\\\"abcdefgh\\\"}",
+        // A long key of non-name bytes, read whole to a secret name at its end.
+        "{\"" ++ "/" ** n ++ "token\":\n\"abcdefgh\"}",
+        "{\\\"" ++ "/" ** n ++ "token\\\":\\n\\\"abcdefgh\\\"}",
+        ("{\"" ++ "/" ** 100 ++ "token\":\n\"abcdefgh\"}") ** (n / 120),
+        // Long backslash runs before a quote: counted once per pair.
+        "\"" ++ "\\" ** n ++ "\",\n\"password\":\n\"abcdefgh1234\"}",
+        "{\"d\":\"" ++ "\\" ** n ++ "\",\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",
+        ("{\"d\":\"" ++ "\\" ** 100 ++ "\",\n\"password\":\n\"abcdefgh1234\"}") ** (n / 120),
+        "\\" ** n ++ "\"" ** 3,
+        "\"password\":\n\"abcdefgh\"" ** (n / 20),
+        "\\\"password\\\":\\n\\\"" ** (n / 16),
+        "{\"password\":\n\"abcdefgh1234" ++ "\\\"" ** (n / 2),
     };
     for (runs) |input| {
         const start = testClockMs();
-        _ = try redact(a, input);
+        const out = try redact(a, input);
         // Linear code takes milliseconds in a debug build; the quadratic
         // code this guards against takes seconds at this size.
+        try testing.expect(testClockMs() - start < 3000);
+        // A redaction swaps at least 8 bytes for 10, so the output stays near the input.
+        try testing.expect(out.len <= input.len + input.len / 4);
+    }
+    // Many pairs that fail at the closer, with a long digit run where a clip
+    // suffix would sit: the suffix check must not rescan the digits per pair.
+    const big = 384 * 1024;
+    const pair = "{\"password\":\n\"abcdefgh\" x";
+    const digits = try a.alloc(u8, big / 2);
+    @memset(digits, '9');
+    const shapes = [_][]const u8{
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, pair, big / 2 / pair.len), "…[", digits, " bytes total]" }),
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, "\"password\":\n\"abcdefgh\"\n,\n", big / 2 / 22), "…[", digits, " bytes total]" }),
+        try std.mem.concat(a, u8, &.{ try repeatStr(a, "{\\\"password\\\":\\n\\\"abcdefgh\\\"\\n,\\n", big / 2 / 32), "…[", digits, " bytes total]" }),
+    };
+    for (shapes) |input| {
+        const start = testClockMs();
+        _ = try redact(a, input);
         try testing.expect(testClockMs() - start < 3000);
     }
     // An escaped secret key with a long value of base-rule starts: the

@@ -744,6 +744,30 @@ test "writer: tool output that starts like JSON but is not one value still hides
     }
 }
 
+test "writer: truncated pretty-printed JSON with the value on the next line hides it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Cut after the value, and cut inside it: neither parses as JSON.
+    const cases = [_][]const u8{
+        "{\n  \"password\":\n    \"hunter2hunter2\"",
+        "{\n  \"api_key\":\n    \"abcdefgh1234\",\n  \"user\":\n    \"bo",
+        "{\n  \"api_key\":\n    \"abcdefgh1234",
+    };
+    const secrets = [_][]const u8{ "hunter2hunter2", "abcdefgh1234", "abcdefgh1234" };
+    for (cases, secrets, 0..) |text, secret, n| {
+        const on_disk = try noteOnDisk(arena, dir, try std.fmt.allocPrint(arena, "cut{d}", .{n}), text);
+        defer testing.allocator.free(on_disk);
+        try testing.expect(std.mem.indexOf(u8, on_disk, secret) == null);
+        try testing.expect(std.mem.indexOf(u8, on_disk, "[REDACTED]") != null);
+    }
+}
+
 test "writer: a line that is not JSON falls back to rules that see escaped names" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

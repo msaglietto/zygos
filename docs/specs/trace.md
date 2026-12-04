@@ -129,12 +129,80 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   survives. A shape rule replaces `Bearer` tokens, `sk-`, `ghp_`, `gho_`,
   `github_pat_`, `xoxb-`, `xoxp-` keys and `AKIA` key ids. It is a
   best-effort scrub of a log that already holds the text, not a guarantee.
-  A quoted JSON key on one line, with a plain `"` before it, counts by the
-  name it spells even when it writes bytes as `\uXXXX`, so a key that spells `token` that way
-  has its quoted value replaced. The value closes at the first quote with
-  an even run of backslashes before it only where the older rules find no
-  match or a shorter one (`\u`-escaped keys, and values the older rule cut
-  short); where the older rule's span runs further, it is kept.
+  A quoted JSON key counts by the name it spells even when it writes bytes
+  as `\uXXXX`, so a key that spells `token` that way has its quoted value
+  replaced. A quote is read at an escape depth d from 0 to 3: a maximal run
+  of 2^d - 1 backslashes and a `"` (`"`, `\"`, `\\\"`, `\\\\\\\"`), so a
+  payload serialized up to three times is seen. Key, `:` and value share one
+  depth. Spaces and tabs may sit around the colon, and so may a line break:
+  a raw CR or LF at depth 0, or `\n`, `\r` or `\t` written with 2^(d-1)
+  backslashes at depth 1 and up. The value closes at the first quote that
+  closes depth d: a quote whose backslash run closes a deeper level is
+  content; one that closes a shallower level ends the string, and nothing
+  is redacted. A raw line
+  break inside the value, or an `\n` or `\r` written at a shallower level,
+  also stops it. A value that runs to the end of the input is redacted up
+  to the end, or up to a trailing `…[<n> bytes total]` suffix. The span is
+  used only where the older rules find no match or a shorter one
+  (`\u`-escaped keys, values the older rule cut short, pairs split by a line
+  break, escaped keys); where the older rule's span runs further, it is kept.
+  A pair on one line at depth 0 with a closed value is taken as it stands.
+  Any other pair (one that crosses a line break, sits at depth 1 or deeper,
+  or is cut off) must also look like JSON on both sides. Before the key
+  stands a `{`, or a `,` that follows `}`, `]` or a member value. A member
+  value comes after a `:`, so the string before the `,` (its closing quote
+  at the same depth, whole backslash run read, scanned back to its opening
+  quote), or the number (the whole JSON grammar, `2026-12-04` is not one),
+  `true`, `false` or `null`, must follow a `:` over the depth-d gap. After a
+  closed value comes `}`, the end of the input, or a `,` followed by a quote
+  at the same depth or the end of the input. A trailing `…[<n> bytes total]`
+  suffix (at most 20 digits) counts as the end of the input, and so does a
+  stub of backslashes before it (the clip cut inside `\n` or the next key's
+  `\"`). On these checked paths only (the pair crosses a line break, sits
+  at depth 1 or deeper, or is cut off), a key is read whole up to its
+  closing quote at the same depth, so it may hold spaces (`"API Key"`, or
+  `\u0020`), `/`, `@`, `:` (`"db/password"`) and any other byte except a raw
+  line break, a line break written at a shallower level, or a quote that
+  closes a shallower level. The secret-name check sees the decoded name:
+  a `u` escape of any character is one byte of it, so `u000c` followed by
+  `redential` is not `credential`; a short escape (`\t`, `\n`, `\/`...) at
+  the key's own width is one byte that is no part of a name, so `db/\token`
+  is not `db/token`; and a `u` escape after literal backslash pairs is
+  decoded (`a\\\u0074oken` is `a\token`). The closing quote is found by its
+  whole backslash run, so a key may end in literal backslashes
+  (`"db\\password\\"`), and any other run is key bytes as a whole. A closed
+  pair on one line at depth 0 keeps the narrower key. On the same checked
+  paths, at any depth, the 8-byte minimum counts a value by what its
+  escapes decode to (`C:\\tmp\\` is 7, `\u00e9` is 2 bytes, a surrogate
+  pair 4, literal backslash pairs followed by an outer serializer's `u`
+  escape each by what they decode to), so the value that the older rule
+  keeps stays kept; a closed pair on one line at depth 0 counts raw bytes.
+  A base-rule match that starts inside the value and runs past it extends
+  the mask to its end. On the checked paths a match in the key before the
+  value (`"secret:production_db"`) starts the mask early, so the text from
+  it through the value is one mask; not on one line at depth 0, where the
+  older output stands. The string before the `,` that opens a pair also
+  stops at a line break written at a shallower level.
+  Known limits, accepted: a quoted YAML key under another key, with its
+  value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of
+  the input with no `{` or `,` before it; depth 4 or more; a depth-1 line
+  break written as a raw LF; a `\u000a` line break; a cut-off value that
+  runs into a line break; a payload that ends inside or right after the
+  value, before its enclosing quote (`{"exit_code":0,"output":"{\n  \"token\":\n    \"abcdefgh12"}`); prose that
+  reaches the opener through a `]` or a `:` (`Got [1, 2, 3], "token":` and
+  the value on the next line, `Settings: timeout: 30, "password":` and the
+  value on the next line); a closed one-line depth-0 pair whose key holds
+  other bytes and a base match (`{"secret:production_db":"hunter2hunter2"}`
+  leaves the value, as before); single-quoted keys; and the older rule's quirk
+  where a value ending in an escaped backslash runs into the next field,
+  which only ever redacts more.
+  Risks, accepted: a secret-looking name such as `keyboard` inside real
+  JSON is masked, as the older rule does on one line; a pair cut off in the
+  middle of an object is masked to the end of the input; and a JS, Python
+  or YAML-flow object literal (`{user: "bob", "password":` and the value on
+  the next line) is masked, because it has a secret-named quoted key and the
+  older rule masks the same pair on one line. YAML, prose and a pair at the
+  start of the input are left alone.
 - Clip flag. `metadata.zygos.clipped` is true when the field ends with the
   `…[<n> bytes total]` suffix `clip()` appends, or a result's `bytes`
   exceeds `max_field_bytes`. The viewer shows that the payload is partial.
@@ -225,7 +293,11 @@ first reply?").
   `password`, ...) is replaced whole. A line with nothing to hide is written
   byte for byte. The scrub is best effort: it does not know a secret that
   has no key-like name or prefix. The system prompt and tool-call inputs are
-  scrubbed like the rest.
+  scrubbed like the rest. A string that does not parse as JSON (cut off by
+  the output clip, or JSON written over several lines and then cut) is
+  scrubbed as text by the same rules, including the line-break and
+  escape-depth rules above, so a pretty-printed `"password":` with its value
+  on the next line is hidden there too.
 - **Size.** At most 8 MiB per file (`transcript.max_bytes`); a writer that
   opens a file a resumed turn already wrote counts those bytes, and one that
   opens a file already at the cap writes nothing but the `end` line. The line
