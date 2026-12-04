@@ -644,6 +644,9 @@ const Captured = struct {
     exit_code: i32,
     /// Combined stdout+stderr, truncated at `output_cap`. Owned.
     output: []u8,
+    /// The deadline passed. `output` is then whatever was read before it and
+    /// `exit_code` means nothing.
+    timed_out: bool = false,
 };
 
 /// The one fork/exec/collect path: `exe` with `argv` (no shell unless the
@@ -659,19 +662,23 @@ fn runCapture(
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
 ) OpsError!Captured {
-    var timed_out = false;
-    return runCaptureReport(gpa, exe, argv, cwd, timeout_ms, &timed_out);
+    const res = try runCaptureReport(gpa, exe, argv, cwd, timeout_ms);
+    if (res.timed_out) {
+        gpa.free(res.output);
+        return error.ExecFailed;
+    }
+    return res;
 }
 
-/// `runCapture`, and `timed_out` says whether an `ExecFailed` was the deadline
-/// passing (true) or a pipe, fork, poll or read failure (false).
+/// `runCapture`, except that a passed deadline is a result, not an error: it
+/// returns with `timed_out` set and the output read so far. `ExecFailed` is a
+/// pipe, fork, poll or read failure.
 fn runCaptureReport(
     gpa: std.mem.Allocator,
     exe: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
-    timed_out: *bool,
 ) OpsError!Captured {
     const envp = try scrubbedEnv(gpa);
     defer gpa.free(envp);
@@ -746,17 +753,11 @@ fn runCaptureReport(
     var chunk: [16 * 1024]u8 = undefined;
     while (true) {
         const left = deadline - clock.monotonicMs();
-        if (left <= 0) {
-            timed_out.* = true;
-            return error.ExecFailed;
-        }
+        if (left <= 0) return timedOutCapture(gpa, &out);
         var poll_fds = [_]c.pollfd{.{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 }};
         const ready = c.poll(&poll_fds, 1, @intCast(@min(left, std.math.maxInt(c_int))));
         if (ready < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
-        if (ready == 0) {
-            timed_out.* = true;
-            return error.ExecFailed;
-        }
+        if (ready == 0) return timedOutCapture(gpa, &out);
         if (ready < 0) return error.ExecFailed;
         const n = read(fds[0], &chunk, chunk.len);
         if (n < 0 and c._errno().* == @intFromEnum(c.E.INTR)) continue;
@@ -776,10 +777,7 @@ fn runCaptureReport(
             break;
         }
         if (got < 0 and c._errno().* != @intFromEnum(c.E.INTR)) return error.ExecFailed;
-        if (clock.monotonicMs() >= deadline) {
-            timed_out.* = true;
-            return error.ExecFailed;
-        }
+        if (clock.monotonicMs() >= deadline) return timedOutCapture(gpa, &out);
         var no_fds: [0]c.pollfd = .{};
         _ = c.poll(&no_fds, 0, 5);
     }
@@ -791,6 +789,15 @@ fn runCaptureReport(
     return .{
         .exit_code = exit_code,
         .output = out.toOwnedSlice(gpa) catch return error.OutOfMemory,
+    };
+}
+
+/// The result of a run whose deadline passed: what was read so far. Owned.
+fn timedOutCapture(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) OpsError!Captured {
+    return .{
+        .exit_code = -1,
+        .output = out.toOwnedSlice(gpa) catch return error.OutOfMemory,
+        .timed_out = true,
     };
 }
 
@@ -1407,23 +1414,34 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer gpa.free(root_z);
 
     const limit = @min(ws.shell_timeout_ms, grep_timeout_ms);
-    var timed_out = false;
-    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit, &timed_out) catch |err| switch (err) {
-        error.ExecFailed => {
-            if (!timed_out) return rejectText(gpa, "grep could not run (its process or output pipe failed).", .{});
-            if (limit % 1000 == 0)
-                return rejectText(gpa, "grep timed out after {d} s; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit / 1000});
-            return rejectText(gpa, "grep timed out after {d} ms; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit});
-        },
+    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit) catch |err| switch (err) {
+        error.ExecFailed => return rejectText(gpa, "grep could not run (its process or output pipe failed).", .{}),
         else => return err,
     };
     defer gpa.free(ran.output);
+    return grepReply(gpa, ran, args.pattern, shown, root, limit);
+}
 
+/// The tool reply for a finished (or timed out) grep run. A timeout keeps the
+/// matches read before it, with a note that the list may be incomplete; with no
+/// match it is the timeout error.
+fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: []const u8, root: []const u8, limit: u32) OpsError!TextOutcome {
     const shape = try shapeGrep(gpa, ran.output, root, ran.output.len >= output_cap);
     defer shape.deinit(gpa);
+    if (ran.timed_out) {
+        if (shape.matches.len == 0) {
+            if (limit % 1000 == 0)
+                return rejectText(gpa, "grep timed out after {d} s; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit / 1000});
+            return rejectText(gpa, "grep timed out after {d} ms; narrow \"path\" or \"include\", or use a more specific pattern.", .{limit});
+        }
+        const sep: []const u8 = if (shape.matches[shape.matches.len - 1] != '\n') "\n" else "";
+        if (limit % 1000 == 0)
+            return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep timed out after {d} s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{ shape.matches, sep, limit / 1000 }) catch return error.OutOfMemory };
+        return .{ .text = std.fmt.allocPrint(gpa, "{s}{s}[... grep timed out after {d} ms; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{ shape.matches, sep, limit }) catch return error.OutOfMemory };
+    }
     if (ran.exit_code == 0 or ran.exit_code == 1) {
         if (shape.matches.len == 0)
-            return .{ .text = try noMatchText(gpa, args.pattern, shown, shape.diagnostics) };
+            return .{ .text = try noMatchText(gpa, pattern, shown, shape.diagnostics) };
         if (shape.diagnostics.len > 0)
             return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
         return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
@@ -2740,18 +2758,20 @@ test "grep: a deadline that has passed is a timeout, and only then" {
 
     // runCapture itself: a slow command is killed at the deadline and says so.
     const slow = [_:null]?[*:0]const u8{ "sleep", "5" };
-    var timed_out = false;
     const started = clock.monotonicMs();
-    try testing.expectError(error.ExecFailed, runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200, &timed_out));
-    try testing.expect(timed_out);
+    const late = try runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200);
+    defer testing.allocator.free(late.output);
+    try testing.expect(late.timed_out);
+    try testing.expectEqualStrings("", late.output);
     try testing.expect(clock.monotonicMs() - started < 4000);
+    // `runCapture` (bash) still treats it as a failure.
+    try testing.expectError(error.ExecFailed, runCapture(testing.allocator, "/bin/sleep", &slow, null, 200));
 
     // A command that cannot be started is a failure that is not a timeout.
     const none = [_:null]?[*:0]const u8{"nothing"};
-    timed_out = false;
-    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000, &timed_out);
+    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000);
     defer testing.allocator.free(done.output);
-    try testing.expect(!timed_out);
+    try testing.expect(!done.timed_out);
     try testing.expectEqual(@as(i32, 127), done.exit_code);
 }
 
@@ -3046,4 +3066,45 @@ test "grep: a result past the line limit says how many lines were left out" {
     const text = try grepText(ws, .{ .pattern = "hit" });
     defer testing.allocator.free(text);
     try testing.expect(std.mem.endsWith(u8, text, "[... 7 more matching lines not shown; narrow with path, include or a more specific pattern ...]"));
+}
+
+test "runCapture: a deadline keeps what the child printed before it" {
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo before; sleep 5" };
+    const started = clock.monotonicMs();
+    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 300);
+    defer testing.allocator.free(got.output);
+    try testing.expect(got.timed_out);
+    try testing.expectEqualStrings("before\n", got.output);
+    try testing.expect(clock.monotonicMs() - started < 4000);
+}
+
+test "grep: a timeout keeps the matches found so far and says the list may be incomplete" {
+    const root = "/ws";
+    const partial: Captured = .{ .exit_code = -1, .output = @constCast("/ws/a.txt:1:hit\n/ws/b.txt:2:hit"), .timed_out = true };
+    const out = try grepReply(testing.allocator, partial, "hit", ".", root, 30_000);
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings("a.txt:1:hit\nb.txt:2:hit\n[... grep timed out after 30 s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", text);
+        },
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
+    // Not a whole-second limit: milliseconds.
+    const ms = try grepReply(testing.allocator, partial, "hit", ".", root, 1500);
+    switch (ms) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expect(std.mem.indexOf(u8, text, "timed out after 1500 ms;") != null);
+        },
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
+    // A timeout that found nothing is still the timeout error (a diagnostic is not a match).
+    const none: Captured = .{ .exit_code = -1, .output = @constCast("grep: /ws/x: Permission denied\n"), .timed_out = true };
+    try expectRejectedText(try grepReply(testing.allocator, none, "hit", ".", root, 30_000), "grep timed out after 30 s");
 }

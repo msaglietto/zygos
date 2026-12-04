@@ -292,8 +292,12 @@ group that is killed on every return. This is the machinery `bash` uses
 `grep:`-prefixed lines are diagnostics, since every match line starts with the
 absolute `REAL_PATH`. The time limit is `grep_timeout_ms` (30 s) or the
 workspace shell limit when that is shorter; on expiry the reply is `grep timed
-out after N s; narrow "path" or "include", or use a more specific pattern.` Only
-a deadline that really passed says that; a pipe, fork, poll or read failure is
+out after N s; narrow "path" or "include", or use a more specific pattern.` When
+grep had already printed match lines, the reply is those matches (shaped as
+below) followed by `[... grep timed out after N s; the matches above are the
+ones found so far and the list may be incomplete; narrow "path" or "include"
+...]` instead. Only a deadline that really passed says that; a pipe, fork, poll
+or read failure is
 `grep could not run (its process or output pipe failed).`
 Child output is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
 
@@ -334,7 +338,6 @@ directory order (not sorted).
   `O_CLOEXEC`.
 - The grep child's memory is not capped beyond its time limit and the 1 MiB
   output read (follow-up).
-- On a timeout the matches already read are discarded, not returned (follow-up).
 - A filename containing a newline is shown split across lines by both tools,
   since the reply is one path per line.
 - `glob` skips a directory it cannot open or read, when its pattern could reach
