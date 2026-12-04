@@ -1352,6 +1352,11 @@ test "redact: a secret name longer than any name buffer is still redacted" {
         "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"[REDACTED]\"}",
         "{\"" ++ "a" ** 300 ++ "\\u0074oken\":\"abcdefgh12345678\"}",
     );
+    // The secret word straddles the 256-byte cut of the decoded buffer.
+    try expectRedacted(
+        "{\"" ++ "a" ** 250 ++ "\\u0063redential\":\"[REDACTED]\"}",
+        "{\"" ++ "a" ** 250 ++ "\\u0063redential\":\"abcdefgh12345678\"}",
+    );
 }
 
 test "redact: hostile runs finish in linear time" {
@@ -1381,6 +1386,14 @@ test "redact: hostile runs finish in linear time" {
         // code this guards against takes seconds at this size.
         try testing.expect(testClockMs() - start < 3000);
     }
+    // An escaped secret key with a long value of base-rule starts: the
+    // value is redacted whole, and in linear time.
+    const long_value = "token:" ** (n / 6);
+    const input = "{\"p\\u0061ssword\":\"" ++ long_value ++ "\"}";
+    const start = testClockMs();
+    const out = try redact(a, input);
+    try testing.expect(testClockMs() - start < 3000);
+    try testing.expectEqualStrings("{\"p\\u0061ssword\":\"[REDACTED]\"}", out);
 }
 
 fn testClockMs() i64 {
