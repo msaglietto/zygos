@@ -1212,7 +1212,7 @@ mutate "command_risk: cp judges its destination" "$CR" \
   "s#if \\(!every\\) return destBad\\(st, is_rsync, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
-  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\) or cpGitSource\\(cmd, args\\);\n##"
+  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\) or cpGitSource\\(st, cmd, args\\);\n##"
 
 mutate "command_risk: dd is irreversible" "$CR" \
   "s#always_destructive = \\[_\\]\\[\\]const u8\\{ \x22dd\x22, #always_destructive = [_][]const u8{ #"

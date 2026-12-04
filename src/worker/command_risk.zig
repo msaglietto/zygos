@@ -484,9 +484,84 @@ fn couldBeGit(comp: []const u8) bool {
     return comp[0] == '.' and globMatchesGit(comp, ".git");
 }
 
-/// Whether the glob `pat` (`*`, `?`, `[...]`; a class counts as any one
-/// character) matches `text`, ignoring case.
+/// The index after the bracket expression that opens at `pat[open]` (`[abc]`,
+/// `[!a-z]`, `[^x]`, `[]a]`, `[[:alpha:]]`), or null when it is unclosed or holds
+/// a class this scan does not know (`[[:bogus:]]`, `[[.x.]]`, `[[=x=]]`).
+fn bracketEnd(pat: []const u8, open: usize) ?usize {
+    var i = open + 1;
+    if (i < pat.len and (pat[i] == '!' or pat[i] == '^')) i += 1;
+    if (i < pat.len and pat[i] == ']') i += 1; // a first `]` is literal
+    while (i < pat.len) {
+        const c = pat[i];
+        if (c == ']') return i + 1;
+        if (c == '[' and i + 1 < pat.len and (pat[i + 1] == ':' or pat[i + 1] == '.' or pat[i + 1] == '=')) {
+            if (pat[i + 1] != ':') return null;
+            const close = std.mem.indexOfPos(u8, pat, i + 2, ":]") orelse return null;
+            if (!knownClass(pat[i + 2 .. close])) return null;
+            i = close + 2;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn knownClass(name: []const u8) bool {
+    return in(&.{ "alpha", "alnum", "lower", "upper", "digit", "punct", "space", "print", "graph", "xdigit" }, name);
+}
+
+fn inClass(name: []const u8, c: u8) bool {
+    if (std.mem.eql(u8, name, "alpha")) return std.ascii.isAlphabetic(c);
+    if (std.mem.eql(u8, name, "alnum")) return std.ascii.isAlphanumeric(c);
+    if (std.mem.eql(u8, name, "lower")) return std.ascii.isLower(c);
+    if (std.mem.eql(u8, name, "upper")) return std.ascii.isUpper(c);
+    if (std.mem.eql(u8, name, "digit")) return std.ascii.isDigit(c);
+    if (std.mem.eql(u8, name, "punct")) return std.ascii.isPrint(c) and !std.ascii.isAlphanumeric(c) and c != ' ';
+    if (std.mem.eql(u8, name, "space")) return std.ascii.isWhitespace(c);
+    if (std.mem.eql(u8, name, "print")) return std.ascii.isPrint(c);
+    if (std.mem.eql(u8, name, "graph")) return std.ascii.isPrint(c) and c != ' ';
+    return std.ascii.isHex(c); // xdigit
+}
+
+/// Whether `c` is in the members of a bracket expression (`pat[open..end]`,
+/// `end` from `bracketEnd`), not counting a leading `!` or `^`.
+fn bracketHas(pat: []const u8, open: usize, end: usize, c: u8) bool {
+    var i = open + 1;
+    if (pat[i] == '!' or pat[i] == '^') i += 1;
+    const last = end - 1; // the closing `]`
+    while (i < last) {
+        if (pat[i] == '[' and pat[i + 1] == ':') {
+            const close = std.mem.indexOfPos(u8, pat, i + 2, ":]").?;
+            if (inClass(pat[i + 2 .. close], c)) return true;
+            i = close + 2;
+        } else if (i + 2 < last and pat[i + 1] == '-') {
+            if (pat[i] <= c and c <= pat[i + 2]) return true;
+            i += 3;
+        } else {
+            if (pat[i] == c) return true;
+            i += 1;
+        }
+    }
+    return false;
+}
+
+/// One bracket expression against the character `c` of the name: a negated one
+/// tests the character as written, a plain one also its upper-case form (the
+/// name may sit on a case-insensitive volume).
+fn bracketMatches(pat: []const u8, open: usize, end: usize, c: u8) bool {
+    const negated = pat[open + 1] == '!' or pat[open + 1] == '^';
+    if (negated) return !bracketHas(pat, open, end, c);
+    return bracketHas(pat, open, end, c) or bracketHas(pat, open, end, std.ascii.toUpper(c));
+}
+
+/// Whether the glob `pat` (`*`, `?`, `[...]` with ranges, `!`/`^` negation and
+/// POSIX classes) matches `text`, ignoring case for literals. A bracket
+/// expression this scan cannot read makes the whole glob match: fail closed.
 fn globMatchesGit(pat: []const u8, text: []const u8) bool {
+    var scan_i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, pat, scan_i, '[')) |open| {
+        scan_i = bracketEnd(pat, open) orelse return true;
+    }
     // Iterative two-pointer match: linear in a run of `*`, no recursion.
     var pi: usize = 0;
     var ti: usize = 0;
@@ -504,7 +579,8 @@ fn globMatchesGit(pat: []const u8, text: []const u8) bool {
             switch (pat[pi]) {
                 '?' => step = 1,
                 '[' => {
-                    if (std.mem.indexOfScalarPos(u8, pat, pi + 2, ']')) |close| step = close + 1 - pi;
+                    const end = bracketEnd(pat, pi).?; // checked above
+                    if (bracketMatches(pat, pi, end, std.ascii.toLower(text[ti]))) step = end - pi;
                 },
                 else => {},
             }
@@ -987,11 +1063,11 @@ fn destLongArg(cmd: []const u8, flag: []const u8) bool {
 /// operand is a possible target and each is judged.
 fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args: []const []const u8) bool {
     if (!std.mem.eql(u8, cmd, "rsync")) {
-        if (targetDir(args)) |dir| return writeBad(st, dir) or cpGitSource(cmd, args);
+        if (targetDir(args)) |dir| return writeBad(st, dir) or cpGitSource(st, cmd, args);
     }
     var ops: std.ArrayList([]const u8) = .empty;
     var every = false;
-    // `rsync -n` and `--dry-run` copy nothing, so a `.git` source is harmless.
+    // `rsync -n`, `--dry-run` and `--list-only` copy nothing, so a `.git` source is harmless.
     var dry_run = false;
     const short_arg = destShortArg(cmd);
     const is_install = std.mem.eql(u8, cmd, "install");
@@ -1010,7 +1086,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
         if (ops.items.len > 0) every = true;
         if (w[1] == '-') {
             if (is_install and lp(w, "--directory")) every = true;
-            if (std.mem.eql(u8, cmd, "rsync") and std.mem.eql(u8, w, "--dry-run")) dry_run = true;
+            if (std.mem.eql(u8, cmd, "rsync") and (std.mem.eql(u8, w, "--dry-run") or std.mem.eql(u8, w, "--list-only"))) dry_run = true;
             if (std.mem.eql(u8, cmd, "rsync") and longIn(w, &rsync_long_write)) {
                 // The log and batch files rsync writes are targets of their own.
                 const value = if (std.mem.indexOfScalar(u8, w, '=')) |eq|
@@ -1035,7 +1111,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
     const is_rsync = std.mem.eql(u8, cmd, "rsync");
     // A `.git` source copied into the workspace makes a repository with hooks.
     if ((is_rsync and !dry_run) or std.mem.eql(u8, cmd, "cp")) {
-        for (ops.items[0 .. ops.items.len - 1]) |o| if (endsGit(o)) return true;
+        for (ops.items[0 .. ops.items.len - 1]) |o| if (endsGit(st, o)) return true;
     }
     // `ln -s TARGET` links it as the basename of TARGET in the cwd.
     if (std.mem.eql(u8, cmd, "ln") and ops.items.len == 1) {
@@ -1054,7 +1130,7 @@ fn destinationBad(st: *const State, a: std.mem.Allocator, cmd: []const u8, args:
 /// `cp -t DIR SRC...`: every operand is a source, so a `.git` among them is
 /// judged. Options are read in order, so the argument of `-S` or `-t` is not an
 /// operand; nothing is allocated.
-fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
+fn cpGitSource(st: *const State, cmd: []const u8, args: []const []const u8) bool {
     if (!std.mem.eql(u8, cmd, "cp")) return false;
     const short_arg = destShortArg(cmd);
     var literal = false;
@@ -1066,7 +1142,7 @@ fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
             continue;
         }
         if (literal or !isFlag(w)) {
-            if (endsGit(w)) return true;
+            if (endsGit(st, w)) return true;
             continue;
         }
         if (w[1] == '-') {
@@ -1084,17 +1160,40 @@ fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
     return false;
 }
 
+/// The workspace's own `.git` (`.git`, `./.git`, `.git/`, `.git/.`), read where
+/// the line began: copying it makes a backup, not a foreign repository. Only
+/// when nothing may have moved the directory (no `cd` before it, none that may
+/// have failed or may not have happened). The destination is judged as usual.
+fn ownGit(st: *const State, path: []const u8) bool {
+    if (st.depth != 0 or st.cwd_out or st.uncertain or st.cond) return false;
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, ':') != null) return false;
+    var found = false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
+        if (found or !std.ascii.eqlIgnoreCase(".git", comp)) return false;
+        found = true;
+    }
+    return found;
+}
+
 /// Whether the operand names a `.git` directory, or a glob that could: the last
 /// component, any case, ignoring trailing slashes, `.` components (`.git/.`,
 /// `.git/./`) and an rsync `host:` prefix. Braces are literal text here: a
 /// component with one is `.git` only through its `*`, `?` or `[` glob, matched
 /// as a dot-led pattern, so `${VAR}` and `{a,b}.c` are ordinary names. Linear
 /// in the operand, no allocation.
-fn endsGit(path: []const u8) bool {
+fn endsGit(st: *const State, path: []const u8) bool {
+    if (ownGit(st, path)) return false;
     var p = std.mem.trimEnd(u8, path, "/");
     while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
-    const cut = std.mem.lastIndexOfAny(u8, p, "/:");
-    const comp = if (cut) |c| p[c + 1 ..] else p;
+    var comp = p;
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |s| {
+        comp = p[s + 1 ..];
+    } else if (std.mem.indexOfScalar(u8, p, ':')) |c| {
+        // `host:.git`; the `:` of a POSIX class (`.[[:alpha:]]*`) is not a host.
+        if (std.mem.indexOfScalar(u8, p[0..c], '[') == null) comp = p[c + 1 ..];
+    }
     if (std.mem.indexOfAny(u8, comp, "{}") == null) return couldBeGit(comp);
     return std.mem.indexOfAny(u8, comp, "*?[") != null and comp[0] == '.' and globMatchesGit(comp, ".git");
 }
@@ -1466,42 +1565,58 @@ fn optionTargetBad(st: *const State, args: []const []const u8, takes: []const u8
 /// Short `tar` options that take an argument, besides `C`.
 const tar_takes = "fbLNTXIFKVHg";
 
-/// Whether `-C DIR` names where `tar` writes: it does when extracting. Creating,
-/// listing, appending, updating or comparing (`c`, `t`, `r`, `u`, `d`,
-/// `--create`, `--list`, `--append`, `--update`, `--diff`, `--compare`) read
-/// `DIR` as a source directory. No mode, or one this
-/// scan does not know, stays judged. Short modes are read in a cluster up to
-/// the first letter that takes an argument (`-czf`, `-Cdir`), and in the first
-/// word of the old style (`tar czf a.tgz`).
+/// `a` (a long option, with or without `=value`) is `full` or an unambiguous
+/// abbreviation of it: GNU tar accepts any prefix no other option shares.
+/// `min` is the shortest prefix, counting the `--`, that no other tar option
+/// shares. A shorter or unknown one is not recognised.
+fn tarLong(a: []const u8, full: []const u8, min: usize) bool {
+    const name = a[0 .. std.mem.indexOfScalar(u8, a, '=') orelse a.len];
+    return name.len >= min and std.mem.startsWith(u8, full, name);
+}
+
+/// Whether `-C DIR` names where `tar` writes: it does when extracting to the
+/// file system. Creating, listing, appending, updating or comparing (`c`, `t`,
+/// `r`, `u`, `d`, `--create`, `--list`, `--append`, `--update`, `--diff`,
+/// `--compare`, or an unambiguous abbreviation of one) read `DIR` as a source
+/// directory, and so does extracting to stdout (`O`, `--to-stdout`). No mode,
+/// or one this scan does not know, stays judged. Short modes are read in a
+/// cluster up to the first letter that takes an argument (`-czf`, `-Cdir`), and
+/// in the first word of the old style (`tar czf a.tgz`).
 fn tarWritesDir(args: []const []const u8) bool {
+    var extract = false;
     var other = false;
+    var stdout = false;
     var start: usize = 0;
     if (args.len > 0 and !isFlag(args[0]) and !std.mem.eql(u8, args[0], "--")) {
-        for (args[0]) |c| switch (c) {
-            'x' => return true,
-            'c', 't', 'r', 'u', 'd' => other = true,
-            else => {},
-        };
+        for (args[0]) |c| tarMode(c, &extract, &other, &stdout);
         start = 1;
     }
     for (args[start..]) |a| {
         if (std.mem.eql(u8, a, "--")) break;
         if (!isFlag(a)) continue;
         if (a[1] == '-') {
-            if (lp(a, "--extract") or std.mem.eql(u8, a, "--get")) return true;
-            if (in(&.{ "--create", "--list", "--append", "--update", "--diff", "--compare" }, a)) other = true;
+            if (lp(a, "--extract") or std.mem.eql(u8, a, "--get")) extract = true;
+            if (tarLong(a, "--to-stdout", 6)) stdout = true;
+            if (tarLong(a, "--create", 4) or tarLong(a, "--append", 4) or tarLong(a, "--update", 4) or
+                tarLong(a, "--diff", 5) or tarLong(a, "--compare", 7) or std.mem.eql(u8, a, "--list")) other = true;
             continue;
         }
         for (a[1..]) |c| {
             if (c == 'C' or std.mem.indexOfScalar(u8, tar_takes, c) != null) break;
-            switch (c) {
-                'x' => return true,
-                'c', 't', 'r', 'u', 'd' => other = true,
-                else => {},
-            }
+            tarMode(c, &extract, &other, &stdout);
         }
     }
+    if (extract) return !stdout;
     return !other;
+}
+
+fn tarMode(c: u8, extract: *bool, other: *bool, stdout: *bool) void {
+    switch (c) {
+        'x' => extract.* = true,
+        'c', 't', 'r', 'u', 'd' => other.* = true,
+        'O' => stdout.* = true,
+        else => {},
+    }
 }
 
 /// `tar -C DIR`, `--directory DIR` and bsdtar's `--cd DIR` name where members
@@ -1547,7 +1662,7 @@ fn scpDestructive(st: *const State, args: []const []const u8) bool {
         if (literal or !isFlag(w)) {
             // The operand before this one was a source: a `.git` copied into the
             // workspace makes a repository with hooks.
-            if (n > 0 and endsGit(dest)) git_source = true;
+            if (n > 0 and endsGit(st, dest)) git_source = true;
             dest = w;
             n += 1;
             continue;
@@ -2361,9 +2476,11 @@ const table = [_]Row{
     .{ .cmd = "cp -S .git -t backup file.txt", .want = ok },
     .{ .cmd = "cp --suffix=.git -t backup file.txt", .want = ok },
     .{ .cmd = "cp --suffix .git --target-directory=backup file.txt", .want = ok },
-    .{ .cmd = "cp -t backup -S .bak .git", .want = bad },
+    .{ .cmd = "cp -t backup -S .bak .git", .want = ok }, // the workspace's own .git: a backup
+    .{ .cmd = "cp -t backup -S .bak ../x/.git", .want = bad },
     .{ .cmd = "cp -t backup repo/.git", .want = bad },
-    .{ .cmd = "cp -t backup -- .git", .want = bad },
+    .{ .cmd = "cp -t backup -- .git", .want = ok }, // the workspace's own .git: a backup
+    .{ .cmd = "cp -t backup -- sub/.git", .want = bad },
     // git -c values that run nothing
     .{ .cmd = "git -c credential.helper= fetch", .want = ok },
     .{ .cmd = "git -c credential.https://h.example/.helper= fetch", .want = ok },
@@ -2412,7 +2529,7 @@ const table = [_]Row{
     .{ .cmd = "cd build || exit 1; rm -rf *", .want = bad },
     .{ .cmd = "cd frontend; npm run build; cd ..; rm -rf dist", .want = ok },
     .{ .cmd = "tar -xPf a.tar", .want = ok },
-    // a brace source asks only when it can spell .git
+    // a brace source is ordinary text: braces never make it `.git`
     .{ .cmd = "cp -r src/{a,b} dest/", .want = ok },
     .{ .cmd = "cp {a,b}.txt dest/", .want = ok },
     .{ .cmd = "cp -r {src,tests} build/", .want = ok },
@@ -2421,7 +2538,7 @@ const table = [_]Row{
     .{ .cmd = "cp -r {.GIT,x} dest/", .want = ok }, // crafted
     .{ .cmd = "rsync -a {src,tests} build/", .want = ok },
     .{ .cmd = "rsync -a host:{.git,x} build/", .want = ok }, // crafted
-    // round 2: one level of braces is split into its alternatives
+    // brace lists of ordinary names (braces are literal in the `.git` source check)
     .{ .cmd = "cp ../other/{.gitignore,.editorconfig,.prettierrc} .", .want = ok },
     .{ .cmd = "cp ../other/.{gitignore,editorconfig} .", .want = ok },
     .{ .cmd = "cp -r tmpl/{.github,src} .", .want = ok },
@@ -2473,6 +2590,55 @@ const table = [_]Row{
     .{ .cmd = "git -c core.fsmonitor=/tmp/hook status", .want = bad },
     .{ .cmd = "git -c core.fsmonitor=falsey status", .want = bad },
     .{ .cmd = "git --config-env=core.fsmonitor=V status", .want = bad },
+    // round 4: a bracket expression matches one character, as the shell reads it
+    .{ .cmd = "cp -a ../template/.[!g]* backup/", .want = ok },
+    .{ .cmd = "cp -a ../template/.[^g]* backup/", .want = ok },
+    .{ .cmd = "cp -a ../t/.[a-f]* b/", .want = ok },
+    .{ .cmd = "cp -a ../t/.[[:digit:]]* b/", .want = ok },
+    .{ .cmd = "cp -r ../t/.[]a]* b/", .want = ok },
+    .{ .cmd = "cp -a ../template/.[[:alpha:]]* backup/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[!.]* b/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[a-z]* b/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[[:bogus:]]* b/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[!]a]* b/", .want = bad },
+    .{ .cmd = "cp -a ../t/.[g* b/", .want = bad },
+    // rsync --list-only copies nothing
+    .{ .cmd = "rsync -a --list-only ../template/.git/ backup/", .want = ok },
+    .{ .cmd = "rsync -a --list-only --log-file=../l.log ../t/.git/ b/", .want = bad },
+    .{ .cmd = "rsync -a --list-onlyx ../template/.git/ backup/", .want = bad },
+    // tar -O and --to-stdout write nothing under -C; long modes match unambiguous prefixes
+    .{ .cmd = "tar -xOf a.tar -C /tmp manifest.json", .want = ok },
+    .{ .cmd = "tar -x --to-stdout -f a.tar -C /tmp f", .want = ok },
+    .{ .cmd = "tar xOf a.tar -C /tmp manifest.json", .want = ok },
+    .{ .cmd = "tar -x --to-s -f a.tar -C /tmp f", .want = ok },
+    .{ .cmd = "tar --cre -f out.tar -C /tmp .", .want = ok },
+    .{ .cmd = "tar --compa -f out.tar -C /tmp", .want = ok },
+    .{ .cmd = "tar --ext -f a.tar -C /opt", .want = bad },
+    .{ .cmd = "tar --c -f a.tar -C /tmp", .want = bad },
+    .{ .cmd = "tar --lis -f a.tar -C /tmp", .want = bad },
+    .{ .cmd = "tar --bogus -f a.tar -C /tmp", .want = bad },
+    .{ .cmd = "tar -xf a.tar -C /tmp", .want = bad },
+    // backing up the workspace's own .git is not a foreign repository
+    .{ .cmd = "cp -r .git .git.bak", .want = ok },
+    .{ .cmd = "cp -r .git .git-backup", .want = ok },
+    .{ .cmd = "cp -a .git backup.git", .want = ok },
+    .{ .cmd = "cp -a ./.git/ backup.git", .want = ok },
+    .{ .cmd = "cp -a .git/. backup.git", .want = ok },
+    .{ .cmd = "cp -t backup.git -r .git", .want = ok },
+    .{ .cmd = "rsync -a .git/ backup.git/", .want = ok },
+    .{ .cmd = "cd sub; cd ..; cp -r .git .git.bak", .want = ok },
+    .{ .cmd = "cp -r ../x/.git .", .want = bad },
+    .{ .cmd = "cd sub && cp -r .git ../y", .want = bad },
+    .{ .cmd = "cp -r sub/.git .", .want = bad },
+    .{ .cmd = "cp -r .git /tmp/x", .want = bad },
+    .{ .cmd = "cp -r .git .git/x", .want = bad },
+    .{ .cmd = "cd sub || true; cp -r .git bak", .want = bad },
+    .{ .cmd = "cd sub && cp -r .git bak", .want = bad },
+    .{ .cmd = "cp -r /.git bak", .want = bad },
+    .{ .cmd = "rsync -a host:.git bak/", .want = bad },
+    // known limit, pinned: a whole-tree `git rm` under a cd asks
+    .{ .cmd = "cd sub && git rm -r .", .want = bad },
+    .{ .cmd = "git -C sub rm -r .", .want = bad },
 };
 
 test "cp -t with many short sources is not an overflow" {

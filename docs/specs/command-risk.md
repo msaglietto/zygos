@@ -144,9 +144,14 @@ build; cd out > log.txt` is not. A list without a `cd` is never uncertain: a `&>
 A path with a `.git` component, in
 any letter case, or a brace-led glob, or a dot-led glob that could expand to
 `.git` (`.g*`, `.gi?`, `.[g]it`, `.*`, `{.git,x}`), is treated like an outside
-path for writes and deletes. A dot-led glob is matched against `.git` (`*`, `?`
-and a `[...]` class standing for any characters, case ignored): `.env*`,
-`.coverage.*` and `.*.swp` cannot match it and are fine. A write or delete operand that holds `{` and `..`
+path for writes and deletes. A dot-led glob is matched against `.git` (`*`,
+`?` and a real one-character `[...]` bracket expression: `!` or `^` negation,
+ranges, a literal `]` first, and the POSIX classes `[:alpha:]`, `[:alnum:]`,
+`[:lower:]`, `[:upper:]`, `[:digit:]`, `[:punct:]`, `[:space:]`, `[:print:]`,
+`[:graph:]`, `[:xdigit:]`; case ignored for literals): `.env*`, `.coverage.*`,
+`.*.swp`, `.[!g]*` and `.[a-f]*` cannot match it and are fine, while `.[!.]*`,
+`.[a-z]*` and `.[[:alpha:]]*` can. An unclosed bracket or an unknown class
+(`.[[:bogus:]]*`) makes the glob match: fail closed. A write or delete operand that holds `{` and `..`
 (`a{/../..,}`) is outside: a brace expansion can spell a climb.
 
 ## Destructive
@@ -193,10 +198,15 @@ A piece is destructive when any of these holds.
   staging/` are fine (see Known limits). `cp .gitignore x`,
   `cp -r src/.github .` and `cp -r ../tmpl/.env* .` are fine. After `-t DIR`
   the sources are read option by option, so the argument of `-S` or `--suffix`
-  (`cp -S .git -t backup file.txt`) is not a source. `rsync -n` and `--dry-run`
-  (also in a cluster, `-an`) copy nothing, so a `.git` source is fine there
-  (`rsync -an repo/.git/ backup/`); the destination, the log and batch files
-  are still judged.
+  (`cp -S .git -t backup file.txt`) is not a source. `rsync -n`, `--dry-run`
+  (also in a cluster, `-an`) and `--list-only` copy nothing, so a `.git` source
+  is fine there (`rsync -an repo/.git/ backup/`); the destination, the log and
+  batch files are still judged. The workspace's own `.git` (`.git`, `./.git`,
+  `.git/`, `.git/.`) is a backup, not a foreign repository, and is not
+  judged as a source when it is read where the line began: no `cd` before it,
+  none that may have failed or may not have happened (`cp -r .git .git.bak` is
+  fine; `cp -r sub/.git .`, `cd sub && cp -r .git ../y` and `cp -r .git /tmp/x`
+  ask, the last by its destination).
 - **Other writers.** `tar -C DIR`, `-CDIR`, `--directory DIR`,
   `--directory=DIR` and bsdtar's `--cd DIR`/`--cd=DIR` (also in a cluster,
   `-xzf a.tgz -C /opt`, and in the old style, `tar xzf a.tgz -C /opt`, where
@@ -204,7 +214,11 @@ A piece is destructive when any of these holds.
   target when `tar` extracts (`x` in a cluster or in the old-style first word,
   `-x`, `--extract`, `--get`). When it creates, lists, appends, updates or
   compares (`c`, `t`, `r`, `u`, `d`, `--create`, `--list`, `--append`,
-  `--update`, `--diff`, `--compare`), DIR is a source
+  `--update`, `--diff`, `--compare`; a long mode may be shortened to an
+  abbreviation no other tar option shares, `--cre`, `--ap`, `--up`, `--dif`,
+  `--compa`, while an ambiguous or unknown one, `--c`, `--lis`, is not read),
+  or extracts to stdout (`O`, `--to-stdout`, `--to-s`: `tar -xOf a.tar -C /tmp
+  f`), DIR is a source
   directory and is not judged (`tar -czf out.tgz -C /tmp/build .`, `tar -cf - -C
   /opt/app . | gzip > app.tgz`, `tar -tzf a.tgz -C /tmp`). With no mode, or one
   this scan does not know, DIR is judged. `tar -x` with no `-C` writes into the
@@ -327,6 +341,9 @@ Not caught, by choice or for lack of a parser:
   `{foo,bar}.{c,h}`, `{{cookiecutter.slug}}`). Crafted, left alone. (The
   writers' own operands keep the older rule: a brace-led word is a possible
   `.git`, see `mkdir -p src/{a,b}` below.)
+- `cd sub && git rm -r .` and `git -C sub rm -r .` ask even though they remove
+  only `sub` (an accepted false positive: the pathspec `.` is read as the whole
+  tree whatever the directory).
 - `pager.<cmd>` (`git -c pager.log='rm -rf x' log`) is not read.
 - A persistent `git config KEY VALUE` (`git config core.pager 'rm -rf x'`)
   writes the key for every later git command and is not read.
@@ -428,7 +445,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: 777 commands in
+1. `table: a command line classifies as expected`: 823 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,
