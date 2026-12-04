@@ -101,7 +101,7 @@ green.
 | V2 | Durable `.planning/` substrate: mission state persisted atomically (tmp+rename) after every transition; role artifacts (`MISSION.md`, `PLAN.md`, `VERIFY.md`) written under the planning root; state round-trips byte-equivalent semantics through save→load | `zig build test` — `worker/mission_store.zig` tests incl. crash-shaped overwrite |
 | V3 | Role turns: product-owner/planner/executor/verifier each run as one `zygos::turns::run` turn with a per-role `step_id` (so `zygos::models::resolve` routes each role to its own provider/model); structured role outputs parsed fail-closed — a malformed objective/plan/verdict fails the mission, never guesses | `zig build test` — mission driver tests with scripted fake provider |
 | V4 | mission-orchestrator worker: `zygos::missions::{start,status,abort}` on the bus; `start` drives the loop to a terminal state (or resumes one from disk with `resume:true` — earlier roles are not re-run); `abort` stops durably at the next role boundary; `status` reflects the live persisted state | `zig build test` — orchestrator tests incl. mid-mission resume |
-| V5 | Hard gates: reaching `done` requires a completion gate through a real approval call — no `gate_function`, an unreachable gate, or a malformed gate reply ⇒ the mission can never complete (fail closed); gate denial feeds back into replanning; `escalation.test_fail_threshold` consecutive verify failures (and likewise gate denials) stop the loop as `failed` | `zig build test` — gate + escalation tests |
+| V5 | Hard gates: reaching `done` requires a completion gate through a real approval call — no `gate_function`, an unreachable gate, or a malformed gate reply ⇒ the mission can never complete (fail closed); gate denial feeds back into replanning; `escalation.test_fail_threshold` verify failures (counted together with check failures; only a passing verifier resets the count), and gate denials reaching their own threshold (a running total, never reset), stop the loop as `failed` | `zig build test` — gate + escalation tests |
 | V6 | e2e: a scripted mission (define → plan → execute with the real bash tool → verify → gate-approve) completes over the full M2+M3 stack in one process, and a second leg resumes a mid-flight mission from `.planning/` on a fresh orchestrator and finishes it | `test/e2e/m3/run.sh`; documented run in README |
 
 M3 notes: role prompts are assembled from the persisted artifacts (the GSD
@@ -274,7 +274,7 @@ Append-only. Human-written.
     `.command` next to `.definition` or `.tools`, or any unknown key, refuses boot.
   - Extended, not contradicted: **V5** — a check failure reworks like a verify failure: the
     cursor returns to the last executor before the check with one fix task carrying the last
-    200 output lines, and it counts toward the same consecutive-failure threshold.
+    200 output lines, and it counts toward the same failure threshold.
     Clarified 2026-12-03 (operator approved): check failures and verify failures share one counter that only a passing verifier resets, so the failures that reach fail_threshold need not be consecutive. The gate is
     unchanged: a mission whose check never passes ends `failed`, never `done`. **V4** — the
     pinned pipeline includes each command, so resume refuses on a changed one. **M3 tools
