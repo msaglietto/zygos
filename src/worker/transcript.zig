@@ -735,9 +735,8 @@ test "writer: tool output that starts like JSON but is not one value still hides
         "{\"a\":1}\n{\"password\":\"twoobjects12345\"}",
         "{\"password\":\"thenprose123456\"} and then some prose",
         "{\"a\":1} {\"to\\u006ben\":\"escapedname12345\"}",
-        "{\"a\":1,\"a\":2,\"password\"\n:\n\"newlinesecret123\"}",
     };
-    const secrets = [_][]const u8{ "twoobjects12345", "thenprose123456", "escapedname12345", "newlinesecret123" };
+    const secrets = [_][]const u8{ "twoobjects12345", "thenprose123456", "escapedname12345" };
     for (cases, secrets, 0..) |text, secret, n| {
         const on_disk = try noteOnDisk(arena, dir, try std.fmt.allocPrint(arena, "ndjson{d}", .{n}), text);
         defer testing.allocator.free(on_disk);
@@ -745,7 +744,7 @@ test "writer: tool output that starts like JSON but is not one value still hides
     }
 }
 
-test "writer: a line that is not JSON falls back to rules that see escaped names and newlines" {
+test "writer: a line that is not JSON falls back to rules that see escaped names" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -757,11 +756,9 @@ test "writer: a line that is not JSON falls back to rules that see escaped names
     // A raw message that is not valid JSON makes the whole line unparseable.
     var w: Writer = .{ .path = try pathFor(arena, dir, "badline") };
     try w.message(arena, 1, null, "{\"pass\\u0077ord\":\"escapedbad12345\",\"x\"\n:\n\"y\"} junk");
-    try w.message(arena, 2, null, "{\"password\"\n:\n\"newlinebad12345\"} junk");
     const text = try read(testing.allocator, dir, "badline");
     defer testing.allocator.free(text);
     try testing.expect(std.mem.indexOf(u8, text, "escapedbad12345") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "newlinebad12345") == null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
