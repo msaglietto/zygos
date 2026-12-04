@@ -82,10 +82,12 @@ fn scan(pieces: []const Piece, skip: ?[]const bool) bool {
 fn isCdPiece(p: Piece) bool {
     var name_buf: [128]u8 = undefined;
     var after_wrapper = false;
-    for (p.words) |w| {
+    for (p.words, 0..) |w, i| {
         if (isAssignment(w) or in(&prefix_words, w)) continue;
         if (after_wrapper and (isFlag(w) or std.mem.eql(u8, w, "--"))) continue;
         if (lower(&name_buf, basename(w))) |lw| {
+            // `command -v cd` looks `cd` up: it is no `cd`.
+            if (std.mem.eql(u8, lw, "command") and commandLookup(p.words[i + 1 ..])) return false;
             if (std.mem.eql(u8, lw, "command") or std.mem.eql(u8, lw, "builtin")) {
                 after_wrapper = true;
                 continue;
@@ -1086,15 +1088,56 @@ fn cpGitSource(cmd: []const u8, args: []const []const u8) bool {
 /// component, any case, ignoring trailing slashes, `.` components (`.git/.`,
 /// `.git/./`) and an rsync `host:` prefix.
 fn endsGit(path: []const u8) bool {
+    var p = trimDots(path);
+    // One level of `{a,b,...}` is split into prefix + alternative + suffix and
+    // each word is judged on its own. Nested or unclosed braces, a second group
+    // in the same component, more than `max_brace_alts` alternatives and a word
+    // that does not fit the buffer cannot be split cleanly: they count as `.git`.
+    while (true) {
+        const open = std.mem.indexOfScalar(u8, p, '{') orelse return plainGit(p);
+        const close = std.mem.indexOfScalarPos(u8, p, open + 1, '}') orelse return true;
+        const inner = p[open + 1 .. close];
+        if (std.mem.indexOfScalar(u8, inner, '{') != null) return true;
+        const suffix = p[close + 1 ..];
+        // The braces sit before the last component: only what follows counts.
+        if (std.mem.indexOfAny(u8, suffix, "/:") != null) {
+            p = suffix;
+            continue;
+        }
+        if (std.mem.indexOfAny(u8, suffix, "{}") != null) return true;
+        const start = if (std.mem.lastIndexOfAny(u8, p[0..open], "/:")) |c| c + 1 else 0;
+        const prefix = p[start..open];
+        var buf: [512]u8 = undefined;
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, inner, ',');
+        while (it.next()) |alt| {
+            count += 1;
+            if (count > max_brace_alts) return true;
+            const len = prefix.len + alt.len + suffix.len;
+            if (len > buf.len) return true;
+            @memcpy(buf[0..prefix.len], prefix);
+            @memcpy(buf[prefix.len..][0..alt.len], alt);
+            @memcpy(buf[prefix.len + alt.len ..][0..suffix.len], suffix);
+            if (plainGit(buf[0..len])) return true;
+        }
+        return false;
+    }
+}
+
+const max_brace_alts = 64;
+
+/// `path` without trailing slashes and `.` components (`a/.git/./` is `a/.git`).
+fn trimDots(path: []const u8) []const u8 {
     var p = std.mem.trimEnd(u8, path, "/");
     while (std.mem.endsWith(u8, p, "/.")) p = std.mem.trimEnd(u8, p[0 .. p.len - 2], "/");
+    return p;
+}
+
+/// Whether the last component of a path with no braces can be `.git`.
+fn plainGit(path: []const u8) bool {
+    const p = trimDots(path);
     const cut = std.mem.lastIndexOfAny(u8, p, "/:");
-    const comp = if (cut) |c| p[c + 1 ..] else p;
-    // A brace source (`{a,b}.txt`, `src/{a,b}`) is an ordinary list of names:
-    // it counts only when it also holds `git` or a glob character.
-    if (std.mem.indexOfScalar(u8, comp, '{') != null and
-        std.ascii.indexOfIgnoreCase(comp, "git") == null and std.mem.indexOfAny(u8, comp, "*?[") == null) return false;
-    return couldBeGit(comp);
+    return couldBeGit(if (cut) |c| p[c + 1 ..] else p);
 }
 
 /// One destination operand: a path, or for rsync also a remote spec.
@@ -1240,11 +1283,21 @@ fn gitConfigRuns(pair: []const u8, env: bool) bool {
     if (std.mem.eql(u8, key, "credential.helper") or keyBetween(key, "credential.", ".helper")) {
         return env or eq == null or value.len > 0;
     }
-    if (in(&.{ "core.fsmonitor", "core.sshcommand", "diff.external" }, key)) return true;
+    if (std.mem.eql(u8, key, "core.fsmonitor")) return env or !gitBool(value);
+    if (in(&.{ "core.sshcommand", "diff.external" }, key)) return true;
     if (std.mem.startsWith(u8, key, "alias.")) return true;
     return keyBetween(key, "diff.", ".command") or keyBetween(key, "merge.", ".driver") or
         keyBetween(key, "filter.", ".clean") or keyBetween(key, "filter.", ".smudge") or
         keyBetween(key, "filter.", ".process");
+}
+
+/// One of git's boolean spellings, or nothing: a value that names no program.
+fn gitBool(value: []const u8) bool {
+    if (value.len == 0) return true;
+    for ([_][]const u8{ "true", "false", "yes", "no", "on", "off", "1", "0" }) |b| {
+        if (std.ascii.eqlIgnoreCase(value, b)) return true;
+    }
+    return false;
 }
 
 /// `less`, or `less` followed only by words of `-` flags (`less -FRX`,
@@ -1455,8 +1508,9 @@ fn optionTargetBad(st: *const State, args: []const []const u8, takes: []const u8
 const tar_takes = "fbLNTXIFKVHg";
 
 /// Whether `-C DIR` names where `tar` writes: it does when extracting. Creating,
-/// listing, appending or updating (`c`, `t`, `r`, `u`, `--create`, `--list`,
-/// `--append`, `--update`) read `DIR` as a source directory. No mode, or one this
+/// listing, appending, updating or comparing (`c`, `t`, `r`, `u`, `d`,
+/// `--create`, `--list`, `--append`, `--update`, `--diff`, `--compare`) read
+/// `DIR` as a source directory. No mode, or one this
 /// scan does not know, stays judged. Short modes are read in a cluster up to
 /// the first letter that takes an argument (`-czf`, `-Cdir`), and in the first
 /// word of the old style (`tar czf a.tgz`).
@@ -1466,7 +1520,7 @@ fn tarWritesDir(args: []const []const u8) bool {
     if (args.len > 0 and !isFlag(args[0]) and !std.mem.eql(u8, args[0], "--")) {
         for (args[0]) |c| switch (c) {
             'x' => return true,
-            'c', 't', 'r', 'u' => other = true,
+            'c', 't', 'r', 'u', 'd' => other = true,
             else => {},
         };
         start = 1;
@@ -1476,14 +1530,14 @@ fn tarWritesDir(args: []const []const u8) bool {
         if (!isFlag(a)) continue;
         if (a[1] == '-') {
             if (lp(a, "--extract") or std.mem.eql(u8, a, "--get")) return true;
-            if (in(&.{ "--create", "--list", "--append", "--update" }, a)) other = true;
+            if (in(&.{ "--create", "--list", "--append", "--update", "--diff", "--compare" }, a)) other = true;
             continue;
         }
         for (a[1..]) |c| {
             if (c == 'C' or std.mem.indexOfScalar(u8, tar_takes, c) != null) break;
             switch (c) {
                 'x' => return true,
-                'c', 't', 'r', 'u' => other = true,
+                'c', 't', 'r', 'u', 'd' => other = true,
                 else => {},
             }
         }
@@ -2408,6 +2462,41 @@ const table = [_]Row{
     .{ .cmd = "cp -r {.GIT,x} dest/", .want = bad },
     .{ .cmd = "rsync -a {src,tests} build/", .want = ok },
     .{ .cmd = "rsync -a host:{.git,x} build/", .want = bad },
+    // round 2: one level of braces is split into its alternatives
+    .{ .cmd = "cp ../other/{.gitignore,.editorconfig,.prettierrc} .", .want = ok },
+    .{ .cmd = "cp ../other/.{gitignore,editorconfig} .", .want = ok },
+    .{ .cmd = "cp -r tmpl/{.github,src} .", .want = ok },
+    .{ .cmd = "rsync -a ../tmpl/{.gitignore,.github} ./", .want = ok },
+    .{ .cmd = "cp -a {.gitignore,.github} template/", .want = ok },
+    .{ .cmd = "cp {.gitignore,.gitattributes} dest/", .want = ok },
+    .{ .cmd = "cp {a,b}*.txt dest/", .want = ok },
+    .{ .cmd = "cp -r .{g,x}it .", .want = bad },
+    .{ .cmd = "cp -r {.g,x}it .", .want = bad },
+    .{ .cmd = "cp -r ../t/{.github,.git} .", .want = bad },
+    .{ .cmd = "cp {x/.git,y} d/", .want = bad },
+    .{ .cmd = "cp .git{,.bak} d/", .want = bad },
+    .{ .cmd = "cp {a,{b,.git}} d/", .want = bad },
+    .{ .cmd = "cp {a,b d/", .want = bad },
+    .{ .cmd = "cp {a,b}{c,.git} d/", .want = bad },
+    .{ .cmd = "cp {a,b}/{c,d} dest/", .want = ok },
+    // command -v cd is a lookup, not a cd
+    .{ .cmd = "cd build && command -v cd | cat && touch ../build.log", .want = ok },
+    .{ .cmd = "cd build && command -V cd | cat && touch ../build.log", .want = ok },
+    .{ .cmd = "cd build && command cd | cat && touch ../build.log", .want = bad },
+    // tar -d, --diff and --compare only read
+    .{ .cmd = "tar -df out.tar -C /tmp/build", .want = ok },
+    .{ .cmd = "tar --compare -f out.tar --directory=/tmp/build", .want = ok },
+    .{ .cmd = "tar --diff -f out.tar -C /tmp/build", .want = ok },
+    .{ .cmd = "tar --delete -f out.tar -C /tmp/build", .want = bad },
+    // core.fsmonitor set to a boolean runs nothing
+    .{ .cmd = "git -c core.fsmonitor=false status", .want = ok },
+    .{ .cmd = "git -c core.fsmonitor=true status", .want = ok },
+    .{ .cmd = "git -c core.fsmonitor= status", .want = ok },
+    .{ .cmd = "git -c core.fsmonitor=Off status", .want = ok },
+    .{ .cmd = "git -c core.fsmonitor=0 status", .want = ok },
+    .{ .cmd = "git -c core.fsmonitor=/tmp/hook status", .want = bad },
+    .{ .cmd = "git -c core.fsmonitor=falsey status", .want = bad },
+    .{ .cmd = "git --config-env=core.fsmonitor=V status", .want = bad },
 };
 
 test "cp -t with many short sources is not an overflow" {

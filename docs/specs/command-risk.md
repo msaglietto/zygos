@@ -133,7 +133,8 @@ destructive if either is (`cd sub; rm -rf ../x` is destructive, `cd sub; rm -rf
 build` and `cd web; npm test` are not; `cd sub; rm -rf *` is, because the bare
 glob is then in the root). `command` and `builtin` in front of the `cd` (with
 their options, `command -- cd sub`) make no difference: `command cd build; touch
-../build.log` is judged like `cd build; touch ../build.log`. In the pass that
+../build.log` is judged like `cd build; touch ../build.log`. `command -v cd` and
+`command -V cd` only look `cd` up and are no `cd`. In the pass that
 takes a `cd` to have failed, only its directory change is dropped: the shell
 still opens the redirects of that piece, from the directory the line began in,
 so `cd build; cd artifacts > ../cd.log; echo done` is destructive while `cd
@@ -184,11 +185,15 @@ A piece is destructive when any of these holds.
   repository with hooks in the workspace. Trailing slashes and `.` components
   do not hide it (`cp -a repo/.git/. backup/`, `.git/./`), and the last
   component is matched like any path component, so a glob that could expand to
-  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). A source whose last
-  component holds a brace counts only if it also holds `git` (any case) or a
-  glob character: `cp -r {.git,x} dest/` and `cp -r x/{.g*,y} d/` ask, while
-  `cp -r src/{a,b} dest/`, `cp {a,b}.txt dest/` and `cp -r {src,tests} build/`
-  are fine. `cp .gitignore x`,
+  `.git` counts (`cp -r ../tmpl/.git* .`, `.[g]it`, `.*`). One level of braces
+  in the last component is split into prefix + alternative + suffix, and each
+  word is matched that way: `cp -r {.git,x} dest/`, `cp -r x/{.g*,y} d/`,
+  `cp -r {.GIT,x} dest/`, `rsync -a host:{.git,x} build/`, `cp -r .{g,x}it .`
+  and `cp -r {.g,x}it .` ask, while `cp {.gitignore,.gitattributes} dest/`,
+  `cp -r tmpl/{.github,src} .`, `cp {a,b}*.txt dest/` and `cp -r {src,tests}
+  build/` are fine. Nested or unclosed braces, a second brace group in the same
+  component, more than 64 alternatives and a word longer than 512 bytes cannot
+  be split cleanly and count as `.git`. `cp .gitignore x`,
   `cp -r src/.github .` and `cp -r ../tmpl/.env* .` are fine. After `-t DIR`
   the sources are read option by option, so the argument of `-S` or `--suffix`
   (`cp -S .git -t backup file.txt`) is not a source. `rsync -n` and `--dry-run`
@@ -200,8 +205,9 @@ A piece is destructive when any of these holds.
   `-xzf a.tgz -C /opt`, and in the old style, `tar xzf a.tgz -C /opt`, where
   each letter that takes an argument reads the next word): DIR is a write
   target when `tar` extracts (`x` in a cluster or in the old-style first word,
-  `-x`, `--extract`, `--get`). When it creates, lists, appends or updates (`c`,
-  `t`, `r`, `u`, `--create`, `--list`, `--append`, `--update`), DIR is a source
+  `-x`, `--extract`, `--get`). When it creates, lists, appends, updates or
+  compares (`c`, `t`, `r`, `u`, `d`, `--create`, `--list`, `--append`,
+  `--update`, `--diff`, `--compare`), DIR is a source
   directory and is not judged (`tar -czf out.tgz -C /tmp/build .`, `tar -cf - -C
   /opt/app . | gzip > app.tgz`, `tar -tzf a.tgz -C /tmp`). With no mode, or one
   this scan does not know, DIR is judged. `tar -x` with no `-C` writes into the
@@ -241,7 +247,9 @@ A piece is destructive when any of these holds.
   (never with `--config-env`, whose value is unknown): `core.pager` set to
   `cat`, nothing, `less`, or `less` followed only by `-` flag words of letters,
   digits and `-_=.` (`less -R`, `less -FRX`; `less; rm -rf x` is not);
-  `core.editor` and `sequence.editor` set to `true` or `:`; `credential.helper`
+  `core.editor` and `sequence.editor` set to `true` or `:`; `core.fsmonitor`
+  set to a boolean (`true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0`, any
+  case) or nothing; `credential.helper`
   and `credential.URL.helper` set to an empty value (`-c credential.helper=`
   clears the list; with no `=` at all it is not empty). `user.name`, `color.ui`
   and the like are safe. `git clone` takes config too: `-c KEY=VALUE`,
@@ -313,9 +321,11 @@ Not caught, by choice or for lack of a parser:
   `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`.
 - `tar -P`/`--absolute-names` extraction writes to the absolute paths named
   in the archive, which this scan cannot see: `tar -xPf a.tar` is not caught.
-- A `cp`, `rsync` or `scp` source that a brace expansion splits across `git`
-  (`{.g,x}it`, `.{g,x}it`) is not read as `.git`: the component holds no `git`
-  and no glob character. Crafted, left alone.
+- `pager.<cmd>` (`git -c pager.log='rm -rf x' log`) is not read.
+- A persistent `git config KEY VALUE` (`git config core.pager 'rm -rf x'`)
+  writes the key for every later git command and is not read.
+- `git clone -u PROG` and `--upload-pack PROG` run PROG locally and are not
+  read.
 - `mkdir -p src/{a,b}` asks: a brace operand is read as a possible `.git`
   (false positive, left alone).
 - `git commit -m "$(cat <<'EOF' ... EOF)"` asks: the `$(` is unreadable.
@@ -412,7 +422,7 @@ See `docs/specs/policy.md` (matching) and `docs/specs/policy-config.md`
 
 ## Test contract (RED first)
 
-1. `table: a command line classifies as expected`: about 600 commands in
+1. `table: a command line classifies as expected`: 761 commands in
    `command_risk.zig`, among them `echo "rm -rf /"` safe, `ls; rm -rf /`
    destructive, `git push origin main` safe, `git push -f` destructive,
    `cat x | sh` destructive, `rm -rf build/` safe, `rm -rf .git` destructive,
