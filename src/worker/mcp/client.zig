@@ -115,6 +115,7 @@ pub const Client = struct {
                 }
                 break :blk rawJsonGpa(self.gpa, s) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
+                    // Backstop: the check above refuses at max_nesting - wrap_headroom first.
                     error.NestingTooDeep => return error.Protocol,
                 };
             };

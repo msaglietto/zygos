@@ -668,7 +668,13 @@ test "a request nested past the limit is answered invalid_frame, not out_of_memo
     defer result.deinit(testing.allocator);
     try testing.expect(result == .err);
     try testing.expectEqualStrings("invalid_frame", result.err);
-    // The refusal leaves no pending slot behind: a valid call still works.
+    // The refusal leaves no pending slot behind.
+    {
+        b.pending_mutex.lock();
+        defer b.pending_mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), b.pending.count());
+    }
+    // And a valid call still works.
     const ok = try b.call("math::add", "{\"a\":1,\"b\":2}");
     defer ok.deinit(testing.allocator);
     try testing.expect(ok == .ok);
