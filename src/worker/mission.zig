@@ -864,6 +864,11 @@ fn assembleContent(
     return out.content;
 }
 
+/// "time" for one, "times" otherwise, for the escalation detail strings.
+fn timesWord(n: anytype) []const u8 {
+    return if (n == 1) "time" else "times";
+}
+
 fn failRole(m: *Mission, reason: []const u8) error{IllegalTransition}!void {
     m.stop = .role_failed;
     m.detail = reason;
@@ -1024,9 +1029,10 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 m.stop = .escalated;
                 m.detail = try std.fmt.allocPrint(
                     arena,
-                    "executor stopped {d} times on task {d}; last stop: {s}",
+                    "executor stopped {d} {s} on task {d}; last stop: {s}",
                     .{
                         m.exec_fail_count,
+                        timesWord(m.exec_fail_count),
                         m.task_index + 1,
                         switch (why) {
                             .steps => "step budget exhausted",
@@ -1105,8 +1111,8 @@ fn stepVerifier(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                     m.stop = .escalated;
                     m.detail = try std.fmt.allocPrint(
                         arena,
-                        "verify failed {d} consecutive times; last: {s}",
-                        .{ m.fail_count, reason },
+                        "verify or check failed {d} {s}; last: {s}",
+                        .{ m.fail_count, timesWord(m.fail_count), reason },
                     );
                     m.state = try Fsm.apply(m.state, .escalate);
                     return;
@@ -1997,6 +2003,39 @@ test "executor exhausting its step budget fail_threshold times escalates to fail
     try testing.expectEqual(@as(i64, 4), p.value.object.get("role_turns").?.integer);
 }
 
+test "escalation details say '1 time' at fail_threshold 1, not '1 times'" {
+    {
+        var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_toolspin });
+        defer h.deinit();
+        const req = try h.startReq(
+            testing.allocator,
+            seed_and_gate ++ ",\"role_max_steps\":1,\"fail_threshold\":1",
+        );
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try expectTerminal(res.ok, "failed", "escalated");
+        var p = try json.parseFromSlice(json.Value, testing.allocator, res.ok, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings(
+            "executor stopped 1 time on task 1; last stop: step budget exhausted",
+            p.value.object.get("detail").?.string,
+        );
+    }
+    {
+        var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_ok, verify_fail });
+        defer h.deinit();
+        const req = try h.startReq(testing.allocator, seed_and_gate ++ ",\"fail_threshold\":1");
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try expectTerminal(res.ok, "failed", "escalated");
+        try testing.expect(std.mem.indexOf(u8, res.ok, "verify or check failed 1 time;") != null);
+    }
+}
+
 test "executor stopped as a repeat fail_threshold times escalates with a repeat detail, not a step budget one" {
     var h = try Harness.init(testing.allocator, &.{ po_ok, plan1, exec_toolspin });
     defer h.deinit();
@@ -2105,7 +2144,7 @@ test "verify fail reworks the executor with the verdict as a fix task, then pass
     try testing.expectEqual(@as(usize, 3), m.tasks.len); // two planned + one fix task
 }
 
-test "fail_threshold consecutive verify failures escalate to failed" {
+test "fail_threshold verify failures escalate to failed" {
     var h = try Harness.init(testing.allocator, &.{
         po_ok, plan2, exec_ok, exec_ok, verify_fail, exec_ok, verify_fail,
     });
@@ -3742,7 +3781,7 @@ test "fail_threshold verify failures across two verifier occurrences ⇒ failed,
         "\"steps\":[{\"id\":\"executor\"},{\"id\":\"verifier\"},{\"id\":\"verifier\"}]");
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "failed", "escalated");
-    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "verify failed 2 consecutive times") != null);
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "verify or check failed 2 times;") != null);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4480,7 +4519,7 @@ test "a check is not a role turn: it runs after the last budgeted turn" {
     try expectTerminal(tr.res.ok, "done", "completed");
 }
 
-test "check failures and verify failures share one consecutive-failure counter" {
+test "check failures and verify failures share one failure counter" {
     // check fails (1), the fix runs, check passes, the verifier fails (2 ⇒ threshold).
     var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, verify_fail });
     defer h.deinit();
@@ -4492,7 +4531,7 @@ test "check failures and verify failures share one consecutive-failure counter" 
     var tr = try runTraced(h, try checkSteps(arena_state.allocator(), "if [ -f .seen ]; then true; else touch .seen; exit 1; fi", ",\"fail_threshold\":2"));
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "failed", "escalated");
-    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "verify failed 2 consecutive times") != null);
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "verify or check failed 2 times;") != null);
 }
 
 test "a command that is not found is a failed check" {
