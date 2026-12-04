@@ -96,7 +96,8 @@ pub const Assembler = struct {
         // A whole JSON value of an unknown shape is not a damaged chunk.
         const obj = if (root == .object) root.object else return null;
 
-        if (obj.get("error") != null) return error.ApiError;
+        // `"error": null` rides normal chunks on some routers: absent.
+        if (obj.get("error")) |e| if (e != .null) return error.ApiError;
 
         if (self.id.len == 0) if (strField(obj, "id")) |id| {
             self.id = try self.gpa.dupe(u8, id);
@@ -115,32 +116,41 @@ pub const Assembler = struct {
 
         const delta = objField(choice.object, "delta") orelse return null;
 
-        if (delta.get("tool_calls")) |tcs| if (tcs == .array) for (tcs.array.items) |tcv| {
-            if (tcv != .object) return error.MalformedEvent;
-            const tc = tcv.object;
-            const index = intField(tc, "index") orelse return error.MalformedEvent;
-            // A hostile/buggy endpoint naming index:1e11 would preallocate
-            // the tool list to OOM; more than 64 concurrent tool calls in
-            // one delta is not a real stream.
-            if (index > 63) return error.MalformedEvent;
-            while (self.tools.items.len <= index) try self.tools.append(self.gpa, .{});
-            const acc = &self.tools.items[@intCast(index)];
-            if (strField(tc, "id")) |cid| {
-                acc.id.clearRetainingCapacity();
-                try acc.id.appendSlice(self.gpa, cid);
-            }
-            if (objField(tc, "function")) |f| {
-                if (strField(f, "name")) |n| {
-                    acc.name.clearRetainingCapacity();
-                    try acc.name.appendSlice(self.gpa, n);
-                    self.tapEmit(.tool_name, n);
+        // A present field of the wrong type is a damaged chunk, never skipped:
+        // skipping an arguments fragment would dispatch changed arguments.
+        // An explicit null counts as absent.
+        if (delta.get("tool_calls")) |tcs| if (tcs != .null) {
+            if (tcs != .array) return error.MalformedEvent;
+            for (tcs.array.items) |tcv| {
+                if (tcv != .object) return error.MalformedEvent;
+                const tc = tcv.object;
+                const index = intField(tc, "index") orelse return error.MalformedEvent;
+                // A hostile/buggy endpoint naming index:1e11 would preallocate
+                // the tool list to OOM; more than 64 concurrent tool calls in
+                // one delta is not a real stream.
+                if (index > 63) return error.MalformedEvent;
+                while (self.tools.items.len <= index) try self.tools.append(self.gpa, .{});
+                const acc = &self.tools.items[@intCast(index)];
+                if (strField(tc, "id")) |cid| {
+                    acc.id.clearRetainingCapacity();
+                    try acc.id.appendSlice(self.gpa, cid);
                 }
-                // Accumulate, never parse: arguments arrive as JSON-text
-                // fragments (same rule as anthropic's partial_json).
-                if (strField(f, "arguments")) |frag| {
-                    try acc.args.appendSlice(self.gpa, frag);
-                    self.tapEmit(.tool_args, frag);
-                }
+                if (tc.get("function")) |fv| if (fv != .null) {
+                    if (fv != .object) return error.MalformedEvent;
+                    const f = fv.object;
+                    if (strField(f, "name")) |n| {
+                        acc.name.clearRetainingCapacity();
+                        try acc.name.appendSlice(self.gpa, n);
+                        self.tapEmit(.tool_name, n);
+                    }
+                    // Accumulate, never parse: arguments arrive as JSON-text
+                    // fragments (same rule as anthropic's partial_json).
+                    if (f.get("arguments")) |av| if (av != .null) {
+                        if (av != .string) return error.MalformedEvent;
+                        try acc.args.appendSlice(self.gpa, av.string);
+                        self.tapEmit(.tool_args, av.string);
+                    };
+                };
             }
         };
 
@@ -677,6 +687,47 @@ test "error body is ApiError; malformed chunk is MalformedEvent, still usable" {
     );
     _ = try a.onEvent("[DONE]");
     try testing.expectEqualStrings("Hello", (try a.message()).content[0].text);
+}
+
+test "a tool-call field of the wrong type is MalformedEvent, never silently dropped" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"path\":\"file"}}]}}]}
+    );
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":7}}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":{"x":1}}}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":7}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":{"index":0}}}]}
+    ));
+    // An explicit null is "absent", as a number of routers send it.
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":null}}]}}]}
+    );
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":null}]}}]}
+    );
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":null,"content":null}}]}
+    );
+}
+
+test "an error field of null is not an error" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqualStrings("hi", (try a.onEvent(
+        \\{"error":null,"choices":[{"index":0,"delta":{"content":"hi"}}]}
+    )).?);
+    try testing.expectError(error.ApiError, a.onEvent(
+        \\{"error":{"message":"x"}}
+    ));
 }
 
 test "empty and whitespace payloads are framing" {

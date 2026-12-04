@@ -267,9 +267,11 @@ const Routed = struct {
     }
 };
 
-/// One turn through a two-rung router: the Anthropic client over a scripted
-/// network (rung one), then a second rung that must not be reached.
-fn runRouted(gpa: std.mem.Allocator, comptime body: []const u8) !Routed {
+const Dialect = enum { anthropic, openai };
+
+/// One turn through a two-rung router: a provider client (`dialect`) over a
+/// scripted network as rung one, then a second rung that must not be reached.
+fn runRouted(gpa: std.mem.Allocator, comptime dialect: Dialect, comptime body: []const u8) !Routed {
     var registry = inproc.Registry.init(gpa, null);
     defer registry.deinit();
     var actor = try actor_mod.Actor.init(gpa, .{}, registry.outbound());
@@ -287,7 +289,7 @@ fn runRouted(gpa: std.mem.Allocator, comptime body: []const u8) !Routed {
 
     const cfg = try router_mod.Config.parse(gpa,
         \\.{ .routes = .{ .{ .step_id = "exec", .attempts = .{
-        \\    .{ .provider_function = "zygos::provider::anthropic::messages", .model = "claude-x" },
+        \\    .{ .provider_function = "test::provider::first", .model = "claude-x" },
         \\    .{ .provider_function = "test::provider::second", .model = "fallback" },
         \\} } } }
     );
@@ -297,15 +299,28 @@ fn runRouted(gpa: std.mem.Allocator, comptime body: []const u8) !Routed {
     const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
     var net: fake_net.FakeNetIo = .{ .replies = &replies };
     net.init();
-    const provider = try AnthropicProvider.startWith(gpa, &actor, &registry, net.io, .{
-        .worker_name = "provider-anthropic",
-        .function_name = "zygos::provider::anthropic::messages",
-        .api_key = "offline-fixture",
-        .base_url = "http://fixture.invalid",
-        .default_max_tokens = 64,
-        .idle_timeout_ms = 0,
-    });
-    defer provider.stop();
+    var anthropic_provider: ?*AnthropicProvider = null;
+    var openai_provider: ?*provider_openai.OpenAiProvider = null;
+    switch (dialect) {
+        .anthropic => anthropic_provider = try AnthropicProvider.startWith(gpa, &actor, &registry, net.io, .{
+            .worker_name = "provider-anthropic",
+            .function_name = "test::provider::first",
+            .api_key = "offline-fixture",
+            .base_url = "http://fixture.invalid",
+            .default_max_tokens = 64,
+            .idle_timeout_ms = 0,
+        }),
+        .openai => openai_provider = try provider_openai.OpenAiProvider.startWith(gpa, &actor, &registry, net.io, .{
+            .worker_name = "provider-openai",
+            .function_name = "test::provider::first",
+            .api_key = "offline-fixture",
+            .base_url = "http://fixture.invalid",
+            .default_max_tokens = 64,
+            .idle_timeout_ms = 0,
+        }),
+    }
+    defer if (anthropic_provider) |p| p.stop();
+    defer if (openai_provider) |p| p.stop();
     const second = try SecondRung.start(gpa, &actor, &registry);
     defer second.stop();
 
@@ -339,9 +354,12 @@ test "a broken event after output fails the turn: no second rung, the text is sh
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-    const out = try runRouted(testing.allocator, body);
+    const out = try runRouted(testing.allocator, .anthropic, body);
     defer out.deinit(testing.allocator);
+    try expectStreamBrokenOnce(out);
+}
 
+fn expectStreamBrokenOnce(out: Routed) !void {
     var p = try json.parseFromSlice(json.Value, testing.allocator, out.reply, .{});
     defer p.deinit();
     try testing.expectEqualStrings("failed", p.value.object.get("stop").?.string);
@@ -350,4 +368,17 @@ test "a broken event after output fails the turn: no second rung, the text is sh
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.deltas, "Hi "));
     try testing.expect(std.mem.indexOf(u8, out.deltas, "FALLBACK") == null);
     try testing.expectEqual(@as(usize, 1), out.connects);
+}
+
+// The OpenAI twin lives here to share the ladder rig; it pins the
+// `StreamBroken` mapping in provider_openai.zig.
+test "an OpenAI broken chunk after output fails the turn: no second rung, the text is shown once" {
+    const body =
+        "data: {\"id\":\"cc-1\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n" ++
+        "data: {nope\n\n" ++
+        "data: {\"id\":\"cc-1\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const out = try runRouted(testing.allocator, .openai, body);
+    defer out.deinit(testing.allocator);
+    try expectStreamBrokenOnce(out);
 }

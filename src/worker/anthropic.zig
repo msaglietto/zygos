@@ -225,7 +225,8 @@ pub const Assembler = struct {
                             try tu.input.appendSlice(self.gpa, fragment);
                             tu.has_input_deltas = true;
                         },
-                        .text, .other => return error.MalformedEvent,
+                        .text => return error.MalformedEvent,
+                        .other => unreachable, // returned above
                     }
                     self.tapEmit(.tool_args, fragment);
                     return null;
@@ -240,7 +241,6 @@ pub const Assembler = struct {
                 }
                 return null; // unknown delta kinds skipped (forward compat)
             },
-            .content_block_stop => return null,
             .message_delta => {
                 if (objField(obj, "delta")) |d| {
                     if (strField(d, "stop_reason")) |sr| self.stop_reason = parseStopReason(sr);

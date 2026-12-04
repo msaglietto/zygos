@@ -908,6 +908,10 @@ test "a broken chunk after output fails the call: BrokenEvent from the pump, Str
         "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[7]}}]}",
         "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"x\"}}]}}]}",
         "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":64}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":7}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":{\"x\":1}}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":7}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":{\"index\":0}}}]}",
     };
     inline for (broken) |chunk| {
         const body = broken_hi_chunk ++ "data: " ++ chunk ++ "\n\n" ++ broken_rest;
@@ -953,6 +957,29 @@ test "a dropped tool-args chunk never yields a dispatchable call" {
     try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
     try testing.expectEqual(@as(usize, 1), net.connects);
     try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a tool-call fragment with non-string arguments never dispatches changed arguments" {
+    const body =
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"file\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":7}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    try testing.expectError(error.BrokenEvent, processSse(testing.allocator, &reader, null, null));
+}
+
+test "a chunk with error null is read as a normal chunk" {
+    const body =
+        "data: {\"id\":\"cc-7\",\"model\":\"gpt-x\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
 }
 
 test "chatUrl: version-carrying base joins to <base>/chat/completions" {

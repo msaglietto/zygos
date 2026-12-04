@@ -1522,6 +1522,12 @@ mutate "net anthropic: a broken event after output is StreamBroken" "src/net/ant
 mutate "net openai: a broken chunk after output is StreamBroken" "src/net/openai.zig" \
   "s#if \\(progress\\.output\\) error\\.StreamBroken else error\\.BadStream#error.BadStream#"
 
+mutate "provider openai: a broken stream after output answers stream_broken" "src/net/provider_openai.zig" \
+  "s#if \\(err == error\\.StreamBroken\\) return arena\\.dupe\\(u8, stream_broken\\.reply\\);#if (false) return arena.dupe(u8, stream_broken.reply);#"
+
+mutate "provider anthropic: a broken stream after output answers stream_broken" "src/net/provider_anthropic.zig" \
+  "s#if \\(err == error\\.StreamBroken\\) return arena\\.dupe\\(u8, stream_broken\\.reply\\);#if (false) return arena.dupe(u8, stream_broken.reply);#"
+
 mutate "turn: a stream_broken reply fails the turn, no next rung" "$U" \
   "s#if \\(std\\.mem\\.eql\\(u8, stop_reason, stream_broken\\.stop_reason\\)\\) \\{#if (false) {#"
 
