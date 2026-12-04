@@ -43,7 +43,7 @@ pub const StreamOptions = struct {
     retry_env: ?retry.Env = null,
 };
 
-pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream, BadRequest };
+pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream, BrokenEvent, StreamBroken, BadRequest };
 
 /// Join a version-carrying base URL with the chat completions path.
 /// Caller owns the result.
@@ -301,6 +301,9 @@ const Attempt = struct {
         return pump(gpa, reader, self.sender, if (guard) |*g| g else null, &progress) catch |err| {
             const idle_cut = guard != null and shutdown_ctx.fired.load(.acquire);
             if (err == error.BadStream and progress.retryable() and !idle_cut) return error.Retryable;
+            // A broken reply chunk is final, never a drop. Output on the live
+            // view means another try or rung would show it twice: StreamBroken.
+            if (err == error.BrokenEvent) return if (progress.output) error.StreamBroken else error.BadStream;
             return err;
         };
     }
@@ -349,6 +352,10 @@ fn pump(
     defer decoder.deinit();
     var assembler = assembler_mod.Assembler.init(gpa);
     defer assembler.deinit();
+    // Every exit reports whether anything reached the live view
+    // (docs/specs/retry.md). Declared after the assembler's deinit, so it runs
+    // first and still reads a live assembler.
+    defer progress.output = progress.output or assembler.streamed;
 
     var chunk: [4096]u8 = undefined;
     stream: while (true) {
@@ -366,7 +373,6 @@ fn pump(
                 error.EndOfStream => break :stream,
                 error.ReadFailed => {
                     progress.dropped = true;
-                    progress.output = progress.output or assembler.streamed;
                     log.warn("stream read failed: buffered={d}, activity_updates={d}", .{
                         reader.bufferedLen(), if (guard) |g| g.pokes else 0,
                     });
@@ -387,8 +393,11 @@ fn pump(
                 error.ApiError => return error.ApiError,
                 error.TooLarge => return error.BadStream,
                 error.MalformedEvent => {
-                    log.warn("malformed stream chunk skipped", .{});
-                    continue;
+                    // Only a chunk that belongs to the reply comes here
+                    // (docs/specs/sse.md): skipping it would return a reply
+                    // with a hole. Not a drop, so never asked again.
+                    log.warn("broken stream chunk: failing the call", .{});
+                    return error.BrokenEvent;
                 },
                 error.Incomplete => unreachable,
             };
@@ -403,7 +412,6 @@ fn pump(
     const msg = assembler.message() catch {
         // The stream ended without a complete message.
         progress.dropped = true;
-        progress.output = progress.output or assembler.streamed;
         return error.BadStream;
     };
     return renderMessage(gpa, msg) catch return error.OutOfMemory;
@@ -632,6 +640,30 @@ test "processSse pokes the stream guard on every read so idle detection sees act
 }
 
 fn noopFire(_: *anyopaque) void {}
+
+// Guard: SSE framing frames (retry:, id:, a data-less ping, an empty data:,
+// comments) are not chunks of the reply and must not fail the stream.
+test "processSse: retry, id, ping, empty data and comment frames are ignored" {
+    const fixture =
+        "retry: 3000\n\n" ++
+        "id: evt-1\n\n" ++
+        "event: ping\n\n" ++
+        "data: {\"id\":\"cc-g2\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n" ++
+        "data:\n\n" ++
+        ": OPENROUTER PROCESSING\n\n" ++
+        "id: evt-2\n\n" ++
+        "data: {\"id\":\"cc-g2\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "event: ping\n\n" ++
+        "data: \n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi there", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
+}
 
 test "processSse surfaces API error bodies" {
     const fixture =
@@ -863,6 +895,91 @@ test "scripted network: a stream cut after thinking or a tool call start is not 
         try testing.expectEqual(@as(usize, 1), net.connects);
         try testing.expectEqual(@as(usize, 0), log_.n);
     }
+}
+
+const broken_hi_chunk = "data: {\"id\":\"cc-3\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n";
+const broken_rest = "data: {\"id\":\"cc-3\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+test "a broken chunk after output fails the call: BrokenEvent from the pump, StreamBroken to the caller" {
+    const broken = [_][]const u8{
+        "{nope",
+        "{\"choices\":[42]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[7]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"x\"}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":64}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":7}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":{\"x\":1}}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":7}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":{\"index\":0}}}]}",
+    };
+    inline for (broken) |chunk| {
+        const body = broken_hi_chunk ++ "data: " ++ chunk ++ "\n\n" ++ broken_rest;
+        var reader: std.Io.Reader = .fixed(body);
+        var progress: retry.Progress = .{};
+        try testing.expectError(error.BrokenEvent, pump(testing.allocator, &reader, null, null, &progress));
+        try testing.expect(progress.output);
+        try testing.expect(!progress.dropped);
+        try testing.expect(!progress.retryable());
+
+        const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+        var net: fake_net.FakeNetIo = .{ .replies = &replies };
+        var log_: SleepLog = .{};
+        try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+        try testing.expectEqual(@as(usize, 1), net.connects);
+        try testing.expectEqual(@as(usize, 0), log_.n);
+    }
+}
+
+test "a broken chunk before output fails at once, not retried" {
+    const body = "data: {nope\n\n" ++ fixture_text_stream;
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a dropped tool-args chunk never yields a dispatchable call" {
+    const body =
+        "data: {\"id\":\"cc-5\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-5\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"rm -rf /tmp/build\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-5\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"/cache\"}}]},\"finish_reason\":null}\n\n" ++
+        "data: {\"id\":\"cc-5\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    try testing.expectError(error.BrokenEvent, processSse(testing.allocator, &reader, null, null));
+
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a tool-call fragment with non-string arguments never dispatches changed arguments" {
+    const body =
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"file\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":7}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"cc-6\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    try testing.expectError(error.BrokenEvent, processSse(testing.allocator, &reader, null, null));
+}
+
+test "a chunk with error null is read as a normal chunk" {
+    const body =
+        "data: {\"id\":\"cc-7\",\"model\":\"gpt-x\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
 }
 
 test "chatUrl: version-carrying base joins to <base>/chat/completions" {

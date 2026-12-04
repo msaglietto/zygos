@@ -6,6 +6,13 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.8] - 2026-12-04
+
+### Fixed
+
+- A broken reply event now fails the provider call instead of being skipped. Before, an unreadable event that belonged to the reply (a `text_delta` without text, a block start without an index, a chat chunk that is not valid JSON, a tool-call fragment that is missing) was dropped, so the reply came back with a hole: lost text, or a tool call whose remaining fragments still formed valid JSON that said something else. Now the call fails. Before any output it fails at once, is not asked again on the same model, and the router moves to the next rung. After output reached the live view the turn ends `{"stop":"failed","error":"stream_broken"}`, with a router or without, because another rung would show the text again; the partial reply is not kept in the transcript. A mission role that ends this way reports `<role> turn stopped: failed (stream_broken)`, and any failed role turn now names the turn's error. A chat tool call with no `index` counts as broken, and so does a chunk whose `choices` is not an array or whose `delta` is not an object, and a tool call whose `tool_calls` is not an array, whose `id` or `function.name` is not a string, whose `function` is not an object, or whose `function.arguments` is present and not a string (before, such a field was dropped and the call dispatched with changed arguments); an explicit `null` for those fields counts as absent. A named Anthropic reply event with an empty payload is broken, not framing. A chat chunk with `"error": null` is now read as a normal chunk, not as an API error. The provider smoke programs now fail on a `stream_broken` reply. Cut streams, idle cuts, mid-stream `error` events and oversized streams behave as before.
+- These are still ignored, never broken: `retry:` and `id:` frames, a data-less `event: ping`, an empty `data:` frame, chat payloads that are JSON but not an object, Anthropic server tool blocks (`server_tool_use`, `web_search_tool_result`) with their input deltas, `citations_delta` and other unknown deltas, and an unreadable `content_block_stop`. An unreadable `error` event is an API error, and a `message_start` without `id` or `model` keeps its usage.
+
 ## [8.1.7] - 2026-12-04
 
 ### Fixed

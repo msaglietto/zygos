@@ -83,8 +83,12 @@ pub fn parseReply(
         const cause = strField(reply.object, "cause") orelse "";
         return .{ .exhausted = if (std.mem.eql(u8, cause, "repeat")) .repeat else .steps };
     }
-    if (!std.mem.eql(u8, stop, "end_turn"))
+    if (!std.mem.eql(u8, stop, "end_turn")) {
+        // A failed turn names its error (stream_broken, route_exhausted...).
+        if (strField(reply.object, "error")) |why|
+            return .{ .failed = try std.fmt.allocPrint(arena, "{s} turn stopped: {s} ({s})", .{ step_id, stop, why }) };
         return .{ .failed = try std.fmt.allocPrint(arena, "{s} turn stopped: {s}", .{ step_id, stop }) };
+    }
 
     const transcript = reply.object.get("transcript") orelse
         return .{ .failed = "turn reply carried no transcript" };
@@ -271,6 +275,16 @@ test "parseReply: max_steps is exhausted, any other stop fails with the stop nam
         \\{"stop":"aborted","transcript":[]}
     );
     try testing.expectEqualStrings("executor turn stopped: aborted", failed.failed);
+}
+
+test "parseReply: a failed turn's error is named in the detail" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const failed = try parseReply(arena, "executor",
+        \\{"stop":"failed","steps":0,"error":"stream_broken"}
+    );
+    try testing.expectEqualStrings("executor turn stopped: failed (stream_broken)", failed.failed);
 }
 
 test "parseReply: malformed reply, missing transcript and no assistant all fail closed" {

@@ -30,8 +30,16 @@ terminal message **in the provider-neutral shape the turn driver consumes**
   some openai-compatible endpoints (observed: GLM) drift; the mirror
   fallback lives in anthropic.zig's `captureUsage`.
 - Robustness contract identical to anthropic.zig: unknown fields ignored;
-  malformed JSON on a chunk ⇒ `MalformedEvent`, assembler stays usable;
-  an `{"error":{...}}` body ⇒ `ApiError`; never crash on input bytes.
+  empty or whitespace payloads (`retry:`, `id:`, a data-less `event:`, an empty
+  `data:` frame) and JSON that is not an object are ignored; unparseable JSON,
+  a `choices[0]` that is not an object, or a `tool_calls` item that is not an
+  object, has no `index`, or has `index` over 63 ⇒ `MalformedEvent`, assembler
+  stays usable and the pump fails the call (docs/specs/sse.md, "Broken
+  events"); a `choices`, `delta`, `tool_calls`, `id`, `function`, `function.name`
+  or `function.arguments` that is present and of the wrong type is
+  `MalformedEvent` too (explicit `null` is absent);
+  an `{"error":{...}}` body ⇒ `ApiError`, but `"error": null` (sent on normal
+  chunks by some routers) is not an error; never crash on input bytes.
 - **Duplicate keys in accumulated tool arguments are canonicalized
   last-wins** (`canonicalizeDuplicateKeys`, mirrored in anthropic.zig) —
   models occasionally emit the same key twice in streamed JSON.
@@ -45,7 +53,9 @@ terminal message **in the provider-neutral shape the turn driver consumes**
 `retry.run`: 429, 500, 502, 503, 529 and a connection that drops before any
 output are asked again, up to three times, never after output streamed
 (docs/specs/retry.md). Errors: `RetriesExhausted` once the retries are used up
-(the provider worker maps every client error to `Failed`).
+(the provider worker maps every client error to `Failed`, except `ContextTooLong`
+and `StreamBroken`, which ride ok replies). A broken chunk is not a retry: before
+output it is `BadStream`, final; after output it is `StreamBroken`.
 
 ## API (mirrors anthropic.Assembler)
 
@@ -66,7 +76,9 @@ request shape onto chat-completions messages/functions (tested here, not in
 4. `finish_reason mapping incl. length→max_tokens and unknown`
 5. `usage captured from the final chunk`
 6. `[DONE] flips isDone; message() before it is Incomplete`
-7. `error body ⇒ ApiError; malformed chunk ⇒ MalformedEvent, still usable`
+7. `error body ⇒ ApiError; malformed chunk ⇒ MalformedEvent, still usable`;
+   `empty and whitespace payloads are framing`; `JSON that is not an object
+   is ignored`
 8. `no leaks assembling 100 streams`
 
 ## Net glue (env-gated, never in `zig build test`)

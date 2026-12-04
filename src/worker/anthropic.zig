@@ -4,9 +4,15 @@
 //! with `input_json` from the start object or accumulated partial fragments. Pure std;
 //! SSE line decoding is sse.zig's job, sockets are the net layer's.
 //!
-//! Robustness contract: unknown event names are ignored (forward compat);
-//! malformed JSON or missing fields on a KNOWN event is MalformedEvent and
-//! leaves the assembler usable; nothing here ever crashes on input bytes.
+//! Robustness contract: MalformedEvent means an event that belongs to the
+//! reply and cannot be read; framing and unknown shapes return null. Unknown
+//! event names, unknown block kinds (server_tool_use, web_search_tool_result,
+//! thinking), their input_json_delta, unknown delta kinds, content_block_stop
+//! and a message_start without id or model are ignored (forward compat).
+//! Unreadable JSON or a missing field on message_start, content_block_start,
+//! content_block_delta or message_delta, and a delta that does not fit its
+//! block, is MalformedEvent and leaves the assembler usable. An `error` event
+//! is always ApiError, readable or not. Nothing here ever crashes on input.
 
 const std = @import("std");
 const json = std.json;
@@ -34,6 +40,10 @@ const BlockAcc = union(enum) {
         /// being a whole replacement, supersede it.
         start_too_deep: bool = false,
     },
+    /// A block kind this assembler does not know (server_tool_use,
+    /// web_search_tool_result, thinking...). Keeps indexes aligned; its
+    /// input_json_delta is not a client tool call and is ignored.
+    other: std.ArrayList(u8),
 };
 
 pub const Assembler = struct {
@@ -63,6 +73,7 @@ pub const Assembler = struct {
     pub fn deinit(self: *Assembler) void {
         for (self.blocks.items) |*b| switch (b.*) {
             .text => |*t| t.deinit(self.gpa),
+            .other => |*t| t.deinit(self.gpa),
             .tool_use => |*tu| {
                 self.gpa.free(tu.id);
                 self.gpa.free(tu.name);
@@ -117,11 +128,13 @@ pub const Assembler = struct {
         else
             .other;
 
-        if (kind == .ping or kind == .other) return null;
+        if (kind == .ping or kind == .other or kind == .content_block_stop) return null;
         if (kind == .message_stop) {
             self.done = true;
             return null;
         }
+        // An unreadable error event is still an error: fail closed.
+        if (kind == .err) return error.ApiError;
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -130,15 +143,19 @@ pub const Assembler = struct {
         const obj = if (root == .object) root.object else return error.MalformedEvent;
 
         switch (kind) {
-            .err => return error.ApiError,
             .message_start => {
                 const msg = objField(obj, "message") orelse return error.MalformedEvent;
-                const id = strField(msg, "id") orelse return error.MalformedEvent;
-                const model = strField(msg, "model") orelse return error.MalformedEvent;
+                // id and model are metadata: a compatible endpoint may omit them.
+                const id = strField(msg, "id") orelse "";
+                const model = strField(msg, "model") orelse "";
+                // A zero-length dupe allocates nothing, so "" stays unowned.
+                const new_id = try self.gpa.dupe(u8, id);
+                errdefer self.gpa.free(new_id);
+                const new_model = try self.gpa.dupe(u8, model);
                 if (self.id.len > 0) self.gpa.free(self.id);
                 if (self.model.len > 0) self.gpa.free(self.model);
-                self.id = try self.gpa.dupe(u8, id);
-                self.model = try self.gpa.dupe(u8, model);
+                self.id = new_id;
+                self.model = new_model;
                 if (objField(msg, "usage")) |u| self.captureUsage(u);
                 return null;
             },
@@ -175,8 +192,8 @@ pub const Assembler = struct {
                     try self.blocks.append(self.gpa, .{ .tool_use = .{ .id = id, .name = name, .input = input, .start_too_deep = too_deep } });
                     self.tapEmit(.tool_name, name);
                 } else {
-                    // Unknown block kind: keep indexes aligned with a text acc.
-                    try self.blocks.append(self.gpa, .{ .text = .empty });
+                    // Unknown block kind: keep indexes aligned.
+                    try self.blocks.append(self.gpa, .{ .other = .empty });
                 }
                 return null;
             },
@@ -188,7 +205,7 @@ pub const Assembler = struct {
                 if (std.mem.eql(u8, dtype, "text_delta")) {
                     const text = strField(delta, "text") orelse return error.MalformedEvent;
                     switch (self.blocks.items[@intCast(index)]) {
-                        .text => |*t| try t.appendSlice(self.gpa, text),
+                        .text, .other => |*t| try t.appendSlice(self.gpa, text),
                         .tool_use => return error.MalformedEvent,
                     }
                     self.delta_buf.clearRetainingCapacity();
@@ -196,6 +213,9 @@ pub const Assembler = struct {
                     if (text.len > 0) self.streamed = true;
                     return self.delta_buf.items;
                 } else if (std.mem.eql(u8, dtype, "input_json_delta")) {
+                    // server_tool_use input is not a client tool call: no
+                    // accumulation, no tap, and no fragment check.
+                    if (self.blocks.items[@intCast(index)] == .other) return null;
                     const fragment = strField(delta, "partial_json") orelse return error.MalformedEvent;
                     switch (self.blocks.items[@intCast(index)]) {
                         .tool_use => |*tu| if (fragment.len > 0) {
@@ -206,13 +226,14 @@ pub const Assembler = struct {
                             tu.has_input_deltas = true;
                         },
                         .text => return error.MalformedEvent,
+                        .other => unreachable, // returned above
                     }
                     self.tapEmit(.tool_args, fragment);
                     return null;
                 } else if (std.mem.eql(u8, dtype, "thinking_delta")) {
                     // Extended-thinking text: live observability only, never
                     // part of the terminal message (the block acc at this
-                    // index is the unknown-kind text placeholder — untouched).
+                    // index is the unknown-kind placeholder — untouched).
                     if (strField(delta, "thinking")) |thought| {
                         if (thought.len > 0) self.tapEmit(.thinking, thought);
                     }
@@ -220,7 +241,6 @@ pub const Assembler = struct {
                 }
                 return null; // unknown delta kinds skipped (forward compat)
             },
-            .content_block_stop => return null,
             .message_delta => {
                 if (objField(obj, "delta")) |d| {
                     if (strField(d, "stop_reason")) |sr| self.stop_reason = parseStopReason(sr);
@@ -264,13 +284,15 @@ pub const Assembler = struct {
                 } else {
                     dropped += 1;
                 },
-                .text => count += 1,
+                .text, .other => count += 1,
             };
             const out = try self.gpa.alloc(Block, count);
             errdefer self.gpa.free(out);
             var i: usize = 0;
             for (self.blocks.items) |*b| switch (b.*) {
-                .text => |t| {
+                // An unknown kind stays an empty text block, which keeps
+                // block indexes stable for the turn driver.
+                .text, .other => |t| {
                     out[i] = .{ .text = t.items };
                     i += 1;
                 },
@@ -779,6 +801,93 @@ test "error event returns ApiError" {
     defer a.deinit();
     try testing.expectError(error.ApiError, a.onEvent("error",
         \\{"type":"error","error":{"type":"overloaded_error","message":"try later"}}
+    ));
+}
+
+test "server_tool_use input deltas and web_search_tool_result blocks are opaque, not malformed" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    _ = try a.onEvent("message_start", start_ev);
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me search. "}}
+    );
+    _ = try a.onEvent("content_block_stop",
+        \\{"type":"content_block_stop","index":0}
+    );
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{}}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\": \"zig 0.16\"}"}}
+    );
+    _ = try a.onEvent("content_block_stop",
+        \\{"type":"content_block_stop","index":1}
+    );
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","title":"Zig","url":"https://ziglang.org","encrypted_content":"abc"}]}}
+    );
+    _ = try a.onEvent("content_block_stop",
+        \\{"type":"content_block_stop","index":2}
+    );
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"Found it."}}
+    );
+    _ = try a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://ziglang.org","title":"Zig","cited_text":"Zig"}}}
+    );
+    _ = try a.onEvent("message_delta",
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}
+    );
+    _ = try a.onEvent("message_stop", "{\"type\":\"message_stop\"}");
+    const msg = try a.message();
+    try testing.expectEqual(@as(usize, 4), msg.content.len);
+    try testing.expectEqualStrings("Let me search. ", msg.content[0].text);
+    try testing.expectEqualStrings("", msg.content[1].text);
+    try testing.expectEqualStrings("", msg.content[2].text);
+    try testing.expectEqualStrings("Found it.", msg.content[3].text);
+}
+
+test "an error event with an unreadable body is ApiError" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectError(error.ApiError, a.onEvent("error", "{nope"));
+    try testing.expectError(error.ApiError, a.onEvent("error", ""));
+}
+
+test "content_block_stop never fails" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent("content_block_stop", ""));
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent("content_block_stop", "{nope"));
+}
+
+test "message_start without id or model keeps its usage" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent("message_start",
+        \\{"type":"message_start","message":{"usage":{"input_tokens":4}}}
+    ));
+    try testing.expectEqual(@as(u64, 4), a.usage.input_tokens);
+}
+
+test "input_json_delta on a real text block stays MalformedEvent" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    _ = try a.onEvent("message_start", start_ev);
+    _ = try a.onEvent("content_block_start",
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+    );
+    try testing.expectError(error.MalformedEvent, a.onEvent("content_block_delta",
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
     ));
 }
 

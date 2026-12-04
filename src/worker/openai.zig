@@ -6,9 +6,13 @@
 //! fakes. Also owns the pure neutral→chat request translation so the net
 //! glue stays thin and everything here tests without a socket.
 //!
-//! Robustness contract mirrors anthropic.zig: unknown fields are ignored,
-//! malformed JSON on a chunk is MalformedEvent and leaves the assembler
-//! usable, an {"error":...} body is ApiError; input bytes never crash.
+//! Robustness contract mirrors anthropic.zig: MalformedEvent means a chunk
+//! that belongs to the reply and cannot be read; framing and unknown shapes
+//! return null. Unknown fields, empty or whitespace payloads (retry:, id:,
+//! data-less event:, empty data: frames) and JSON that is not an object are
+//! ignored. Unparseable JSON or a broken choice or tool call is MalformedEvent
+//! and leaves the assembler usable; an {"error":...} body is ApiError; input
+//! bytes never crash.
 
 const std = @import("std");
 const stream_tap = @import("stream_tap.zig");
@@ -82,14 +86,18 @@ pub const Assembler = struct {
             self.done = true;
             return null;
         }
+        // retry:, id:, a data-less event: and an empty data: arrive as empty frames.
+        if (payload.len == 0) return null;
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const root = json.parseFromSliceLeaky(json.Value, arena.allocator(), payload, .{}) catch
             return error.MalformedEvent;
-        const obj = if (root == .object) root.object else return error.MalformedEvent;
+        // A whole JSON value of an unknown shape is not a damaged chunk.
+        const obj = if (root == .object) root.object else return null;
 
-        if (obj.get("error") != null) return error.ApiError;
+        // `"error": null` rides normal chunks on some routers: absent.
+        if (obj.get("error")) |e| if (e != .null) return error.ApiError;
 
         if (self.id.len == 0) if (strField(obj, "id")) |id| {
             self.id = try self.gpa.dupe(u8, id);
@@ -99,41 +107,58 @@ pub const Assembler = struct {
         };
         if (objField(obj, "usage")) |u| core.captureUsage(&self.usage, u);
 
+        // Missing or null `choices` is absent; a present one of another type
+        // is a damaged chunk, like every field below.
         const choices = obj.get("choices") orelse return null;
-        if (choices != .array or choices.array.items.len == 0) return null;
+        if (choices == .null) return null;
+        if (choices != .array) return error.MalformedEvent;
+        if (choices.array.items.len == 0) return null;
         const choice = choices.array.items[0];
         if (choice != .object) return error.MalformedEvent;
+        // Checked before the finish reason, so a refused chunk changes nothing.
+        if (choice.object.get("delta")) |dv| if (dv != .null and dv != .object) return error.MalformedEvent;
 
         if (strField(choice.object, "finish_reason")) |fr| self.stop_reason = parseFinish(fr);
 
         const delta = objField(choice.object, "delta") orelse return null;
 
-        if (delta.get("tool_calls")) |tcs| if (tcs == .array) for (tcs.array.items) |tcv| {
-            if (tcv != .object) return error.MalformedEvent;
-            const tc = tcv.object;
-            const index = intField(tc, "index") orelse return error.MalformedEvent;
-            // A hostile/buggy endpoint naming index:1e11 would preallocate
-            // the tool list to OOM; more than 64 concurrent tool calls in
-            // one delta is not a real stream.
-            if (index > 63) return error.MalformedEvent;
-            while (self.tools.items.len <= index) try self.tools.append(self.gpa, .{});
-            const acc = &self.tools.items[@intCast(index)];
-            if (strField(tc, "id")) |cid| {
-                acc.id.clearRetainingCapacity();
-                try acc.id.appendSlice(self.gpa, cid);
-            }
-            if (objField(tc, "function")) |f| {
-                if (strField(f, "name")) |n| {
-                    acc.name.clearRetainingCapacity();
-                    try acc.name.appendSlice(self.gpa, n);
-                    self.tapEmit(.tool_name, n);
-                }
-                // Accumulate, never parse: arguments arrive as JSON-text
-                // fragments (same rule as anthropic's partial_json).
-                if (strField(f, "arguments")) |frag| {
-                    try acc.args.appendSlice(self.gpa, frag);
-                    self.tapEmit(.tool_args, frag);
-                }
+        // A present field of the wrong type is a damaged chunk, never skipped:
+        // skipping an arguments fragment would dispatch changed arguments.
+        // An explicit null counts as absent.
+        if (delta.get("tool_calls")) |tcs| if (tcs != .null) {
+            if (tcs != .array) return error.MalformedEvent;
+            for (tcs.array.items) |tcv| {
+                if (tcv != .object) return error.MalformedEvent;
+                const tc = tcv.object;
+                const index = intField(tc, "index") orelse return error.MalformedEvent;
+                // A hostile/buggy endpoint naming index:1e11 would preallocate
+                // the tool list to OOM; more than 64 concurrent tool calls in
+                // one delta is not a real stream.
+                if (index > 63) return error.MalformedEvent;
+                while (self.tools.items.len <= index) try self.tools.append(self.gpa, .{});
+                const acc = &self.tools.items[@intCast(index)];
+                if (tc.get("id")) |iv| if (iv != .null) {
+                    if (iv != .string) return error.MalformedEvent;
+                    acc.id.clearRetainingCapacity();
+                    try acc.id.appendSlice(self.gpa, iv.string);
+                };
+                if (tc.get("function")) |fv| if (fv != .null) {
+                    if (fv != .object) return error.MalformedEvent;
+                    const f = fv.object;
+                    if (f.get("name")) |nv| if (nv != .null) {
+                        if (nv != .string) return error.MalformedEvent;
+                        acc.name.clearRetainingCapacity();
+                        try acc.name.appendSlice(self.gpa, nv.string);
+                        self.tapEmit(.tool_name, nv.string);
+                    };
+                    // Accumulate, never parse: arguments arrive as JSON-text
+                    // fragments (same rule as anthropic's partial_json).
+                    if (f.get("arguments")) |av| if (av != .null) {
+                        if (av != .string) return error.MalformedEvent;
+                        try acc.args.appendSlice(self.gpa, av.string);
+                        self.tapEmit(.tool_args, av.string);
+                    };
+                };
             }
         };
 
@@ -670,6 +695,106 @@ test "error body is ApiError; malformed chunk is MalformedEvent, still usable" {
     );
     _ = try a.onEvent("[DONE]");
     try testing.expectEqualStrings("Hello", (try a.message()).content[0].text);
+}
+
+test "a tool-call field of the wrong type is MalformedEvent, never silently dropped" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"path\":\"file"}}]}}]}
+    );
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":7}}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":{"x":1}}}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":7}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":{"index":0}}}]}
+    ));
+    // An explicit null is "absent", as a number of routers send it.
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":null}}]}}]}
+    );
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":null}]}}]}
+    );
+    _ = try a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":null,"content":null}}]}
+    );
+}
+
+test "wrong-typed choices, delta, tool-call id and function name are MalformedEvent" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":{"index":0,"delta":{"content":"x"}}}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":"oops","finish_reason":"stop"}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":7}]}}]}
+    ));
+    try testing.expectError(error.MalformedEvent, a.onEvent(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":7}}]}}]}
+    ));
+    // The refused chunk never reached the stop reason.
+    try testing.expectEqual(StopReason.unknown, a.stop_reason);
+}
+
+test "null or missing choices, delta, id and name stay accepted" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{
+        \\{"choices":null}
+        ,
+        \\{"choices":[]}
+        ,
+        \\{"id":"x"}
+        ,
+        \\{"choices":[{"index":0,"delta":null}]}
+        ,
+        \\{"choices":[{"index":0}]}
+        ,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"name":null}}]}}]}
+        ,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]}
+        ,
+    }) |payload| {
+        try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(payload));
+    }
+}
+
+test "an error field of null is not an error" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqualStrings("hi", (try a.onEvent(
+        \\{"error":null,"choices":[{"index":0,"delta":{"content":"hi"}}]}
+    )).?);
+    try testing.expectError(error.ApiError, a.onEvent(
+        \\{"error":{"message":"x"}}
+    ));
+}
+
+test "empty and whitespace payloads are framing" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(""));
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(" \r\n"));
+    try testing.expect(!a.isDone());
+}
+
+test "JSON that is not an object is ignored" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "1", "[]", "\"ping\"", "null" }) |payload| {
+        try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(payload));
+    }
+    try testing.expect(!a.isDone());
 }
 
 test "no leaks assembling 100 streams" {

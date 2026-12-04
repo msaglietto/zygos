@@ -44,7 +44,15 @@ pub fn main(init: std.process.Init) !void {
     defer res.deinit(gpa);
 
     switch (res) {
-        .ok => |payload| std.debug.print("SMOKE OK: {s}\n", .{payload}),
+        .ok => |payload| {
+            // A stream that broke after output arrives as an ok reply with
+            // this stop_reason (docs/specs/retry.md): not a pass.
+            if (std.mem.indexOf(u8, payload, "\"stop_reason\":\"stream_broken\"") != null) {
+                std.debug.print("SMOKE FAIL: stream_broken: {s}\n", .{payload});
+                std.process.exit(1);
+            }
+            std.debug.print("SMOKE OK: {s}\n", .{payload});
+        },
         .err => |code| {
             std.debug.print("SMOKE FAIL: {s}\n", .{code});
             std.process.exit(1);

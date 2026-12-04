@@ -38,7 +38,7 @@ pub const StreamOptions = struct {
     retry_env: ?retry.Env = null,
 };
 
-pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream };
+pub const StreamError = error{ OutOfMemory, HttpInvalidUrl, HttpRequestFailed, HttpSendFailed, HttpReceiveFailed, ApiError, ContextTooLong, RetriesExhausted, BadStream, BrokenEvent, StreamBroken };
 
 /// Blocking call: POST /v1/messages with stream:true, push text deltas into
 /// `sender` (closed on return), return the assembled terminal message as
@@ -223,6 +223,9 @@ const Attempt = struct {
         return pump(gpa, reader, self.sender, if (guard) |*g| g else null, &progress) catch |err| {
             const idle_cut = guard != null and shutdown_ctx.fired.load(.acquire);
             if (err == error.BadStream and progress.retryable() and !idle_cut) return error.Retryable;
+            // A broken reply event is final, never a drop. Output on the live
+            // view means another try or rung would show it twice: StreamBroken.
+            if (err == error.BrokenEvent) return if (progress.output) error.StreamBroken else error.BadStream;
             return err;
         };
     }
@@ -271,6 +274,10 @@ fn pump(
     defer decoder.deinit();
     var assembler = assembler_mod.Assembler.init(gpa);
     defer assembler.deinit();
+    // Every exit reports whether anything reached the live view
+    // (docs/specs/retry.md). Declared after the assembler's deinit, so it runs
+    // first and still reads a live assembler.
+    defer progress.output = progress.output or assembler.streamed;
 
     var chunk: [4096]u8 = undefined;
     stream: while (true) {
@@ -288,7 +295,6 @@ fn pump(
                 error.EndOfStream => break :stream,
                 error.ReadFailed => {
                     progress.dropped = true;
-                    progress.output = progress.output or assembler.streamed;
                     log.warn("stream read failed: buffered={d}, activity_updates={d}", .{
                         reader.bufferedLen(), if (guard) |g| g.pokes else 0,
                     });
@@ -310,8 +316,11 @@ fn pump(
                 error.ApiError => return error.ApiError,
                 error.TooLarge => return error.BadStream,
                 error.MalformedEvent => {
-                    log.warn("malformed stream event '{s}' skipped", .{name});
-                    continue;
+                    // Only an event that belongs to the reply comes here
+                    // (docs/specs/sse.md): skipping it would return a reply
+                    // with a hole. Not a drop, so never asked again.
+                    log.warn("broken stream event '{s}': failing the call", .{name});
+                    return error.BrokenEvent;
                 },
                 error.Incomplete => unreachable,
             };
@@ -326,7 +335,6 @@ fn pump(
     const msg = assembler.message() catch {
         // The stream ended without a complete message.
         progress.dropped = true;
-        progress.output = progress.output or assembler.streamed;
         return error.BadStream;
     };
     return renderMessage(gpa, msg) catch return error.OutOfMemory;
@@ -429,6 +437,73 @@ test "processSse pokes the stream guard on every read so idle detection sees act
 }
 
 fn noopFire(_: *anyopaque) void {}
+
+// Guard: real Anthropic streams carry server-tool blocks and citations. They
+// must never fail the stream or leak into the client tool calls.
+test "processSse: server_tool_use, web_search_tool_result and citations_delta are not a broken stream" {
+    const fixture =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_g1\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":5}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me search. \"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"zig 0.16\\\"}\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig\",\"url\":\"https://ziglang.org\",\"encrypted_content\":\"abc\"}]}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found it.\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://ziglang.org\",\"title\":\"Zig\",\"cited_text\":\"Zig\"}}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\"stop_reason\":\"end_turn\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Let me search. ") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Found it.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"type\":\"tool_use\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "zig 0.16") == null);
+}
+
+// Guard: SSE framing frames (retry:, id:, a data-less ping, an empty data:)
+// are not events of the reply.
+test "processSse: retry, id, ping and empty data frames between events are ignored" {
+    const fixture =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":3}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n" ++
+        "retry: 3000\n\n" ++ "id: 7\n\n" ++ "event: ping\n\n" ++ "data:\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi there", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
+}
 
 test "processSse pumps a text fixture into deltas and the terminal message" {
     var reader: std.Io.Reader = .fixed(fixture_text_stream);
@@ -801,6 +876,63 @@ test "scripted network: a stream cut after thinking or a tool call start is not 
         try testing.expectEqual(@as(usize, 1), net.connects);
         try testing.expectEqual(@as(usize, 0), log_.n);
     }
+}
+
+const broken_msg_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1}}}\n\n";
+const broken_text_start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+const broken_hi_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n";
+const broken_tail = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+test "a text_delta with no text fails the call after output: BrokenEvent from the pump, StreamBroken to the caller" {
+    const body = broken_msg_start ++ broken_text_start ++ broken_hi_delta ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++ broken_tail;
+    var reader: std.Io.Reader = .fixed(body);
+    var progress: retry.Progress = .{};
+    try testing.expectError(error.BrokenEvent, pump(testing.allocator, &reader, null, null, &progress));
+    try testing.expect(progress.output);
+    try testing.expect(!progress.dropped);
+    try testing.expect(!progress.retryable());
+
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a broken content_block_start before any output fails at once, not retried" {
+    const body = broken_msg_start ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lost\"}}\n\n" ++ broken_tail;
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.BadStream, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
+}
+
+test "a dropped tool-input fragment never yields a dispatchable call" {
+    const body = broken_msg_start ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf /tmp/build\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"}\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(body);
+    try testing.expectError(error.BrokenEvent, processSse(testing.allocator, &reader, null, null));
+
+    const replies = [_][]const u8{fake_net.httpReply("200 OK", "content-type: text/event-stream\r\n", body)};
+    var net: fake_net.FakeNetIo = .{ .replies = &replies };
+    var log_: SleepLog = .{};
+    try testing.expectError(error.StreamBroken, callFake(&net, &log_, null));
+    try testing.expectEqual(@as(usize, 1), net.connects);
+    try testing.expectEqual(@as(usize, 0), log_.n);
 }
 
 test "truncated stream (no message_stop) is BadStream, not a crash" {
