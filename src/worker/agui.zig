@@ -798,6 +798,11 @@ fn decodedLen(v: []const u8, d: usize) usize {
             // A content quote: m backslash characters (m odd), then the quote.
             k += 1;
             n += if ((r + 1) % (2 * u) == 0) ((r + 1) / u) / 2 else r + 1;
+        } else if (r < u and std.math.isPowerOfTwo(r) and k + 5 <= v.len and v[k] == 'u' and hex4(v, k + 1) != null) {
+            // A `\uXXXX` an outer serializer wrote: fewer backslashes than
+            // this depth uses for a backslash, but still one character.
+            k += 1;
+            n += unicodeEscapeLen(v, &k, r);
         } else if (r % u != 0) {
             n += r;
         } else {
@@ -920,61 +925,84 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     const d = quoteDepth(s, i) orelse return null;
     const token = pow2(d);
 
-    // The key, entered once at its opening token. A full buffer is checked
-    // and cut back to the tail that a word spanning the cut would need.
-    var name_buf: [256]u8 = undefined;
-    var n: usize = 0;
-    var secret = false;
-    // A key with a space in it counts only where the JSON around it is checked.
+    // The key, entered once at its opening token, up to its closing quote at
+    // this depth. Each backslash run is read whole, then the byte after it.
+    var name: NameBuf = .{};
+    // A key with a space or any other byte outside the identifier set counts
+    // only where the JSON around the pair is checked.
     var spaced = false;
     var loose = false;
     var k = i + token;
+    var key_end: usize = 0;
     while (true) {
         if (k >= s.len) return null;
-        if (quoteDepth(s, k)) |qd| {
-            if (qd != d) return null;
-            break;
-        }
-        var ch = s[k];
-        var width: usize = 1;
-        if (ch == ' ') {
-            spaced = true;
-        } else if (!isIdent(ch)) {
-            // A `\u` escape is a run of 1, 2, 4 or 8 backslashes, no more
-            // than this depth writes, and the `\uXXXX` itself.
-            var run: usize = 0;
-            while (run <= 8 and k + run < s.len and s[k + run] == '\\') run += 1;
-            const escaped: ?u8 = if (run == 0 or run > token or !std.math.isPowerOfTwo(run))
-                null
-            else
-                escapedIdent(s, k + run - 1) orelse if (k + run + 5 <= s.len and s[k + run] == 'u' and std.mem.eql(u8, s[k + run + 1 ..][0..4], "0020")) ' ' else null;
-            if (escaped) |e| {
-                // The escape spells a space (u0020) or an identifier byte.
-                if (e == ' ') spaced = true;
-                ch = e;
-                width = run + 5;
-            } else {
-                // Any other byte of the key (`/`, `@`, a lone backslash...)
-                // counts only where the JSON around the pair is checked. A
-                // raw line break ends a key.
-                if (ch == '\n' or ch == '\r') return null;
+        const c = s[k];
+        if (c != '"' and c != '\\') {
+            if (c == ' ') {
+                spaced = true;
+            } else if (!isIdent(c)) {
+                // A raw line break ends a key.
+                if (c == '\n' or c == '\r') return null;
                 loose = true;
             }
+            name.push(c);
+            k += 1;
+            continue;
         }
-        if (n == name_buf.len) {
-            secret = secret or isSecretName(name_buf[0..n]);
-            const keep = longest_secret_name - 1;
-            std.mem.copyForwards(u8, name_buf[0..keep], name_buf[n - keep .. n]);
-            n = keep;
+        var run: usize = 0;
+        while (k + run < s.len and s[k + run] == '\\') run += 1;
+        const q = k + run;
+        if (q >= s.len) return null;
+        if (s[q] == '"') {
+            // A quote closes the level its backslash run says: this depth
+            // ends the key, a deeper one is content, a shallower one means
+            // the string around the key ended.
+            const level: usize = @ctz(run + 1);
+            if (level < d) return null;
+            if (level == d) {
+                for (0..run - (token - 1)) |_| name.push('\\');
+                if (run > token - 1) loose = true;
+                key_end = q + 1;
+                break;
+            }
+            for (0..run) |_| name.push('\\');
+            name.push('"');
+            loose = true;
+            k = q + 1;
+            continue;
         }
-        name_buf[n] = ch;
-        n += 1;
-        k += width;
+        // A line break written at a shallower level ends the key.
+        if ((s[q] == 'n' or s[q] == 'r') and run > 0 and @ctz(run) < d) return null;
+        // A `\u` escape is a run of 1, 2, 4 or 8 backslashes, no more than
+        // this depth writes, and the `\uXXXX` itself.
+        const is_escape = run > 0 and run <= token and std.math.isPowerOfTwo(run) and
+            q + 5 <= s.len and s[q] == 'u' and hex4(s, q + 1) != null;
+        if (is_escape) {
+            // The escape spells an identifier byte, a space (u0020), or some
+            // other character, which is one byte that no secret name holds;
+            // its hex digits never join the name.
+            if (escapedIdent(s, q - 1)) |e| {
+                name.push(e);
+            } else if (std.mem.eql(u8, s[q + 1 ..][0..4], "0020")) {
+                spaced = true;
+                name.push(' ');
+            } else {
+                loose = true;
+                name.push(0);
+            }
+            k = q + 5;
+        } else {
+            // Not an escape: the whole run is key bytes, not decoded again
+            // from the middle.
+            loose = true;
+            for (0..run) |_| name.push('\\');
+            k = q;
+        }
     }
-    if (!secret and !isSecretName(name_buf[0..n])) return null;
+    if (!name.isSecret()) return null;
 
     var crossed = false;
-    var j = skipGap(s, k + token, d, &crossed);
+    var j = skipGap(s, key_end, d, &crossed);
     if (j >= s.len or s[j] != ':') return null;
     j = skipGap(s, j + 1, d, &crossed);
     if ((quoteDepth(s, j) orelse return null) != d) return null;
@@ -1000,6 +1028,12 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     // A match that starts in the value and runs past it (a name inside the
     // value, whose own value is the next field) is masked with the value:
     // the span grows to its end, which never masks less than the base rules.
+    //
+    // A match that starts before the value (the tail of a key such as
+    // `secret:production_db`) is masked too: the span starts at it, so the
+    // text from there through the value is one mask and nothing is left in
+    // clear.
+    var span_start = start;
     var span_end = end;
     var p = i + 1;
     while (p < span_end) {
@@ -1007,12 +1041,35 @@ fn jsonField(s: []const u8, i: usize) ?Span {
             p += 1;
             continue;
         };
-        if (base.start < start) return null;
+        span_start = @min(span_start, base.start);
         span_end = @max(span_end, base.end);
         p = @max(base.end, p + 1);
     }
-    return .{ .start = start, .end = span_end };
+    return .{ .start = span_start, .end = span_end };
 }
+
+/// The decoded bytes of a key, for the secret-name check. A full buffer is
+/// checked and cut back to the tail that a word spanning the cut would need.
+const NameBuf = struct {
+    buf: [256]u8 = undefined,
+    n: usize = 0,
+    secret: bool = false,
+
+    fn push(self: *NameBuf, ch: u8) void {
+        if (self.n == self.buf.len) {
+            self.secret = self.secret or isSecretName(self.buf[0..self.n]);
+            const keep = longest_secret_name - 1;
+            std.mem.copyForwards(u8, self.buf[0..keep], self.buf[self.n - keep .. self.n]);
+            self.n = keep;
+        }
+        self.buf[self.n] = ch;
+        self.n += 1;
+    }
+
+    fn isSecret(self: *const NameBuf) bool {
+        return self.secret or isSecretName(self.buf[0..self.n]);
+    }
+};
 
 const longest_secret_name = blk: {
     var longest: usize = 0;
@@ -1815,11 +1872,76 @@ test "redact: a key with any byte in it counts on the checked paths" {
     const kept = [_][]const u8{
         "{\"db/host\":\n\"sample-value1\"}",
         comptime serialized(1, "{\"db/host\":\n\"sample-value1\"}"),
-        // A raw line break or a bare quote ends the key scan.
-        "{\"db/pass\nword\":\n\"sample-value1\"}",
-        comptime serialized(1, "{\"db/pass\"word\":\n\"sample-value1\"}"),
+        // A raw line break, a bare quote at depth 1 and an escaped line break
+        // at depth 1 each end the key scan, with `password` left whole.
+        "{\"db/\npassword\":\n\"sample-value1\"}",
+        "{\"x\npassword\":\n\"sample-value1\"}",
+        \\{\"db/"password\":\n\"sample-value1\"}
+        ,
+        comptime serialized(1, "{\"db/\npassword\":\n\"sample-value1\"}"),
+        \\{"exit_code":0,"output":"{\n  \"Enter your password\n  below\": \"Press Enter to continue\"\n}"}
+        ,
     };
     for (kept) |p| try expectRedacted(p, p);
+}
+
+test "redact: a base match in the key does not stop the value from being masked" {
+    // The base rule masks the key's tail; the value is masked with it.
+    const cases = [_][2][]const u8{
+        .{ "{\"secret:production_db\":\n\"hunter2hunter2\"}", "{\"secret:[REDACTED]\"}" },
+        .{ "{\"aws:secret:production_db\":\n\"hunter2hunter2\"}", "{\"aws:secret:[REDACTED]\"}" },
+        .{ "{\"api_key=production_db\":\n\"hunter2hunter2\"}", "{\"api_key=[REDACTED]\"}" },
+        .{
+            \\{\"secret:production_db\":\"hunter2hunter2\"}
+            ,
+            \\{\"secret:[REDACTED]\"}
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: a key ending in a literal backslash still closes" {
+    try expectRedacted("{\"db\\\\password\\\\\":\n\"[REDACTED]\"}", "{\"db\\\\password\\\\\":\n\"hunter2hunter2\"}");
+    inline for (.{ 1, 2 }) |depth| {
+        try expectRedacted(
+            serialized(depth, "{\"password\\\\\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"password\\\\\":\"hunter2hunter2\"}"),
+        );
+    }
+}
+
+test "redact: the hex digits of a non-name escape in a key do not join the name" {
+    // `\u000c` is a form feed, so the key is FF + `redential`, not `credential`.
+    const kept = "{\"\\u000credential\":\n\"abcdefghijk\"}";
+    try expectRedacted(kept, kept);
+    const kept_deep = comptime serialized(1, "{\"\\u000credential\":\n\"abcdefghijk\"}");
+    try expectRedacted(kept_deep, kept_deep);
+    // `\u0063` is `c`, so the key is `credential`.
+    try expectRedacted("{\"\\u0063redential\":\n\"[REDACTED]\"}", "{\"\\u0063redential\":\n\"abcdefghijk\"}");
+}
+
+test "redact: an invalid backslash run in a key is skipped whole, not decoded from its middle" {
+    // The key is `a\u0074oken` written out, not `atoken`.
+    const flat = "{\"a\\\\u0074oken\":\n\"abcdefgh1234\"}";
+    try expectRedacted(flat, flat);
+    const deep = comptime serialized(1, "{\"a\\\\\\\\u0074oken\":\"abcdefgh1234\"}");
+    try expectRedacted(deep, deep);
+    // A real escape still decodes.
+    try expectRedacted("{\"a\\u0074oken\":\n\"[REDACTED]\"}", "{\"a\\u0074oken\":\n\"abcdefgh1234\"}");
+}
+
+test "redact: a \\u escape written by an outer serializer counts by its character" {
+    // Python's ensure_ascii around `sésam!` (7 bytes): kept; one more byte:
+    // masked. The value sits on its own line, so the base rule is out of it.
+    const short =
+        \\{"output":"{\n  \"password\":\n  \"s\u00e9sam!\"\n}"}
+    ;
+    try expectRedacted(short, short);
+    try expectRedacted(
+        \\{"output":"{\n  \"password\":\n  \"[REDACTED]\"\n}"}
+    ,
+        \\{"output":"{\n  \"password\":\n  \"s\u00e9sam!!\"\n}"}
+    );
 }
 
 test "redact: on the checked paths a depth-0 value is measured by what its escapes decode to" {
@@ -2253,6 +2375,10 @@ test "redact: hostile runs finish in linear time" {
         "\\\\\\\"" ** (n / 4),
         "," ++ "\n" ** n ++ "\"password\":\n\"abcdefgh1234\"}",
         "," ++ "\\n" ** (n / 2) ++ "\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",
+        // A long key of non-name bytes, read whole to a secret name at its end.
+        "{\"" ++ "/" ** n ++ "token\":\n\"abcdefgh\"}",
+        "{\\\"" ++ "/" ** n ++ "token\\\":\\n\\\"abcdefgh\\\"}",
+        ("{\"" ++ "/" ** 100 ++ "token\":\n\"abcdefgh\"}") ** (n / 120),
         // Long backslash runs before a quote: counted once per pair.
         "\"" ++ "\\" ** n ++ "\",\n\"password\":\n\"abcdefgh1234\"}",
         "{\"d\":\"" ++ "\\" ** n ++ "\",\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",

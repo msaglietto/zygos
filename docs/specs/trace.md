@@ -161,14 +161,22 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   `\"`). On these checked paths only (the pair crosses a line break, sits
   at depth 1 or deeper, or is cut off), a key is read whole up to its
   closing quote at the same depth, so it may hold spaces (`"API Key"`, or
-  `\u0020`), `/`, `@`, `:` and any other byte except a raw line break or
-  another quote, and the secret-name check sees the decoded name
-  (`"db/password"`). A closed pair on one line at depth 0 keeps the narrower
-  key. On the same checked paths, at any depth, the 8-byte minimum counts a
+  `\u0020`), `/`, `@`, `:` and any other byte except a raw line break, a
+  line break written at a shallower level, or a quote that closes a
+  shallower level, and the secret-name check sees the decoded name (a
+  `u` escape of any character is one byte of it, so `u000c` followed by
+  `redential` is not `credential`)
+  (`"db/password"`). The closing quote is found by its whole backslash run,
+  so a key may end in literal backslashes (`"db\\password\\"`), and a run
+  that is no `u` escape is key bytes as a whole. A closed pair on one line
+  at depth 0 keeps the narrower key. On the same checked paths, at any depth, the 8-byte minimum counts a
   value by what its escapes decode to (`C:\\tmp\\` is 7, `\u00e9` is 2
   bytes, a surrogate pair 4), so the value that the older rule keeps stays
-  kept; a closed pair on one line at depth 0 counts raw bytes. A base-rule match that starts inside the value and runs past
-  it is masked together with the value.
+  kept (a `\uXXXX` an outer serializer wrote counts too); a closed pair on
+  one line at depth 0 counts raw bytes. A base-rule match that starts
+  inside the value and runs past it, or one in the key before the value
+  (`"secret:production_db"`), is masked together with the value, as one
+  mask from the match through the value.
   Known limits, accepted: a quoted YAML key under another key, with its
   value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of
   the input with no `{` or `,` before it; depth 4 or more; a depth-1 line
@@ -177,7 +185,9 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   value, before its enclosing quote (`{"exit_code":0,"output":"{\n  \"token\":\n    \"abcdefgh12"}`); prose that
   reaches the opener through a `]` or a `:` (`Got [1, 2, 3], "token":` and
   the value on the next line, `Settings: timeout: 30, "password":` and the
-  value on the next line); single-quoted keys; and the older rule's quirk
+  value on the next line); a closed one-line depth-0 pair whose key holds
+  other bytes and a base match (`{"secret:production_db":"hunter2hunter2"}`
+  leaves the value, as before); single-quoted keys; and the older rule's quirk
   where a value ending in an escaped backslash runs into the next field,
   which only ever redacts more.
   Risks, accepted: a secret-looking name such as `keyboard` inside real
