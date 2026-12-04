@@ -6,9 +6,13 @@
 //! fakes. Also owns the pure neutral→chat request translation so the net
 //! glue stays thin and everything here tests without a socket.
 //!
-//! Robustness contract mirrors anthropic.zig: unknown fields are ignored,
-//! malformed JSON on a chunk is MalformedEvent and leaves the assembler
-//! usable, an {"error":...} body is ApiError; input bytes never crash.
+//! Robustness contract mirrors anthropic.zig: MalformedEvent means a chunk
+//! that belongs to the reply and cannot be read; framing and unknown shapes
+//! return null. Unknown fields, empty or whitespace payloads (retry:, id:,
+//! data-less event:, empty data: frames) and JSON that is not an object are
+//! ignored. Unparseable JSON or a broken choice or tool call is MalformedEvent
+//! and leaves the assembler usable; an {"error":...} body is ApiError; input
+//! bytes never crash.
 
 const std = @import("std");
 const stream_tap = @import("stream_tap.zig");
@@ -82,12 +86,15 @@ pub const Assembler = struct {
             self.done = true;
             return null;
         }
+        // retry:, id:, a data-less event: and an empty data: arrive as empty frames.
+        if (payload.len == 0) return null;
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const root = json.parseFromSliceLeaky(json.Value, arena.allocator(), payload, .{}) catch
             return error.MalformedEvent;
-        const obj = if (root == .object) root.object else return error.MalformedEvent;
+        // A whole JSON value of an unknown shape is not a damaged chunk.
+        const obj = if (root == .object) root.object else return null;
 
         if (obj.get("error") != null) return error.ApiError;
 
@@ -670,6 +677,23 @@ test "error body is ApiError; malformed chunk is MalformedEvent, still usable" {
     );
     _ = try a.onEvent("[DONE]");
     try testing.expectEqualStrings("Hello", (try a.message()).content[0].text);
+}
+
+test "empty and whitespace payloads are framing" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(""));
+    try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(" \r\n"));
+    try testing.expect(!a.isDone());
+}
+
+test "JSON that is not an object is ignored" {
+    var a = Assembler.init(testing.allocator);
+    defer a.deinit();
+    inline for (.{ "1", "[]", "\"ping\"", "null" }) |payload| {
+        try testing.expectEqual(@as(?[]const u8, null), try a.onEvent(payload));
+    }
+    try testing.expect(!a.isDone());
 }
 
 test "no leaks assembling 100 streams" {
