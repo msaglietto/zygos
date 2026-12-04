@@ -137,8 +137,9 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   depth. Spaces and tabs may sit around the colon, and so may a line break:
   a raw CR or LF at depth 0, or `\n`, `\r` or `\t` written with 2^(d-1)
   backslashes at depth 1 and up. The value closes at the first quote that
-  closes depth d: a quote with more backslashes is content, one with fewer
-  means the string around it ended and nothing is redacted. A raw line
+  closes depth d: a quote whose backslash run closes a deeper level is
+  content; one that closes a shallower level ends the string, and nothing
+  is redacted. A raw line
   break inside the value, or an `\n` or `\r` written at a shallower level,
   also stops it. A value that runs to the end of the input is redacted up
   to the end, or up to a trailing `…[<n> bytes total]` suffix. The span is
@@ -148,20 +149,32 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   A pair on one line at depth 0 with a closed value is taken as it stands.
   Any other pair (one that crosses a line break, sits at depth 1 or deeper,
   or is cut off) must also look like JSON on both sides. Before the key
-  stands a `{`, or a `,` that follows a value (a closing quote at the same
-  depth, `}`, `]`, a digit, `true`, `false` or `null`). After a closed value
-  comes `}`, the end of the input, or a `,` followed by a quote at the same
-  depth or the end of the input.
+  stands a `{`, or a `,` that follows a value: a closing quote at the same
+  depth (its whole backslash run is read, however long), `}`, `]`, or a
+  whole number, `true`, `false` or `null`. Such a literal is a value only
+  with a word boundary before it (an escaped gap counts) and a `:`, `[` or
+  `,` before the gap ahead of it, so `option 2,` and `v2,` in prose do not
+  open a pair. After a closed value comes `}`, the end of the input, or a
+  `,` followed by a quote at the same depth or the end of the input; a
+  trailing `…[<n> bytes total]` suffix counts as the end of the input. A
+  key may hold spaces (`"API Key"`) on these checked paths only. The 8-byte
+  minimum counts a value at depth 1 and up by what its escapes decode to
+  (`C:\\tmp\\` is 7), so the value that the older rule keeps stays kept.
   Known limits, accepted: a quoted YAML key under another key, with its
   value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of
   the input with no `{` or `,` before it; depth 4 or more; a depth-1 line
   break written as a raw LF; a `\u000a` line break; a cut-off value that
-  runs into a line break; single-quoted keys; and the older rule's quirk
+  runs into a line break; a payload that ends inside or right after the
+  value, before its enclosing quote (`{"exit_code":0,"output":"{\n  \"token\":\n    \"abcdefgh12`); single-quoted keys; and the older rule's quirk
   where a value ending in an escaped backslash runs into the next field,
-  which only ever redacts more. A secret-looking name such as `keyboard`
-  inside real JSON is masked, as the older rule does on one line, and a
-  pair cut off in the middle of an object is masked to the end of the
-  input. YAML, prose and a pair at the start of the input are left alone.
+  which only ever redacts more.
+  Risks, accepted: a secret-looking name such as `keyboard` inside real
+  JSON is masked, as the older rule does on one line; a pair cut off in the
+  middle of an object is masked to the end of the input; and a JS, Python
+  or YAML-flow object literal (`{user: "bob", "password":` and the value on
+  the next line) is masked, because it has a secret-named quoted key and the
+  older rule masks the same pair on one line. YAML, prose and a pair at the
+  start of the input are left alone.
 - Clip flag. `metadata.zygos.clipped` is true when the field ends with the
   `…[<n> bytes total]` suffix `clip()` appends, or a result's `bytes`
   exceeds `max_field_bytes`. The viewer shows that the payload is partial.

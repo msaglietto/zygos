@@ -610,12 +610,14 @@ fn quoteDepth(s: []const u8, i: usize) ?usize {
     return if (d <= max_quote_depth) d else null;
 }
 
-/// The depth a `"` at `q` closes: the trailing zero bits of the backslash
-/// run before it, plus one. Null when the run is too long to be a quote.
-fn closeDepth(s: []const u8, q: usize) ?usize {
+/// The depth a `"` at `q` closes: the trailing zero bits of the whole
+/// backslash run before it, plus one. The run is counted in full, because a
+/// value that ends in literal backslashes has a long one at depth 2 and 3.
+/// Linear: it is called once per pair that already parsed, for the quote
+/// before the comma before its key, and each quote is that for one key only.
+fn closeDepth(s: []const u8, q: usize) usize {
     var run: usize = 0;
-    while (run < 16 and q > run and s[q - 1 - run] == '\\') run += 1;
-    if (run == 16) return null;
+    while (q > run and s[q - 1 - run] == '\\') run += 1;
     return @ctz(run + 1);
 }
 
@@ -672,14 +674,35 @@ fn skipGapBack(s: []const u8, end: usize, d: usize) usize {
     return e;
 }
 
-fn endsWord(s: []const u8, word: []const u8) bool {
-    if (!std.mem.endsWith(u8, s, word)) return false;
-    return s.len == word.len or !isWord(s[s.len - word.len - 1]);
+fn isNumberByte(c: u8) bool {
+    return std.ascii.isDigit(c) or std.mem.indexOfScalar(u8, "-+.eE", c) != null;
+}
+
+/// Whether the token that starts at `p` stands as a JSON value: no word byte
+/// right before it (an escaped gap counts as a boundary), and a `:`, `[` or
+/// `,` before the gap that precedes it.
+fn valueStands(s: []const u8, p: usize, d: usize) bool {
+    const g = skipGapBack(s, p, d);
+    if (p > 0 and g == p and isWord(s[p - 1])) return false;
+    return g > 0 and std.mem.indexOfScalar(u8, ":[,", s[g - 1]) != null;
+}
+
+/// Whether a whole JSON number, `true`, `false` or `null` ends at `e`.
+fn valueTokenEndsAt(s: []const u8, e: usize, d: usize) bool {
+    for ([_][]const u8{ "true", "false", "null" }) |word| {
+        if (std.mem.endsWith(u8, s[0..e], word)) return valueStands(s, e - word.len, d);
+    }
+    if (!std.ascii.isDigit(s[e - 1])) return false;
+    var q = e;
+    while (q > 0 and isNumberByte(s[q - 1])) q -= 1;
+    if (s[q] != '-' and !std.ascii.isDigit(s[q])) return false;
+    return valueStands(s, q, d);
 }
 
 /// Whether the key whose opening token starts at `i` stands where a JSON
 /// pair does: after a `{`, or after a `,` that follows a value (a closing
-/// quote at depth `d`, `}`, `]`, a digit, `true`, `false` or `null`).
+/// quote at depth `d`, `}`, `]`, or a whole number, `true`, `false` or
+/// `null` that is itself a value).
 fn pairOpens(s: []const u8, i: usize, d: usize) bool {
     var e = skipGapBack(s, i, d);
     if (e == 0) return false;
@@ -688,22 +711,65 @@ fn pairOpens(s: []const u8, i: usize, d: usize) bool {
     e = skipGapBack(s, e - 1, d);
     if (e == 0) return false;
     const b = s[e - 1];
-    if (b == '}' or b == ']' or std.ascii.isDigit(b)) return true;
-    if (b == '"') return if (closeDepth(s, e - 1)) |cd| cd == d else false;
-    return endsWord(s[0..e], "true") or endsWord(s[0..e], "false") or endsWord(s[0..e], "null");
+    if (b == '}' or b == ']') return true;
+    if (b == '"') return closeDepth(s, e - 1) == d;
+    return valueTokenEndsAt(s, e, d);
 }
 
 /// Whether the pair whose value token ends before `from` is followed by what
 /// closes a JSON pair: `}`, the end of the input, or a `,` and then another
-/// quote token at depth `d` or the end of the input.
+/// quote token at depth `d` or the end of the input. A trailing clip suffix
+/// is the end of the input.
 fn pairCloses(s: []const u8, from: usize, d: usize) bool {
+    const limit = clipSuffixStart(s) orelse s.len;
     var ignored = false;
     var e = skipGap(s, from, d, &ignored);
-    if (e >= s.len or s[e] == '}') return true;
+    if (e >= limit or s[e] == '}') return true;
     if (s[e] != ',') return false;
     e = skipGap(s, e + 1, d, &ignored);
-    if (e >= s.len) return true;
+    if (e >= limit) return true;
     return if (quoteDepth(s, e)) |qd| qd == d else false;
+}
+
+/// The length of the value bytes `v` at depth `d` once each escape sequence
+/// the innermost string writes counts as one byte: `\\` is one, `\"` is one,
+/// `\n` is one and `\uXXXX` is one. Depth 0 is counted as written.
+fn decodedLen(v: []const u8, d: usize) usize {
+    if (d == 0) return v.len;
+    const u = pow2(d); // backslashes that write one backslash
+    var n: usize = 0;
+    var k: usize = 0;
+    while (k < v.len) {
+        if (v[k] != '\\') {
+            n += 1;
+            k += 1;
+            continue;
+        }
+        var r: usize = 0;
+        while (k + r < v.len and v[k + r] == '\\') r += 1;
+        k += r;
+        if (k < v.len and v[k] == '"') {
+            // A content quote: m backslash characters (m odd), then the quote.
+            k += 1;
+            n += if ((r + 1) % (2 * u) == 0) ((r + 1) / u) / 2 else r + 1;
+        } else if (r % u != 0) {
+            n += r;
+        } else {
+            const m = r / u;
+            n += m / 2;
+            if (m % 2 == 1 and k < v.len) {
+                // `\c` is one byte; `\uXXXX` is one byte.
+                n += 1;
+                const was_u = v[k] == 'u';
+                k += 1;
+                if (was_u) {
+                    var hex: usize = 0;
+                    while (hex < 4 and k < v.len and std.ascii.isHex(v[k])) : (hex += 1) k += 1;
+                }
+            }
+        }
+    }
+    return n;
 }
 
 /// `end` is where the value's bytes stop, `next` where the scan goes on.
@@ -769,6 +835,8 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     var name_buf: [256]u8 = undefined;
     var n: usize = 0;
     var secret = false;
+    // A key with a space in it counts only where the JSON around it is checked.
+    var spaced = false;
     var k = i + token;
     while (true) {
         if (k >= s.len) return null;
@@ -778,7 +846,9 @@ fn jsonField(s: []const u8, i: usize) ?Span {
         }
         var ch = s[k];
         var width: usize = 1;
-        if (!isIdent(ch)) {
+        if (ch == ' ') {
+            spaced = true;
+        } else if (!isIdent(ch)) {
             // A `\u` escape is a run of 1, 2, 4 or 8 backslashes, no more
             // than this depth writes, and the `\uXXXX` itself.
             var run: usize = 0;
@@ -810,8 +880,10 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     const all_digits = for (s[start..end]) |c| {
         if (!std.ascii.isDigit(c)) break false;
     } else true;
-    if (end - start < 8 or all_digits) return null;
-    if (crossed or d > 0 or !value.closed) {
+    if (decodedLen(s[start..end], d) < 8 or all_digits) return null;
+    const checked = crossed or d > 0 or !value.closed;
+    if (spaced and !checked) return null;
+    if (checked) {
         if (!pairOpens(s, i, d)) return null;
         if (value.closed and !pairCloses(s, value.next, d)) return null;
     }
@@ -1378,6 +1450,145 @@ test "redact: a value clipped after a line break is redacted up to the clip suff
     );
 }
 
+/// `text` written as the body of a JSON string, `n` times over.
+fn serialized(comptime n: usize, comptime text: []const u8) []const u8 {
+    const result = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var cur: []const u8 = text;
+        for (0..n) |_| {
+            var out: []const u8 = "";
+            for (cur) |c| out = out ++ switch (c) {
+                '\\' => "\\\\",
+                '"' => "\\\"",
+                '\n' => "\\n",
+                else => &[_]u8{c},
+            };
+            cur = out;
+        }
+        break :blk cur;
+    };
+    return result;
+}
+
+test "redact: a value cut by the clip suffix right after its closing quote is still redacted" {
+    const cases = [_][2][]const u8{
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\"…[5000 bytes total]" },
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\",…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\",…[5000 bytes total]" },
+        .{ "{\n  \"password\":\n    \"hunter2hunter2\"\n…[5000 bytes total]", "{\n  \"password\":\n    \"[REDACTED]\"\n…[5000 bytes total]" },
+        .{
+            \\{"output":"{\n  \"password\":\n    \"hunter2hunter2\"…[5000 bytes total]
+            ,
+            \\{"output":"{\n  \"password\":\n    \"[REDACTED]\"…[5000 bytes total]
+        },
+        .{
+            \\{"output":"{\"body\":\"{\\\"password\\\":\\\"hunter2hunter2\\\"…[5000 bytes total]
+            ,
+            \\{"output":"{\"body\":\"{\\\"password\\\":\\\"[REDACTED]\\\"…[5000 bytes total]
+        },
+    };
+    for (cases) |c| try expectRedacted(c[1], c[0]);
+}
+
+test "redact: the real trace clip cutting right after a value's closing quote leaves no secret" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const head = "{\"pad\":\"";
+    const rest = "\",\n  \"password\":\n    \"hunter2hunter2\"";
+    const pad = try a.alloc(u8, trace.max_field_bytes - head.len - rest.len);
+    @memset(pad, 'x');
+    const text = try std.fmt.allocPrint(a, "{s}{s}{s},\n  \"other\": 1\n}}", .{ head, pad, rest });
+    const clipped = try trace.clip(a, text);
+    try testing.expect(std.mem.endsWith(u8, clipped, " bytes total]"));
+    const out = try redact(a, clipped);
+    try testing.expect(std.mem.indexOf(u8, out, "hunter2hunter2") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"[REDACTED]\"…[") != null);
+}
+
+test "redact: a previous value ending in literal backslashes does not hide the next secret" {
+    // The key before the secret holds `C:\` spelled with 2 and with 8 backslash characters.
+    inline for (.{ 1, 2, 3 }) |depth| {
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\\\\\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\\\\\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\"password\":\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\"password\":\"hunter2hunter2\"}"),
+        );
+        // Base does not see a pair split by a line break, so the opener must.
+        try expectRedacted(
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\n\"password\":\n\"[REDACTED]\"}"),
+            serialized(depth, "{\"dir\":\"C:\\\\\\\\\",\n\"password\":\n\"hunter2hunter2\"}"),
+        );
+    }
+}
+
+test "redact: a literal after an escaped line break opens a pair at any depth" {
+    try expectRedacted(
+        \\{"output":"{\"enabled\":\ntrue,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"enabled\":\ntrue,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"enabled\":\ttrue,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"enabled\":\ttrue,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"x\":\rnull,\n\"password\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"output":"{\"x\":\rnull,\n\"password\":\n\"hunter2hunter2\"}"}
+    );
+    try expectRedacted(
+        \\{"output":"{\"body\":\"{\\\"enabled\\\":\\nfalse,\\n\\\"password\\\":\\n\\\"[REDACTED]\\\"}\"}"}
+    ,
+        \\{"output":"{\"body\":\"{\\\"enabled\\\":\\nfalse,\\n\\\"password\\\":\\n\\\"hunter2hunter2\\\"}\"}"}
+    );
+}
+
+test "redact: a key with spaces in it counts on the line-break path" {
+    try expectRedacted("{\"API Key\":\n\"[REDACTED]\"}", "{\"API Key\":\n\"hunter2hunter2\"}");
+    try expectRedacted(
+        \\{"o":"{\"my secret key\":\n\"[REDACTED]\"}"}
+    ,
+        \\{"o":"{\"my secret key\":\n\"hunter2hunter2\"}"}
+    );
+}
+
+test "redact: a value of escapes is measured by what it decodes to" {
+    // `C:\tmp\` is 7 bytes once decoded; the base rules keep it too.
+    const short = comptime serialized(1, "{\"password\":\"C:\\\\tmp\\\\\"}");
+    try expectRedacted(short, short);
+    const short2 = comptime serialized(2, "{\"password\":\"C:\\\\tmp\\\\\"}");
+    try expectRedacted(short2, short2);
+    // One byte longer decodes to 8 and is masked.
+    try expectRedacted(
+        comptime serialized(1, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(1, "{\"password\":\"C:\\\\tmp\\\\x\"}"),
+    );
+}
+
+test "redact: a number or literal before the comma opens a pair only as a whole JSON value" {
+    const prose = [_][]const u8{
+        "Pick option 2, \"password\":\n\"the field you need\"",
+        "v2,\n\"password\":\n\"must be at least 8 chars\"",
+    };
+    for (prose) |p| try expectRedacted(p, p);
+    try expectRedacted("{\"n\": 2,\n\"password\":\n\"[REDACTED]\"}", "{\"n\": 2,\n\"password\":\n\"hunter2hunter2\"}");
+    try expectRedacted("{\"a\":[1,2],\n\"password\":\n\"[REDACTED]\"}", "{\"a\":[1,2],\n\"password\":\n\"hunter2hunter2\"}");
+    try expectRedacted("{\"a\":[1,-2.5e3],\n\"password\":\n\"[REDACTED]\"}", "{\"a\":[1,-2.5e3],\n\"password\":\n\"hunter2hunter2\"}");
+    // JS, Python and YAML-flow literals with a quoted secret key are masked too.
+    try expectRedacted(
+        "{user: \"bob\", \"password\":\n\"[REDACTED]\"}",
+        "{user: \"bob\", \"password\":\n\"hunter2hunter2\"}",
+    );
+}
+
 /// The output of the base rules alone, with none of the JSON-field rules.
 fn redactBaseOnly(arena: std.mem.Allocator, s: []const u8) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1604,6 +1815,69 @@ const redact_rows = [_]RedactRow{
         .base = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"abcdefgh1234\"}",
         .want = "{\"to\\u006ben" ++ "a" ** 260 ++ "\":\"[REDACTED]\"}",
     },
+    // Guards no other row kills: an opener, an unclosed value, a shallower
+    // line break, a gap of the wrong width, an escape run, a quote depth.
+    .{
+        .in =
+        \\log: \\\"password\\\":\\\"hunter2hunter2\\\" seen
+        ,
+        .base =
+        \\log: \\\"password\\\":\\\"hunter2hunter2\\\" seen
+        ,
+    },
+    .{
+        .in =
+        \\see "password":"hunter two words to the end
+        ,
+        .base =
+        \\see "password":"hunter two words to the end
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"{\"token\":\n\"abcdefgh\nijk\"}"}
+        ,
+        .base =
+        \\{"o":"{\"token\":\n\"abcdefgh\nijk\"}"}
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"{\"token\":\\n\"abcdefgh1234\"}"}
+        ,
+        .base =
+        \\{"o":"{\"token\":\\n\"abcdefgh1234\"}"}
+        ,
+    },
+    .{
+        .in =
+        \\{"to\\u006ben":"abcdefgh1234"}
+        ,
+        .base =
+        \\{"to\\u006ben":"abcdefgh1234"}
+        ,
+    },
+    .{
+        .in =
+        \\{\\\"to\\\u006ben\\\":\\\"abcdefgh1234\\\"}
+        ,
+        .base =
+        \\{\\\"to\\\u006ben\\\":\\\"abcdefgh1234\\\"}
+        ,
+    },
+    .{
+        .in =
+        \\{"o":"x",\"token\":\n\"abcdefgh1234\"}
+        ,
+        .base =
+        \\{"o":"x",\"token\":\n\"abcdefgh1234\"}
+        ,
+    },
+    // A spaced key on one line with a closed value is not taken without context.
+    .{
+        .in = "he said \"my password is\":\"abcdefgh1234\" and left",
+        .base = "he said \"my password is\":\"abcdefgh1234\" and left",
+    },
     // Depth 4 is past the cap.
     .{ .in = deepPair(15, "hunter2hunter2"), .base = deepPair(15, "hunter2hunter2") },
     // The depths differ: the value opens with a bare quote.
@@ -1693,6 +1967,11 @@ test "redact: hostile runs finish in linear time" {
         "\\\\\\\"" ** (n / 4),
         "," ++ "\n" ** n ++ "\"password\":\n\"abcdefgh1234\"}",
         "," ++ "\\n" ** (n / 2) ++ "\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",
+        // Long backslash runs before a quote: counted once per pair.
+        "\"" ++ "\\" ** n ++ "\",\n\"password\":\n\"abcdefgh1234\"}",
+        "{\"d\":\"" ++ "\\" ** n ++ "\",\\\"password\\\":\\n\\\"abcdefgh1234\\\"}",
+        ("{\"d\":\"" ++ "\\" ** 100 ++ "\",\n\"password\":\n\"abcdefgh1234\"}") ** (n / 120),
+        "\\" ** n ++ "\"" ** 3,
         "\"password\":\n\"abcdefgh\"" ** (n / 20),
         "\\\"password\\\":\\n\\\"" ** (n / 16),
         "{\"password\":\n\"abcdefgh1234" ++ "\\\"" ** (n / 2),
