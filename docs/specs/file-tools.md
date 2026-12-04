@@ -384,7 +384,13 @@ directory order (not sorted).
   because a `grep: ` line starts a record. It is only ever a diagnostic, never
   read as a match.
 - grep's stderr is kept to 64 KiB. Past that, a final `memory exhausted` line
-  can be cut off, and the reply then lacks the out-of-memory hint.
+  can be cut off, and the reply then lacks the out-of-memory hint. (The 500-byte
+  cut of the shown diagnostics does not do this: the memory failure is judged
+  on the whole text, and named again in the reply when the cut removed it.)
+- On grep 3.4 and before, a `Binary file X matches` notice for a file whose name
+  contains a newline, where the continuation line starts with the workspace root
+  and `/`, can be read as the start of the next record. This needs a crafted
+  file name.
 - The containment check and the open are separate steps, as for `read_file`: a
   directory swapped for a symbolic link between them by a concurrent process
   could be followed. `bash` is not jailed, so these tools add no boundary a shell
@@ -399,7 +405,9 @@ directory order (not sorted).
   found before it, instead of reading that line.
 - A filename containing a newline is shown with `\n` in its place by both
   tools, so it is not told apart from a name that holds a backslash and `n`. The
-  search root named in a `No matches ... in PATH` line is shown as given.
+  search root named in a `No matches ... in PATH` line is shown as the resolved,
+  workspace-relative path (`path="./src"` prints `in src`), so a newline in it
+  is not escaped.
 - `glob` skips a directory it cannot open or read, when its pattern could reach
   it, and says how many in a final line, `[... 1 directory could not be read;
   the list may be incomplete ...]` (`[... N directories could not be read; the

@@ -1369,6 +1369,9 @@ pub const GrepArgs = struct {
 pub const GrepShape = struct {
     matches: []u8,
     diagnostics: []u8,
+    /// One of the diagnostics, judged before `diagnostics` was cut to
+    /// `grep_diag_cap`, says an allocation failed.
+    memory_failure: bool = false,
 
     pub fn deinit(self: GrepShape, gpa: std.mem.Allocator) void {
         gpa.free(self.matches);
@@ -1479,10 +1482,11 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, errors: []const u8, ro
     } else if (capped and matches.items.len > 0) {
         matches.appendSlice(gpa, "[... grep's output reached its size limit, so more matching lines may not be shown; narrow with path, include or a more specific pattern ...]") catch return error.OutOfMemory;
     }
+    const memory_failure = isMemoryFailure(diag.items); // on the whole text, before the cut
     const diag_text = std.mem.trim(u8, utf8Prefix(diag.items, grep_diag_cap), " \n");
     const diag_owned = gpa.dupe(u8, diag_text) catch return error.OutOfMemory;
     errdefer gpa.free(diag_owned);
-    return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned };
+    return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned, .memory_failure = memory_failure };
 }
 
 /// `line` appended to `out` with `root/` removed and a bare `root` (followed by
@@ -1649,6 +1653,14 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
     const incomplete = ran.timed_out or capped or ran.exit_code > 128;
     const shape = try shapeGrep(gpa, ran.output, ran.errors, root, capped, incomplete);
     defer shape.deinit(gpa);
+    // The shown diagnostics are cut; when the memory failure fell past the cut,
+    // name it again so the reply still says it.
+    const restated = shape.memory_failure and !isMemoryFailure(shape.diagnostics);
+    const diagnostics: []const u8 = if (restated)
+        std.fmt.allocPrint(gpa, "{s}\ngrep: memory exhausted", .{shape.diagnostics}) catch return error.OutOfMemory
+    else
+        shape.diagnostics;
+    defer if (restated) gpa.free(diagnostics);
     if (ran.timed_out) {
         if (shape.matches.len == 0) {
             if (limit % 1000 == 0)
@@ -1660,8 +1672,8 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
         errdefer text.deinit(gpa);
         text.print(gpa, "{s}{s}", .{ shape.matches, sep }) catch return error.OutOfMemory;
         // What grep reported goes first, so the timeout note stays last.
-        if (shape.diagnostics.len > 0)
-            text.print(gpa, "[... grep reported errors: {s} ...]\n", .{shape.diagnostics}) catch return error.OutOfMemory;
+        if (diagnostics.len > 0)
+            text.print(gpa, "[... grep reported errors: {s} ...]\n", .{diagnostics}) catch return error.OutOfMemory;
         if (limit % 1000 == 0)
             text.print(gpa, "[... grep timed out after {d} s; the matches above are the ones found so far and the list may be incomplete; narrow \"path\" or \"include\" ...]", .{limit / 1000}) catch return error.OutOfMemory
         else
@@ -1672,17 +1684,17 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
         if (shape.matches.len == 0) {
             // Output that hit the cap and left no record to show is not "no match".
             if (capped) return rejectText(gpa, "grep's output reached its size limit before a complete match could be read; narrow \"path\" or \"include\", or use a more specific pattern.", .{});
-            return .{ .text = try noMatchText(gpa, pattern, shown, shape.diagnostics) };
+            return .{ .text = try noMatchText(gpa, pattern, shown, diagnostics) };
         }
-        if (shape.diagnostics.len > 0)
-            return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
+        if (diagnostics.len > 0)
+            return .{ .text = try errorsNote(gpa, shape.matches, diagnostics, ran.exit_code) };
         return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
     }
-    if (shape.matches.len > 0) return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
-    if (shape.diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
-    if (isMemoryFailure(shape.diagnostics))
-        return rejectText(gpa, "grep failed: {s} (grep ran out of memory; use a simpler pattern or narrow \"path\" or \"include\")", .{shape.diagnostics});
-    return rejectText(gpa, "grep failed: {s}", .{shape.diagnostics});
+    if (shape.matches.len > 0) return .{ .text = try errorsNote(gpa, shape.matches, diagnostics, ran.exit_code) };
+    if (diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
+    if (shape.memory_failure)
+        return rejectText(gpa, "grep failed: {s} (grep ran out of memory; use a simpler pattern or narrow \"path\" or \"include\")", .{diagnostics});
+    return rejectText(gpa, "grep failed: {s}", .{diagnostics});
 }
 
 /// Does one of grep's diagnostics (one per line, newlines in names already
@@ -3474,11 +3486,15 @@ test "grep: the spawn path passes grep_memory_cap_bytes" {
 }
 
 fn limitMemoryNeverRaises() bool {
-    var cur: c.rlimit = .{ .cur = 50 * 1024 * 1024, .max = 60 * 1024 * 1024 };
+    // The hard limit is unlimited, so an unconditional setrlimit(1 GiB, 1 GiB)
+    // (the first version of limitMemory) would succeed and raise the soft
+    // limit; with a hard limit of 60 MiB it would fail with EPERM and the test
+    // would pass without proving anything.
+    var cur: c.rlimit = .{ .cur = 50 * 1024 * 1024, .max = std.math.maxInt(c.rlim_t) };
     if (c.setrlimit(.AS, &cur) != 0) return false;
-    limitMemory(1024 * 1024 * 1024); // a cap above the limit already in force
+    limitMemory(1024 * 1024 * 1024); // a cap above the soft limit already in force
     if (c.getrlimit(.AS, &cur) != 0) return false;
-    if (cur.cur != 50 * 1024 * 1024 or cur.max != 60 * 1024 * 1024) return false;
+    if (cur.cur != 50 * 1024 * 1024 or cur.max != 1024 * 1024 * 1024) return false;
     limitMemory(40 * 1024 * 1024); // a lower cap lowers both
     if (c.getrlimit(.AS, &cur) != 0) return false;
     return cur.cur == 40 * 1024 * 1024 and cur.max == 40 * 1024 * 1024;
@@ -3702,4 +3718,41 @@ test "grep: the fixed argv carries every flag the output parser relies on" {
     try buildGrepArgv(testing.allocator, &strings2, &argv2, true, null, "p", "/ws");
     try testing.expectEqualStrings("-rnIEHi", std.mem.span(argv2.items[1].?));
     try testing.expectEqual(want.len, argv2.items.len);
+}
+
+test "grep: the out-of-memory hint survives the 500-byte diagnostic cut" {
+    var errs: std.ArrayList(u8) = .empty;
+    defer errs.deinit(testing.allocator);
+    for (0..15) |i| try errs.print(testing.allocator, "grep: /ws/locked{d}: Permission denied\n", .{i});
+    try errs.appendSlice(testing.allocator, "grep: memory exhausted\n");
+    try testing.expect(errs.items.len > grep_diag_cap);
+    const dead: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = errs.items };
+    const out = try grepReply(testing.allocator, dead, "x+", ".", "/ws", 30_000);
+    switch (out) {
+        .rejected => |msg| {
+            defer testing.allocator.free(msg);
+            try testing.expect(std.mem.indexOf(u8, msg, "memory exhausted") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "grep ran out of memory; use a simpler pattern") != null);
+        },
+        .text => |text| {
+            testing.allocator.free(text);
+            return error.TestUnexpectedResult;
+        },
+    }
+    // With matches, the closing note still names the failure.
+    const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt\x001:hit\n"), .errors = errs.items };
+    try expectTextContains(try grepReply(testing.allocator, partial, "hit", ".", "/ws", 30_000), "memory exhausted");
+}
+
+fn expectTextContains(out: TextOutcome, needle: []const u8) !void {
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expect(std.mem.indexOf(u8, text, needle) != null);
+        },
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
 }
