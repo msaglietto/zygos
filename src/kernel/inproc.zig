@@ -34,7 +34,6 @@ pub const Handler = fn (
     request_json: []const u8,
 ) error{ Failed, OutOfMemory }![]const u8;
 
-/// Outcome of a blocking call. Both payloads are gpa-owned by the caller.
 /// Posting a frame fails with OutOfMemory, or InvalidFrame when the protocol
 /// refuses what was built (nested past the limit, invalid JSON in a payload).
 pub const FrameError = error{ OutOfMemory, InvalidFrame };
@@ -42,6 +41,7 @@ pub const FrameError = error{ OutOfMemory, InvalidFrame };
 /// Wire name of an InvalidFrame outcome in a call result.
 const invalid_frame_code = "invalid_frame";
 
+/// Outcome of a blocking call. Both payloads are gpa-owned by the caller.
 pub const CallResult = union(enum) {
     ok: []u8,
     /// ErrorBody code from the bus (function_not_found, timeout, …).

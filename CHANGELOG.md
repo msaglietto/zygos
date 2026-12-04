@@ -10,12 +10,11 @@ The agent that next changes operator-visible behavior adds the new heading in th
 
 ### Fixed
 
-- A provider stream (Anthropic or OpenAI-compatible) that carries a malformed message event no longer ends in a reply with a hole in it. Before, the event was logged and skipped and the turn got a "successful" reply missing text or tool input. Now the call fails like a cut-off stream: it is asked again if nothing had been streamed yet, and fails if output had already gone out. Unknown and ping events are still ignored.
 - A bus call whose request the protocol refuses (for example JSON nested past 128 levels) now answers `invalid_frame`. Before, it was reported as `out_of_memory`.
 - An MCP tool whose input schema is nested more than 120 levels deep is now refused when the server's tool list is read, with a log line naming the tool, and the server is refused like any other bad tool list. Before, schemas of 121 to 128 levels were accepted and then failed later, once zygos had wrapped them in a request.
 - The mission escalation detail for failed verification now reads `verify or check failed N times; last: <reason>`. Before, it said `consecutive`, but check failures count too and only a passing verifier resets the count.
 - A built-in function supplied by an embedder that returns JSON nested too deeply now answers `builtin_failed`. Before, the deep value skipped the depth check on its way back out.
-- Escalation details now say `1 time` instead of `1 times` when `fail_threshold` is 1.
+- Escalation details now say `1 time` instead of `1 times`, and the check-failure detail says `1 failure` instead of `1 failures`, when `fail_threshold` is 1.
 
 ## [8.1.3] - 2026-12-03
 

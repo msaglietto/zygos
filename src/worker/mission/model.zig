@@ -45,8 +45,9 @@ pub const Mission = struct {
     task_index: usize = 0,
     fail_count: usize = 0,
     /// Step-budget exhaustions on the current task (executor retries);
-    /// separate from fail_count so verify's "consecutive failures"
-    /// escalation semantics stay untouched. Reset when a task completes.
+    /// separate from fail_count (verify or check failures; only a passing
+    /// verifier resets it) so that escalation semantics stay untouched.
+    /// Reset when a task completes.
     exec_fail_count: usize = 0,
     gate_denials: usize = 0,
     role_turns_used: usize = 0,

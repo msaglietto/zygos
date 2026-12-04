@@ -1118,8 +1118,12 @@ test "a builtin result nested past the limit is builtin_failed, never forwarded 
     defer p.deinit();
     try testing.expectEqualStrings("builtin_failed", p.value.invocationresult.err.?.code);
 
-    // A result at the limit still goes through.
-    levels = nesting.max_nesting - 8;
+    // A result at the limit still goes through; one level deeper is refused.
+    // Pin the headroom itself: the kept result, wrapped about 4 levels deep,
+    // must still fit under max_nesting.
+    const limit = nesting.max_nesting - nesting.wrap_headroom;
+    try testing.expect(limit + 4 <= nesting.max_nesting);
+    levels = limit;
     try h.frame(widOf(2),
         \\{"type":"invokefunction","invocation_id":"11111111-2222-3333-4444-555555555556",
         \\ "function_id":"zygos::deep","data":{}}
@@ -1128,6 +1132,16 @@ test "a builtin result nested past the limit is builtin_failed, never forwarded 
     var ok = try h.fake.parseAt(1);
     defer ok.deinit();
     try testing.expect(ok.value.invocationresult.result != null);
+
+    levels = limit + 1;
+    try h.frame(widOf(2),
+        \\{"type":"invokefunction","invocation_id":"11111111-2222-3333-4444-555555555557",
+        \\ "function_id":"zygos::deep","data":{}}
+    , 0);
+    try testing.expectEqual(@as(usize, 3), h.fake.sent.items.len);
+    var over = try h.fake.parseAt(2);
+    defer over.deinit();
+    try testing.expectEqualStrings("builtin_failed", over.value.invocationresult.err.?.code);
 }
 
 test "builtin ctx reaches the call and persists across invocations" {

@@ -1220,8 +1220,8 @@ fn stepCheck(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfi
         m.stop = .escalated;
         m.detail = try std.fmt.allocPrint(
             arena,
-            "check {s} failed; {d} failures counted with verify failures; last: {s}",
-            .{ step.id, m.fail_count, run.verdict },
+            "check {s} failed; {d} {s} counted with verify failures; last: {s}",
+            .{ step.id, m.fail_count, if (m.fail_count == 1) "failure" else "failures", run.verdict },
         );
         m.state = try Fsm.apply(m.state, .escalate);
         return;
@@ -4504,6 +4504,24 @@ test "a check that always fails ends the mission failed (escalated), never done,
     try expectSeq(&.{ "executor", "executor", "executor" }, try traceField(arena, tr.trace, "role_start", "role"));
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"done\"") == null);
     try testing.expect(std.mem.indexOf(u8, tr.trace, "\"to\":\"gating\"") == null);
+}
+
+test "a check failure at fail_threshold 1 says '1 failure', not '1 failures'" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tr = try runTraced(h, try checkSteps(arena, "exit 2", ",\"fail_threshold\":1"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "check check failed; 1 failure counted with verify failures; last: failed (exit 2)") != null);
+    try testing.expect(std.mem.indexOf(u8, tr.res.ok, "1 failures") == null);
 }
 
 test "a check is not a role turn: it runs after the last budgeted turn" {

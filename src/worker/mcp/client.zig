@@ -546,6 +546,9 @@ test "listTools leaves headroom: a schema one level past max_nesting - wrap_head
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const limit = nesting.max_nesting - nesting.wrap_headroom;
+    // Pin the headroom itself: a schema kept at `limit`, wrapped about 4
+    // levels deep, must still fit under max_nesting.
+    try testing.expect(limit + 4 <= nesting.max_nesting);
     for ([_]usize{ limit, limit + 1 }) |levels| {
         const deep = try nesting.testNested(arena, levels);
         const reply = try std.fmt.allocPrint(
