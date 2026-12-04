@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.6] - 2026-12-04
+
+### Fixed
+
+- `grep` that hits its time limit after printing some matches now returns those matches, followed by `[... grep timed out after N s; the matches above are the ones found so far and the list may be incomplete; narrow "path" or "include" ...]`. Before, the matches were thrown away and the reply was only the timeout error, which is still the reply when grep had found nothing yet.
+- On Linux the `grep` child's address space is capped at 1 GiB, so a runaway allocation fails inside the child. A grep that dies with `memory exhausted` and no match now answers `grep failed: grep: memory exhausted (grep ran out of memory; use a simpler pattern or narrow "path" or "include")`, and with matches it keeps them and adds the usual error note. macOS does not enforce the limit reliably, so nothing is capped there beyond the time limit and the 1 MiB output read.
+- A file name that contains a newline is now shown as one path, with the newline written `\n`, by `grep` and `glob`. Before, it printed as two lines, so the second half looked like a separate path. `grep` now runs with `--null` to tell a path from the text after it.
+
 ## [8.1.5] - 2026-12-03
 
 ### Fixed
