@@ -1194,7 +1194,7 @@ mutate "command_risk: rm of the workspace root is destructive" "$CR" \
   "s#    if \\(w\\.depth == 0\\) return true;\n##"
 
 mutate "command_risk: rm of a bare glob in the root is destructive" "$CR" \
-  "s#return w\\.depth == 1 and w\\.last_glob;#return false;#"
+  "s#return w\\.glob_run > 0 and w\\.depth == w\\.glob_run;#return false;#"
 
 mutate "command_risk: /dev/null is a fine redirect target" "$CR" \
   "s#    if \\(isStdDevice\\(path\\)\\) return false;\n##"
@@ -1212,7 +1212,7 @@ mutate "command_risk: cp judges its destination" "$CR" \
   "s#if \\(!every\\) return destBad\\(st, is_rsync, ops\\.items\\[ops\\.items\\.len - 1\\]\\);#if (!every) return false;#"
 
 mutate "command_risk: cp -t names the destination" "$CR" \
-  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\);\n##"
+  "s#        if \\(targetDir\\(args\\)\\) \\|dir\\| return writeBad\\(st, dir\\) or cpGitSource\\(cmd, a, args\\);\n##"
 
 mutate "command_risk: dd is irreversible" "$CR" \
   "s#always_destructive = \\[_\\]\\[\\]const u8\\{ \x22dd\x22, #always_destructive = [_][]const u8{ #"
@@ -1386,7 +1386,7 @@ mutate "command_risk: ionice is a wrapper" "$CR" \
   "s#, \x22ionice\x22 \\};#};#"
 
 mutate "command_risk: git -c alias is a shell command" "$CR" \
-  "s#            if \\(k < args\\.len and std\\.mem\\.indexOfScalar\\(u8, args\\[k\\], \x27!\x27\\) != null\\) return true;\n##"
+  "s#            if \\(k < args\\.len and gitConfigRuns\\(args\\[k\\], false\\)\\) return true;\n##"
 
 mutate "command_risk: git -calias attached is a shell command" "$CR" \
   "s#\\} else if \\(std\\.mem\\.startsWith\\(u8, a, \x22-c\x22\\) and#} else if (false and std.mem.startsWith(u8, a, \x22-c\x22) and#"
