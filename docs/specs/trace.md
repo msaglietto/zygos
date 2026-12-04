@@ -158,11 +158,16 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   at the same depth or the end of the input. A trailing `…[<n> bytes total]`
   suffix (at most 20 digits) counts as the end of the input, and so does a
   stub of backslashes before it (the clip cut inside `\n` or the next key's
-  `\"`). A key may hold spaces (`"API Key"`, or `\u0020`) on these checked
-  paths only. In a serialized payload (depth 1 and up) the 8-byte minimum
-  counts a value by what its escapes decode to (`C:\\tmp\\` is 7, `\u00e9`
-  is 2 bytes, a surrogate pair 4), so the value that the older rule keeps
-  stays kept. A base-rule match that starts inside the value and runs past
+  `\"`). On these checked paths only (the pair crosses a line break, sits
+  at depth 1 or deeper, or is cut off), a key is read whole up to its
+  closing quote at the same depth, so it may hold spaces (`"API Key"`, or
+  `\u0020`), `/`, `@`, `:` and any other byte except a raw line break or
+  another quote, and the secret-name check sees the decoded name
+  (`"db/password"`). A closed pair on one line at depth 0 keeps the narrower
+  key. On the same checked paths, at any depth, the 8-byte minimum counts a
+  value by what its escapes decode to (`C:\\tmp\\` is 7, `\u00e9` is 2
+  bytes, a surrogate pair 4), so the value that the older rule keeps stays
+  kept; a closed pair on one line at depth 0 counts raw bytes. A base-rule match that starts inside the value and runs past
   it is masked together with the value.
   Known limits, accepted: a quoted YAML key under another key, with its
   value on the next line (the key follows a `:`, so it has no opener); a pair at the very start of

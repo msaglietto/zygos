@@ -778,10 +778,10 @@ fn pairCloses(s: []const u8, from: usize, d: usize) bool {
 }
 
 /// The length of the value bytes `v` at depth `d` once each escape sequence
-/// the innermost string writes counts as one byte: `\\` is one, `\"` is one,
-/// `\n` is one and `\uXXXX` is one. Depth 0 is counted as written.
+/// the innermost string writes is decoded: `\\`, `\"` and `\n` are one byte,
+/// and `\uXXXX` is the UTF-8 length of its character (1 to 3 bytes; a
+/// surrogate pair, high then low, is one 4-byte character).
 fn decodedLen(v: []const u8, d: usize) usize {
-    if (d == 0) return v.len;
     const u = pow2(d); // backslashes that write one backslash
     var n: usize = 0;
     var k: usize = 0;
@@ -808,7 +808,7 @@ fn decodedLen(v: []const u8, d: usize) usize {
                 const was_u = v[k] == 'u';
                 k += 1;
                 if (was_u) {
-                    n += unicodeEscapeLen(v, &k, r);
+                    n += unicodeEscapeLen(v, &k, u);
                 } else {
                     n += 1;
                 }
@@ -830,8 +830,9 @@ fn hex4(v: []const u8, at: usize) ?u32 {
 }
 
 /// The UTF-8 length of the `\uXXXX` whose `u` was just read (`k` is past it),
-/// and moves `k` past the digits. A surrogate pair, written with `run`
-/// backslashes before the second `u` like the first, is one 4-byte character.
+/// and moves `k` past the digits. A surrogate pair, whose second `u` follows
+/// `run` backslashes (one backslash character written at this depth), is one
+/// 4-byte character.
 fn unicodeEscapeLen(v: []const u8, k: *usize, run: usize) usize {
     const code = hex4(v, k.*) orelse return 1;
     k.* += 4;
@@ -926,6 +927,7 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     var secret = false;
     // A key with a space in it counts only where the JSON around it is checked.
     var spaced = false;
+    var loose = false;
     var k = i + token;
     while (true) {
         if (k >= s.len) return null;
@@ -942,14 +944,22 @@ fn jsonField(s: []const u8, i: usize) ?Span {
             // than this depth writes, and the `\uXXXX` itself.
             var run: usize = 0;
             while (run <= 8 and k + run < s.len and s[k + run] == '\\') run += 1;
-            if (run == 0 or run > token or !std.math.isPowerOfTwo(run)) return null;
-            ch = escapedIdent(s, k + run - 1) orelse blk: {
-                // ` ` is a space, as a literal one is.
-                if (k + run + 5 > s.len or s[k + run] != 'u' or !std.mem.eql(u8, s[k + run + 1 ..][0..4], "0020")) return null;
-                spaced = true;
-                break :blk ' ';
-            };
-            width = run + 5;
+            const escaped: ?u8 = if (run == 0 or run > token or !std.math.isPowerOfTwo(run))
+                null
+            else
+                escapedIdent(s, k + run - 1) orelse if (k + run + 5 <= s.len and s[k + run] == 'u' and std.mem.eql(u8, s[k + run + 1 ..][0..4], "0020")) ' ' else null;
+            if (escaped) |e| {
+                // The escape spells a space (u0020) or an identifier byte.
+                if (e == ' ') spaced = true;
+                ch = e;
+                width = run + 5;
+            } else {
+                // Any other byte of the key (`/`, `@`, a lone backslash...)
+                // counts only where the JSON around the pair is checked. A
+                // raw line break ends a key.
+                if (ch == '\n' or ch == '\r') return null;
+                loose = true;
+            }
         }
         if (n == name_buf.len) {
             secret = secret or isSecretName(name_buf[0..n]);
@@ -974,9 +984,12 @@ fn jsonField(s: []const u8, i: usize) ?Span {
     const all_digits = for (s[start..end]) |c| {
         if (!std.ascii.isDigit(c)) break false;
     } else true;
-    if (decodedLen(s[start..end], d) < 8 or all_digits) return null;
     const checked = crossed or d > 0 or !value.closed;
-    if (spaced and !checked) return null;
+    // The 8-byte minimum counts what the escapes decode to on the checked
+    // paths; a closed pair on one line at depth 0 counts raw bytes.
+    const len = if (checked) decodedLen(s[start..end], d) else end - start;
+    if (len < 8 or all_digits) return null;
+    if ((spaced or loose) and !checked) return null;
     if (checked) {
         if (!pairOpens(s, i, d)) return null;
         if (value.closed and !pairCloses(s, value.next, d)) return null;
@@ -1782,6 +1795,57 @@ test "redact: a \\u escape counts as the bytes of the character it writes" {
     // Seven bytes stay seven.
     const short = comptime serialized(2, "{\"password\":\"s\\u00e9sam!\"}");
     try expectRedacted(short, short);
+}
+
+test "redact: a key with any byte in it counts on the checked paths" {
+    const masked = [_][2][]const u8{
+        .{ "{\"db/password\":\n\"sample-value1\"}", "{\"db/password\":\n\"[REDACTED]\"}" },
+        .{ "{\"aws.secret_access_key\":\n\"abcdefgh12\"}", "{\"aws.secret_access_key\":\n\"[REDACTED]\"}" },
+        .{ "{\"a@b+c:token\":\n\"abcdefgh12\"}", "{\"a@b+c:token\":\n\"[REDACTED]\"}" },
+        .{
+            comptime serialized(1, "{\"db/password\":\n\"sample-value1\"}"),
+            comptime serialized(1, "{\"db/password\":\n\"[REDACTED]\"}"),
+        },
+        .{
+            comptime serialized(2, "{\"x\":1,\"db/pass\\u0077ord\":\n\"sample-value1\"}"),
+            comptime serialized(2, "{\"x\":1,\"db/pass\\u0077ord\":\n\"[REDACTED]\"}"),
+        },
+    };
+    for (masked) |c| try expectRedacted(c[1], c[0]);
+    const kept = [_][]const u8{
+        "{\"db/host\":\n\"sample-value1\"}",
+        comptime serialized(1, "{\"db/host\":\n\"sample-value1\"}"),
+        // A raw line break or a bare quote ends the key scan.
+        "{\"db/pass\nword\":\n\"sample-value1\"}",
+        comptime serialized(1, "{\"db/pass\"word\":\n\"sample-value1\"}"),
+    };
+    for (kept) |p| try expectRedacted(p, p);
+}
+
+test "redact: on the checked paths a depth-0 value is measured by what its escapes decode to" {
+    // 7 bytes decoded, spelled with an escape: kept. 8 decoded: masked.
+    const short = "{\"password\":\n\"s\\u00e9sam!\"}";
+    try expectRedacted(short, short);
+    try expectRedacted("{\"password\":\n\"[REDACTED]\"}", "{\"password\":\n\"s\\u00e9same!\"}");
+    // Written out, the same two values.
+    const raw_short = "{\"password\":\n\"sésam!\"}";
+    try expectRedacted(raw_short, raw_short);
+    try expectRedacted("{\"password\":\n\"[REDACTED]\"}", "{\"password\":\n\"sésame!\"}");
+    // On one line at depth 0 the count stays raw, as the older rule has it.
+    try expectRedacted("{\"password\":\"[REDACTED]\"}", "{\"password\":\"s\\u00e9sam!\"}");
+}
+
+test "redact: a surrogate pair after a literal backslash is one 4-byte character" {
+    // `a\😀` is 6 bytes: kept at depth 1 (crossed) and depth 2.
+    const two = comptime serialized(2, "{\"password\":\"a\\\\\\ud83d\\ude00\"}");
+    try expectRedacted(two, two);
+    const one = comptime serialized(1, "{\n  \"password\":\n  \"a\\\\\\ud83d\\ude00\"\n}");
+    try expectRedacted(one, one);
+    // Two more bytes and it is masked.
+    try expectRedacted(
+        comptime serialized(2, "{\"password\":\"[REDACTED]\"}"),
+        comptime serialized(2, "{\"password\":\"abc\\\\\\ud83d\\ude00\"}"),
+    );
 }
 
 test "redact: a key with an escaped space counts like one with a space" {
