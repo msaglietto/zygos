@@ -1173,6 +1173,18 @@ fn pathLess(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+/// `text` appended to `out` with each newline written as the two characters
+/// `\n`, so a file name that holds one stays on its own line.
+fn appendNameEscaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) OpsError!void {
+    var rest = text;
+    while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+        out.appendSlice(gpa, rest[0..nl]) catch return error.OutOfMemory;
+        out.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
+        rest = rest[nl + 1 ..];
+    }
+    out.appendSlice(gpa, rest) catch return error.OutOfMemory;
+}
+
 /// The reply text for a sorted list of workspace-relative paths: up to
 /// `glob_entry_cap` lines, a count of the rest, or a plain "no match" line.
 /// `shown` names the search root in the empty message.
@@ -1183,7 +1195,7 @@ pub fn shapeGlob(gpa: std.mem.Allocator, paths: []const []const u8, pattern: []c
         out.print(gpa, "No files match \"{s}\" under {s}", .{ pattern, shown }) catch return error.OutOfMemory;
     }
     for (paths[0..@min(paths.len, glob_entry_cap)]) |p| {
-        out.appendSlice(gpa, p) catch return error.OutOfMemory;
+        try appendNameEscaped(gpa, &out, p);
         out.append(gpa, '\n') catch return error.OutOfMemory;
     }
     if (paths.len > glob_entry_cap) {
@@ -1275,12 +1287,56 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, root: []const u8, capp
     var shown: usize = 0;
     var omitted: usize = 0;
     var full = false;
+    // grep runs with `--null`: a match line is `PATH\0LINE:TEXT`, so a path
+    // that holds a newline (it spans several output lines, the last one with
+    // the NUL) can be told from a path and a text line. The newline is shown
+    // as `\n`, as in `glob`. Output with no NUL has no match line.
+    const nul_mode = std.mem.indexOfScalar(u8, raw, 0) != null;
+    var name: std.ArrayList(u8) = .empty; // the pieces of such a path so far
+    defer name.deinit(gpa);
+    var in_name = false;
+    var rec: std.ArrayList(u8) = .empty; // the joined `PATH:LINE:TEXT`
+    defer rec.deinit(gpa);
+    var after_diag = false;
     var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line| {
+    while (lines.next()) |raw_line| {
+        var line = raw_line;
+        if (nul_mode) {
+            if (std.mem.indexOfScalar(u8, raw_line, 0)) |z| {
+                rec.clearRetainingCapacity();
+                if (in_name) {
+                    rec.appendSlice(gpa, name.items) catch return error.OutOfMemory;
+                    rec.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
+                    name.clearRetainingCapacity();
+                    in_name = false;
+                }
+                rec.appendSlice(gpa, raw_line[0..z]) catch return error.OutOfMemory;
+                rec.append(gpa, ':') catch return error.OutOfMemory;
+                rec.appendSlice(gpa, raw_line[z + 1 ..]) catch return error.OutOfMemory;
+                line = rec.items;
+                after_diag = false;
+            } else if (in_name) {
+                name.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
+                name.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
+                continue;
+            } else if (after_diag and !std.mem.startsWith(u8, raw_line, "grep: ")) {
+                // The rest of a diagnostic that names a path with a newline.
+                if (raw_line.len == 0) continue;
+                diag.appendSlice(gpa, "\\n") catch return error.OutOfMemory;
+                diag.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
+                continue;
+            } else if (std.mem.startsWith(u8, raw_line, root_slash)) {
+                name.clearRetainingCapacity();
+                name.appendSlice(gpa, raw_line) catch return error.OutOfMemory;
+                in_name = true;
+                continue;
+            }
+        }
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "grep: ")) {
             if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
             try appendWithoutRoot(gpa, &diag, line, root, root_slash);
+            after_diag = true;
             continue;
         }
         const rel = if (std.mem.startsWith(u8, line, root_slash)) line[root_slash.len..] else line;
@@ -1359,7 +1415,7 @@ fn grepBinary() ?[*:0]const u8 {
 }
 
 /// Search file contents with the system grep, no shell. The argv is fixed:
-/// `grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
+/// `grep -rnIEH [-i] --null -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
 /// (docs/specs/file-tools.md). `path` is held to the same containment as
 /// `read_file`; the reply's paths are workspace-relative.
 pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!TextOutcome {
@@ -1398,7 +1454,7 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer argv.deinit(gpa);
     // `-D skip`: a FIFO, socket or device met while walking is not opened (BSD
     // grep's default would read it and block); GNU and BSD grep both take it.
-    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "-D", "skip" };
+    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "--null", "-D", "skip" };
     for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
     if (include) |i| {
         const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
@@ -3174,4 +3230,41 @@ test "runCapture: the address-space cap reaches the child (Linux) and is a no-op
     }
     // grep gets a cap.
     try testing.expect(grep_memory_cap_bytes >= 256 * 1024 * 1024);
+}
+
+test "grep: a filename with a newline prints as one path, the newline written \\n" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "d/a\nb.txt", "needle one\n");
+    try writeFile(testing.allocator, ws, "d/plain.txt", "needle two\nneedle three\n");
+    try writeFile(testing.allocator, ws, "e\n\nf/x.txt", "needle four\n");
+
+    const got = try grepText(ws, .{ .pattern = "needle" });
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "d/a\\nb.txt:1:needle one\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "d/plain.txt:1:needle two\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "d/plain.txt:2:needle three\n") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "e\\n\\nf/x.txt:1:needle four\n") != null);
+    // Every line is one match: four lines, none a stray path fragment.
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, got, "\n"));
+    // The include glob and a file as the search root work the same way.
+    try expectGrepText(ws, .{ .pattern = "needle", .path = "d/a\nb.txt" }, "d/a\\nb.txt:1:needle one\n");
+}
+
+test "shapeGrep: a path broken across lines is joined, and a diagnostic naming one stays one line" {
+    const raw = "/ws/a\nb.txt\x001:hit\n/ws/c.txt\x002:hit\ngrep: /ws/x\ny: Permission denied\n";
+    const shape = try shapeGrep(testing.allocator, raw, "/ws", false);
+    defer shape.deinit(testing.allocator);
+    try testing.expectEqualStrings("a\\nb.txt:1:hit\nc.txt:2:hit\n", shape.matches);
+    try testing.expectEqualStrings("grep: x\\ny: Permission denied", shape.diagnostics);
+}
+
+test "glob: a filename with a newline lists as one path, the newline written \\n" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "d/a\nb.txt", "x\n");
+    try writeFile(testing.allocator, ws, "d/c.txt", "x\n");
+    try expectGlobText(ws, "**/*.txt", "", "d/a\\nb.txt\nd/c.txt\n");
 }

@@ -233,6 +233,9 @@ not a JSON string, or an `ignore_case` that is not a boolean, is refused with
 `"NAME" must be a string.` (`... must be a boolean.`), not treated as omitted,
 so a malformed call never widens a search. `null` counts as omitted.
 
+The reply is one path per line, so a name that holds a newline is written with
+`\n` in its place (`d/a\nb.txt`).
+
 Reply caps: at most `glob_entry_cap` (300) paths, under the mission trim's
 400-line limit so the count note below is never cut off. When there are more the
 reply ends `[... N more not shown; narrow the pattern or path ...]`.
@@ -251,12 +254,21 @@ The system grep is spawned directly, with no shell and no expansion. Its path is
 (looked for /usr/bin/grep and /bin/grep).`. The argv is fixed:
 
 ```
-grep -rnIEH [-i] -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH
+grep -rnIEH [-i] --null -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH
 ```
 
 `--exclude-dir` skips a `.git` directory and `--exclude` the `.git` file of a
 linked worktree; the bracket form makes both skips case-insensitive, like
 glob's, on GNU and BSD grep (both match these as globs).
+
+`--null` (GNU and BSD grep both take it) ends each match line's file name with a
+NUL byte instead of `:`, so a file name that holds a newline, which grep prints
+across several lines, can be told from a path followed by a text line: the
+reply joins the pieces up to the NUL and writes each newline in the name as the
+two characters `\n` (the same escape `glob` uses). A literal backslash and `n`
+in a name is not distinguished from it. A `grep:` diagnostic naming such a file
+is joined the same way. grep's output on stdout and stderr is one stream, so the
+tool tells diagnostics by their `grep: ` prefix, as before.
 
 `-D skip` (GNU and BSD grep both take it) keeps grep from opening a FIFO, socket
 or device met in the tree: BSD grep's default `-D read` would block on a FIFO
@@ -348,8 +360,9 @@ directory order (not sorted).
   `O_CLOEXEC`.
 - The grep child's memory is capped only on Linux (`RLIMIT_AS`, 1 GiB). On
   macOS it is bounded by the time limit and the 1 MiB output read alone.
-- A filename containing a newline is shown split across lines by both tools,
-  since the reply is one path per line.
+- A filename containing a newline is shown with `\n` in its place by both
+  tools, so it is not told apart from a name that holds a backslash and `n`. The
+  search root named in a `No matches ... in PATH` line is shown as given.
 - `glob` skips a directory it cannot open or read, when its pattern could reach
   it, and says how many in a final line, `[... 1 directory could not be read;
   the list may be incomplete ...]` (`[... N directories could not be read; the
