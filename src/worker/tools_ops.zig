@@ -662,7 +662,7 @@ fn runCapture(
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
 ) OpsError!Captured {
-    const res = try runCaptureReport(gpa, exe, argv, cwd, timeout_ms);
+    const res = try runCaptureReport(gpa, exe, argv, cwd, timeout_ms, 0);
     if (res.timed_out) {
         gpa.free(res.output);
         return error.ExecFailed;
@@ -672,13 +672,15 @@ fn runCapture(
 
 /// `runCapture`, except that a passed deadline is a result, not an error: it
 /// returns with `timed_out` set and the output read so far. `ExecFailed` is a
-/// pipe, fork, poll or read failure.
+/// pipe, fork, poll or read failure. A `memory_cap` other than 0 limits the
+/// child's address space to that many bytes (Linux only; see `limitMemory`).
 fn runCaptureReport(
     gpa: std.mem.Allocator,
     exe: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
     cwd: ?[*:0]const u8,
     timeout_ms: u32,
+    memory_cap: u64,
 ) OpsError!Captured {
     const envp = try scrubbedEnv(gpa);
     defer gpa.free(envp);
@@ -725,6 +727,7 @@ fn runCaptureReport(
         if (!fork_guard.moveFd(fds[1], 1)) _exit(127);
         if (!fork_guard.moveFd(fds[1], 2)) _exit(127);
         if (cwd) |dir| if (chdir(dir) != 0) _exit(127);
+        limitMemory(memory_cap);
         _ = execve(exe, argv, @ptrCast(envp.ptr));
         _exit(127);
     }
@@ -792,6 +795,18 @@ fn runCaptureReport(
     };
 }
 
+/// In the forked child, before exec: cap its address space (`RLIMIT_AS`) at
+/// `bytes`, soft and hard, so a runaway allocation fails in the child (grep
+/// prints `memory exhausted`) and not in the host. Only Linux enforces it.
+/// macOS does not honour `RLIMIT_AS` reliably, so there this does nothing, as
+/// when `bytes` is 0. Best effort: a failed `setrlimit` is ignored. Async-signal-safe.
+fn limitMemory(bytes: u64) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (bytes == 0) return;
+    const lim: c.rlimit = .{ .cur = @intCast(bytes), .max = @intCast(bytes) };
+    _ = c.setrlimit(.AS, &lim);
+}
+
 /// The result of a run whose deadline passed: what was read so far. Owned.
 fn timedOutCapture(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) OpsError!Captured {
     return .{
@@ -838,6 +853,8 @@ const glob_visit_cap: usize = 200_000;
 const glob_depth_cap: usize = 64;
 /// Longest a `grep` runs (the workspace shell limit applies when it is shorter).
 pub const grep_timeout_ms: u32 = 30_000;
+/// Address space the `grep` child may use, where the OS enforces it (Linux).
+pub const grep_memory_cap_bytes: u64 = 1024 * 1024 * 1024;
 /// Bytes of one `grep` line kept, lines kept, and bytes kept in all.
 pub const grep_line_cap: usize = 500;
 pub const grep_line_limit: usize = 200;
@@ -1414,7 +1431,7 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     defer gpa.free(root_z);
 
     const limit = @min(ws.shell_timeout_ms, grep_timeout_ms);
-    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit) catch |err| switch (err) {
+    const ran = runCaptureReport(gpa, exe, @ptrCast(argv.items.ptr), root_z, limit, grep_memory_cap_bytes) catch |err| switch (err) {
         error.ExecFailed => return rejectText(gpa, "grep could not run (its process or output pipe failed).", .{}),
         else => return err,
     };
@@ -1448,7 +1465,16 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
     }
     if (shape.matches.len > 0) return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
     if (shape.diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
+    if (isMemoryFailure(shape.diagnostics))
+        return rejectText(gpa, "grep failed: {s} (grep ran out of memory; use a simpler pattern or narrow \"path\" or \"include\")", .{shape.diagnostics});
     return rejectText(gpa, "grep failed: {s}", .{shape.diagnostics});
+}
+
+/// Does grep's own error text say an allocation failed (its memory cap, or the
+/// machine's limit)?
+fn isMemoryFailure(diagnostics: []const u8) bool {
+    return std.mem.indexOf(u8, diagnostics, "memory exhausted") != null or
+        std.mem.indexOf(u8, diagnostics, "Cannot allocate memory") != null;
 }
 
 // ===========================================================================
@@ -2759,7 +2785,7 @@ test "grep: a deadline that has passed is a timeout, and only then" {
     // runCapture itself: a slow command is killed at the deadline and says so.
     const slow = [_:null]?[*:0]const u8{ "sleep", "5" };
     const started = clock.monotonicMs();
-    const late = try runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200);
+    const late = try runCaptureReport(testing.allocator, "/bin/sleep", &slow, null, 200, 0);
     defer testing.allocator.free(late.output);
     try testing.expect(late.timed_out);
     try testing.expectEqualStrings("", late.output);
@@ -2769,7 +2795,7 @@ test "grep: a deadline that has passed is a timeout, and only then" {
 
     // A command that cannot be started is a failure that is not a timeout.
     const none = [_:null]?[*:0]const u8{"nothing"};
-    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000);
+    const done = try runCaptureReport(testing.allocator, "/nonexistent/exe", &none, null, 5000, 0);
     defer testing.allocator.free(done.output);
     try testing.expect(!done.timed_out);
     try testing.expectEqual(@as(i32, 127), done.exit_code);
@@ -3071,7 +3097,7 @@ test "grep: a result past the line limit says how many lines were left out" {
 test "runCapture: a deadline keeps what the child printed before it" {
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo before; sleep 5" };
     const started = clock.monotonicMs();
-    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 300);
+    const got = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 300, 0);
     defer testing.allocator.free(got.output);
     try testing.expect(got.timed_out);
     try testing.expectEqualStrings("before\n", got.output);
@@ -3107,4 +3133,45 @@ test "grep: a timeout keeps the matches found so far and says the list may be in
     // A timeout that found nothing is still the timeout error (a diagnostic is not a match).
     const none: Captured = .{ .exit_code = -1, .output = @constCast("grep: /ws/x: Permission denied\n"), .timed_out = true };
     try expectRejectedText(try grepReply(testing.allocator, none, "hit", ".", root, 30_000), "grep timed out after 30 s");
+}
+
+test "grep: a child that ran out of memory is a clean tool error and keeps the matches it read" {
+    const root = "/ws";
+    // GNU grep prints "memory exhausted" and exits 2 when an allocation fails.
+    const dead: Captured = .{ .exit_code = 2, .output = @constCast("grep: memory exhausted\n") };
+    try expectRejectedText(try grepReply(testing.allocator, dead, "x+", ".", root, 30_000), "grep failed: grep: memory exhausted (grep ran out of memory");
+    // Killed by the kernel (SIGKILL) with no message: still an error, not a crash.
+    const killed: Captured = .{ .exit_code = 137, .output = @constCast("") };
+    try expectRejectedText(try grepReply(testing.allocator, killed, "x+", ".", root, 30_000), "grep failed: exit status 137.");
+    // Matches read before it died are kept, with the failure in the closing note.
+    const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt:1:hit\ngrep: memory exhausted\n") };
+    const out = try grepReply(testing.allocator, partial, "hit", ".", root, 30_000);
+    switch (out) {
+        .text => |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings("a.txt:1:hit\n[... grep reported errors: grep: memory exhausted ...]", text);
+        },
+        .rejected => |msg| {
+            testing.allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "runCapture: the address-space cap reaches the child (Linux) and is a no-op elsewhere" {
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "ulimit -v" };
+    const capped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 5000, 256 * 1024 * 1024);
+    defer testing.allocator.free(capped.output);
+    try testing.expectEqual(@as(i32, 0), capped.exit_code);
+    const uncapped = try runCaptureReport(testing.allocator, "/bin/sh", &argv, null, 5000, 0);
+    defer testing.allocator.free(uncapped.output);
+    try testing.expectEqual(@as(i32, 0), uncapped.exit_code);
+    if (builtin.os.tag == .linux) {
+        try testing.expectEqualStrings("262144\n", capped.output); // KiB
+        try testing.expect(!std.mem.eql(u8, "262144\n", uncapped.output));
+    } else {
+        try testing.expectEqualStrings(uncapped.output, capped.output);
+    }
+    // grep gets a cap.
+    try testing.expect(grep_memory_cap_bytes >= 256 * 1024 * 1024);
 }

@@ -300,6 +300,16 @@ ones found so far and the list may be incomplete; narrow "path" or "include"
 or read failure is
 `grep could not run (its process or output pipe failed).`
 Child output is read up to `tools_ops.output_cap` (1 MiB) and the rest drained.
+On Linux the child's address space is capped before exec with `RLIMIT_AS`, soft
+and hard, at `grep_memory_cap_bytes` (1 GiB), so a runaway allocation fails in
+the child (`grep: memory exhausted`, exit 2) and not in the host. Where the OS
+does not enforce `RLIMIT_AS` (macOS) the cap is skipped and nothing else
+bounds the child's memory. `bash` is not capped. A failure with grep's
+`memory exhausted` (or `Cannot allocate memory`) and no match reads `grep
+failed: grep: memory exhausted (grep ran out of memory; use a simpler pattern
+or narrow "path" or "include")`; with matches it is the matches and the usual
+`[... grep reported errors: ... ...]` note. A child the kernel killed with no
+message is `grep failed: exit status N.`
 
 Exit status:
 
@@ -336,8 +346,8 @@ directory order (not sorted).
 - A socket given as `path` is refused as not a regular file or directory on
   Linux (`ENXIO`) and macOS (`EOPNOTSUPP`) alike; every probe open sets
   `O_CLOEXEC`.
-- The grep child's memory is not capped beyond its time limit and the 1 MiB
-  output read (follow-up).
+- The grep child's memory is capped only on Linux (`RLIMIT_AS`, 1 GiB). On
+  macOS it is bounded by the time limit and the 1 MiB output read alone.
 - A filename containing a newline is shown split across lines by both tools,
   since the reply is one path per line.
 - `glob` skips a directory it cannot open or read, when its pattern could reach
