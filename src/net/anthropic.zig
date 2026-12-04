@@ -430,6 +430,73 @@ test "processSse pokes the stream guard on every read so idle detection sees act
 
 fn noopFire(_: *anyopaque) void {}
 
+// Guard: real Anthropic streams carry server-tool blocks and citations. They
+// must never fail the stream or leak into the client tool calls.
+test "processSse: server_tool_use, web_search_tool_result and citations_delta are not a broken stream" {
+    const fixture =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_g1\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":5}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me search. \"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{}}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"zig 0.16\\\"}\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Zig\",\"url\":\"https://ziglang.org\",\"encrypted_content\":\"abc\"}]}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found it.\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://ziglang.org\",\"title\":\"Zig\",\"cited_text\":\"Zig\"}}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\"stop_reason\":\"end_turn\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Let me search. ") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Found it.") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"type\":\"tool_use\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "zig 0.16") == null);
+}
+
+// Guard: SSE framing frames (retry:, id:, a data-less ping, an empty data:)
+// are not events of the reply.
+test "processSse: retry, id, ping and empty data frames between events are ignored" {
+    const fixture =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":3}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n" ++
+        "retry: 3000\n\n" ++ "id: 7\n\n" ++ "event: ping\n\n" ++ "data:\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" ++
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi there", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
+}
+
 test "processSse pumps a text fixture into deltas and the terminal message" {
     var reader: std.Io.Reader = .fixed(fixture_text_stream);
 

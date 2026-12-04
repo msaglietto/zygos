@@ -633,6 +633,30 @@ test "processSse pokes the stream guard on every read so idle detection sees act
 
 fn noopFire(_: *anyopaque) void {}
 
+// Guard: SSE framing frames (retry:, id:, a data-less ping, an empty data:,
+// comments) are not chunks of the reply and must not fail the stream.
+test "processSse: retry, id, ping, empty data and comment frames are ignored" {
+    const fixture =
+        "retry: 3000\n\n" ++
+        "id: evt-1\n\n" ++
+        "event: ping\n\n" ++
+        "data: {\"id\":\"cc-g2\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n" ++
+        "data:\n\n" ++
+        ": OPENROUTER PROCESSING\n\n" ++
+        "id: evt-2\n\n" ++
+        "data: {\"id\":\"cc-g2\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "event: ping\n\n" ++
+        "data: \n\n" ++
+        "data: [DONE]\n\n";
+    var reader: std.Io.Reader = .fixed(fixture);
+    const out = try processSse(testing.allocator, &reader, null, null);
+    defer testing.allocator.free(out);
+    var p = try json.parseFromSlice(json.Value, testing.allocator, out, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("end_turn", p.value.object.get("stop_reason").?.string);
+    try testing.expectEqualStrings("Hi there", p.value.object.get("content").?.array.items[0].object.get("text").?.string);
+}
+
 test "processSse surfaces API error bodies" {
     const fixture =
         "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}\n\n";
