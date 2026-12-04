@@ -6,6 +6,16 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.4] - 2026-12-03
+
+### Fixed
+
+- A bus call whose request the protocol refuses (for example JSON nested past 128 levels) now answers `invalid_frame`. Before, it was reported as `out_of_memory`.
+- An MCP tool whose input schema is nested more than 120 levels deep is now refused when the server's tool list is read, with a log line naming the tool, and the server is refused like any other bad tool list. Before, wrapping could push an accepted schema of 121 to 128 levels past the frame limit, so it could fail later, once zygos had wrapped it in a request.
+- The mission escalation detail for failed verification now reads `verify or check failed N times; last: <reason>`. Before, it said `consecutive`, but check failures count too and only a passing verifier resets the count.
+- A built-in function supplied by an embedder whose result is nested more than 120 levels deep now answers `builtin_failed`. Before, the deep value skipped the depth check on its way back out, and a result past 256 levels aborted the process.
+- Escalation details now say `1 time` instead of `1 times`, and the check-failure detail says `1 failure` instead of `1 failures`, when `fail_threshold` is 1.
+
 ## [8.1.3] - 2026-12-03
 
 ### Fixed

@@ -34,6 +34,13 @@ pub const Handler = fn (
     request_json: []const u8,
 ) error{ Failed, OutOfMemory }![]const u8;
 
+/// Posting a frame fails with OutOfMemory, or InvalidFrame when the protocol
+/// refuses what was built (nested past the limit, invalid JSON in a payload).
+pub const FrameError = error{ OutOfMemory, InvalidFrame };
+
+/// Wire name of an InvalidFrame outcome in a call result.
+const invalid_frame_code = "invalid_frame";
+
 /// Outcome of a blocking call. Both payloads are gpa-owned by the caller.
 pub const CallResult = union(enum) {
     ok: []u8,
@@ -245,7 +252,7 @@ pub const Worker = struct {
         id: []const u8,
         ctx: ?*anyopaque,
         f: *const Handler,
-    ) error{OutOfMemory}!void {
+    ) FrameError!void {
         {
             self.handlers_mutex.lock();
             defer self.handlers_mutex.unlock();
@@ -285,10 +292,22 @@ pub const Worker = struct {
             _ = self.pending.remove(uuid_bytes);
         }
 
-        try self.postFrameFmt(
+        self.postFrameFmt(
             "{{\"type\":\"invokefunction\",\"invocation_id\":\"{s}\",\"function_id\":{f},\"data\":{s}}}",
             .{ uuid_text, std.json.fmt(function_id, .{}), payload_json },
-        );
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Fail closed with a result, not a new error: every caller already
+            // treats an .err outcome as a failed call.
+            error.InvalidFrame => {
+                // A value return skips the errdefer above: drop the slot here.
+                self.pending_mutex.lock();
+                _ = self.pending.remove(uuid_bytes);
+                self.pending_mutex.unlock();
+                const code = try self.gpa.dupe(u8, invalid_frame_code);
+                return .{ .err = code };
+            },
+        };
 
         slot.event.wait();
         return slot.outcome orelse error.Shutdown;
@@ -299,7 +318,7 @@ pub const Worker = struct {
         self: *Worker,
         function_id: []const u8,
         payload_json: []const u8,
-    ) error{OutOfMemory}!void {
+    ) FrameError!void {
         try self.postFrameFmt(
             "{{\"type\":\"invokefunction\",\"function_id\":{f},\"data\":{s}}}",
             .{ std.json.fmt(function_id, .{}), payload_json },
@@ -471,7 +490,7 @@ pub const Worker = struct {
 
     /// Build a frame as JSON text, parse it through protocol.zig (the same
     /// bytes a WS worker would send), and post it as a command.
-    fn postFrameFmt(self: *Worker, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+    fn postFrameFmt(self: *Worker, comptime fmt: []const u8, args: anytype) FrameError!void {
         const text = try std.fmt.allocPrint(self.gpa, fmt, args);
         defer self.gpa.free(text);
         const parsed = protocol.parseMessage(self.gpa, text) catch |err| {
@@ -479,7 +498,10 @@ pub const Worker = struct {
             // is evidence, not a fatality — and log.err would fail tests
             // that exercise the recovery path.
             log.warn("{s}: built an invalid frame ({t}): {s}", .{ self.name, err, text });
-            return error.OutOfMemory;
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidFrame, // refused (e.g. nested past the limit), not an allocation failure
+            };
         };
         self.actor.post(.{ .frame = .{ .from = self.id, .parsed = parsed, .now_ms = nowMs() } });
     }
@@ -624,6 +646,38 @@ test "a handler result the protocol rejects errors the caller instead of hanging
     defer result.deinit(testing.allocator);
     try testing.expect(result == .err);
     try testing.expectEqualStrings("invalid_result", result.err);
+}
+
+test "a request nested past the limit is answered invalid_frame, not out_of_memory" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+
+    const a = try Worker.spawn(testing.allocator, &h.actor, &h.registry, "worker-a");
+    defer a.stop();
+    const b = try Worker.spawn(testing.allocator, &h.actor, &h.registry, "worker-b");
+    defer b.stop();
+    try a.registerFunction("math::add", null, &sumHandler);
+
+    const depth = 300;
+    const deep = try testing.allocator.alloc(u8, depth * 2);
+    defer testing.allocator.free(deep);
+    @memset(deep[0..depth], '[');
+    @memset(deep[depth..], ']');
+
+    const result = try b.call("math::add", deep);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result == .err);
+    try testing.expectEqualStrings("invalid_frame", result.err);
+    // The refusal leaves no pending slot behind.
+    {
+        b.pending_mutex.lock();
+        defer b.pending_mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), b.pending.count());
+    }
+    // And a valid call still works.
+    const ok = try b.call("math::add", "{\"a\":1,\"b\":2}");
+    defer ok.deinit(testing.allocator);
+    try testing.expect(ok == .ok);
 }
 
 fn duplicateKeyHandler(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) error{ Failed, OutOfMemory }![]const u8 {
