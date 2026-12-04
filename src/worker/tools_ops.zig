@@ -880,9 +880,11 @@ fn runCaptureReport(
     else
         128 + (status & 0x7f); // signaled
 
+    const output = out.toOwnedSlice(gpa) catch return error.OutOfMemory;
+    errdefer gpa.free(output);
     return .{
         .exit_code = exit_code,
-        .output = out.toOwnedSlice(gpa) catch return error.OutOfMemory,
+        .output = output,
         .errors = errs.toOwnedSlice(gpa) catch return error.OutOfMemory,
     };
 }
@@ -1420,23 +1422,42 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, errors: []const u8, ro
     }
     // stdout is strict `--null` framing: every record is `PATH\0LINE:TEXT\n`
     // and PATH may hold newlines. A trailing record with no NUL, or (when the
-    // run was cut short) no closing newline, is unfinished and never shown.
+    // run was cut short) no closing newline, is unfinished and never shown,
+    // unless its text is already longer than a shown line: that is cut, as any
+    // long line is, so a minified file past the size cap is not lost. A real
+    // record starts with the raw root and `/`; a line that does not (an old
+    // GNU grep prints `Binary file X matches` with no NUL) is a note.
     var rel_line: std.ArrayList(u8) = .empty;
     defer rel_line.deinit(gpa);
+    var stripped_note: std.ArrayList(u8) = .empty;
+    defer stripped_note.deinit(gpa);
     var pos: usize = 0;
     while (pos < raw.len) {
+        if (!std.mem.startsWith(u8, raw[pos..], root_slash)) {
+            const nl_note = std.mem.indexOfScalarPos(u8, raw, pos, '\n');
+            if (nl_note == null and incomplete) break; // maybe half of the root
+            const note_end = nl_note orelse raw.len;
+            const note = raw[pos..note_end];
+            pos = note_end + 1;
+            if (note.len == 0) continue;
+            stripped_note.clearRetainingCapacity();
+            try appendWithoutRoot(gpa, &stripped_note, note, root, root_slash);
+            if (diag.items.len > 0) diag.append(gpa, '\n') catch return error.OutOfMemory;
+            try appendNameEscaped(gpa, &diag, stripped_note.items);
+            continue;
+        }
         const z = std.mem.indexOfScalarPos(u8, raw, pos, 0) orelse break;
         const nl = std.mem.indexOfScalarPos(u8, raw, z + 1, '\n');
-        if (nl == null and incomplete) break;
         const end = nl orelse raw.len;
         const path = raw[pos..z];
         const text = raw[z + 1 .. end];
         pos = end + 1;
-        const rel_path = if (std.mem.startsWith(u8, path, root_slash)) path[root_slash.len..] else path;
+        const rel_path = path[root_slash.len..];
         rel_line.clearRetainingCapacity();
         try appendNameEscaped(gpa, &rel_line, rel_path);
         rel_line.append(gpa, ':') catch return error.OutOfMemory;
         rel_line.appendSlice(gpa, text) catch return error.OutOfMemory;
+        if (nl == null and incomplete and rel_line.items.len <= grep_line_cap) break;
         const rel = rel_line.items;
         const kept = utf8Prefix(rel, grep_line_cap);
         const cut_note = " [... line cut ...]";
@@ -1512,6 +1533,52 @@ fn grepBinary() ?[*:0]const u8 {
     return null;
 }
 
+/// The fixed grep argv (see `grep`), null-terminated. Strings it allocates go
+/// into `strings`, which the caller frees after the run.
+fn buildGrepArgv(
+    gpa: std.mem.Allocator,
+    strings: *std.ArrayList([:0]u8),
+    argv: *std.ArrayList(?[*:0]const u8),
+    ignore_case: bool,
+    include: ?[]const u8,
+    pattern: []const u8,
+    path: []const u8,
+) OpsError!void {
+    // `-D skip`: a FIFO, socket or device met while walking is not opened (BSD
+    // grep's default would read it and block); GNU and BSD grep both take it.
+    // `--null` frames the records and `--line-buffered` makes grep flush each
+    // line, so a timeout loses little.
+    const fixed_head = [_][:0]const u8{ "grep", if (ignore_case) "-rnIEHi" else "-rnIEH", "--null", "--line-buffered", "-D", "skip" };
+    for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
+    if (include) |i| {
+        const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
+        strings.append(gpa, flag) catch {
+            gpa.free(flag);
+            return error.OutOfMemory;
+        };
+        argv.append(gpa, flag.ptr) catch return error.OutOfMemory;
+    }
+    // Bracket globs make the skip case-insensitive; `--exclude` covers the
+    // `.git` file of a linked worktree.
+    argv.append(gpa, "--exclude-dir=.[gG][iI][tT]") catch return error.OutOfMemory;
+    argv.append(gpa, "--exclude=.[gG][iI][tT]") catch return error.OutOfMemory;
+    argv.append(gpa, "-e") catch return error.OutOfMemory;
+    const pattern_z = gpa.dupeZ(u8, pattern) catch return error.OutOfMemory;
+    strings.append(gpa, pattern_z) catch {
+        gpa.free(pattern_z);
+        return error.OutOfMemory;
+    };
+    argv.append(gpa, pattern_z.ptr) catch return error.OutOfMemory;
+    argv.append(gpa, "--") catch return error.OutOfMemory;
+    const path_z = gpa.dupeZ(u8, path) catch return error.OutOfMemory;
+    strings.append(gpa, path_z) catch {
+        gpa.free(path_z);
+        return error.OutOfMemory;
+    };
+    argv.append(gpa, path_z.ptr) catch return error.OutOfMemory;
+    argv.append(gpa, null) catch return error.OutOfMemory;
+}
+
 /// Search file contents with the system grep, no shell. The argv is fixed:
 /// `grep -rnIEH [-i] --null --line-buffered -D skip [--include=GLOB] --exclude-dir=.[gG][iI][tT] --exclude=.[gG][iI][tT] -e PATTERN -- REAL_PATH`
 /// (docs/specs/file-tools.md). `path` is held to the same containment as
@@ -1550,37 +1617,7 @@ pub fn grep(gpa: std.mem.Allocator, ws: Workspace, args: GrepArgs) OpsError!Text
     }
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     defer argv.deinit(gpa);
-    // `-D skip`: a FIFO, socket or device met while walking is not opened (BSD
-    // grep's default would read it and block); GNU and BSD grep both take it.
-    const fixed_head = [_][:0]const u8{ "grep", if (args.ignore_case) "-rnIEHi" else "-rnIEH", "--null", "--line-buffered", "-D", "skip" };
-    for (fixed_head) |s| argv.append(gpa, s.ptr) catch return error.OutOfMemory;
-    if (include) |i| {
-        const flag = std.fmt.allocPrintSentinel(gpa, "--include={s}", .{i}, 0) catch return error.OutOfMemory;
-        strings.append(gpa, flag) catch {
-            gpa.free(flag);
-            return error.OutOfMemory;
-        };
-        argv.append(gpa, flag.ptr) catch return error.OutOfMemory;
-    }
-    // Bracket globs make the skip case-insensitive; `--exclude` covers the
-    // `.git` file of a linked worktree.
-    argv.append(gpa, "--exclude-dir=.[gG][iI][tT]") catch return error.OutOfMemory;
-    argv.append(gpa, "--exclude=.[gG][iI][tT]") catch return error.OutOfMemory;
-    argv.append(gpa, "-e") catch return error.OutOfMemory;
-    const pattern_z = gpa.dupeZ(u8, args.pattern) catch return error.OutOfMemory;
-    strings.append(gpa, pattern_z) catch {
-        gpa.free(pattern_z);
-        return error.OutOfMemory;
-    };
-    argv.append(gpa, pattern_z.ptr) catch return error.OutOfMemory;
-    argv.append(gpa, "--") catch return error.OutOfMemory;
-    const path_z = gpa.dupeZ(u8, target.path) catch return error.OutOfMemory;
-    strings.append(gpa, path_z) catch {
-        gpa.free(path_z);
-        return error.OutOfMemory;
-    };
-    argv.append(gpa, path_z.ptr) catch return error.OutOfMemory;
-    argv.append(gpa, null) catch return error.OutOfMemory;
+    try buildGrepArgv(gpa, &strings, &argv, args.ignore_case, include, args.pattern, target.path);
     const root_z = gpa.dupeZ(u8, ws.root) catch return error.OutOfMemory;
     defer gpa.free(root_z);
 
@@ -1632,8 +1669,11 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
         return .{ .text = text.toOwnedSlice(gpa) catch return error.OutOfMemory };
     }
     if (ran.exit_code == 0 or ran.exit_code == 1) {
-        if (shape.matches.len == 0)
+        if (shape.matches.len == 0) {
+            // Output that hit the cap and left no record to show is not "no match".
+            if (capped) return rejectText(gpa, "grep's output reached its size limit before a complete match could be read; narrow \"path\" or \"include\", or use a more specific pattern.", .{});
             return .{ .text = try noMatchText(gpa, pattern, shown, shape.diagnostics) };
+        }
         if (shape.diagnostics.len > 0)
             return .{ .text = try errorsNote(gpa, shape.matches, shape.diagnostics, ran.exit_code) };
         return .{ .text = gpa.dupe(u8, shape.matches) catch return error.OutOfMemory };
@@ -3511,7 +3551,9 @@ test "glob: a filename with a newline lists as one path, the newline written \\n
     try expectGlobText(ws, "**/*.txt", "", "d/a\\nb.txt\nd/c.txt\n");
 }
 
-/// Make `rel` unreadable (mode 0); the caller restores it with `restoreReadable`.
+/// Make `rel` unreadable (mode 0). Nothing restores it: removing the temp
+/// workspace unlinks the file, which needs the directory's permissions and not
+/// the file's.
 fn makeUnreadable(ws: Workspace, rel: []const u8) !void {
     const abs = try ws.resolve(testing.allocator, rel);
     defer testing.allocator.free(abs);
@@ -3563,4 +3605,101 @@ test "grep: a workspace root that holds a newline still prints workspace-relativ
     defer testing.allocator.free(root);
     const ws = Workspace.init(root);
     try expectGrepText(ws, .{ .pattern = "hit" }, "a.txt:1:hit\n");
+}
+
+test "grep: a single line past the output cap comes back cut, with the size note" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    const body = try testing.allocator.alloc(u8, output_cap + 100);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    @memcpy(body[0.."needle ".len], "needle ");
+    try writeFile(testing.allocator, ws, "big.js", body);
+    const text = try grepText(ws, .{ .pattern = "needle" });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "big.js:1:needle xxx"));
+    try testing.expect(std.mem.indexOf(u8, text, " [... line cut ...]\n") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "[... grep's output reached its size limit, so more matching lines may not be shown; narrow with path, include or a more specific pattern ...]"));
+    try testing.expect(text.len < 1024);
+}
+
+test "shapeGrep: a record cut by the cap keeps its long text, cut, and never a short one" {
+    const long = "/ws/a.js\x001:" ++ "n" ** 600; // NUL seen, no newline: the cap cut it
+    const s = try shapeGrep(testing.allocator, long, "", "/ws", true, true);
+    defer s.deinit(testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, s.matches, "a.js:1:nnn"));
+    try testing.expect(std.mem.indexOf(u8, s.matches, " [... line cut ...]\n") != null);
+    try testing.expect(std.mem.endsWith(u8, s.matches, "size limit, so more matching lines may not be shown; narrow with path, include or a more specific pattern ...]"));
+    // Short, it cannot be shown honestly: dropped.
+    const short = try shapeGrep(testing.allocator, "/ws/a.js\x001:nn", "", "/ws", true, true);
+    defer short.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), short.matches.len);
+}
+
+test "grep: a capped run with no complete record reports the size cap, not 'No matches'" {
+    const frag = try testing.allocator.alloc(u8, output_cap);
+    defer testing.allocator.free(frag);
+    @memset(frag, 'd');
+    @memcpy(frag[0.."/ws/".len], "/ws/");
+    const ran: Captured = .{ .exit_code = 0, .output = frag };
+    try expectRejectedText(try grepReply(testing.allocator, ran, "needle", ".", "/ws", 30_000), "grep's output reached its size limit before a complete match could be read");
+}
+
+test "shapeGrep: an old grep's binary notice is a note, and the next record stays whole" {
+    const raw = "/ws/a.c\x001:hit\nBinary file /ws/lat.c matches\n/ws/z.c\x001:hit\n";
+    const s = try shapeGrep(testing.allocator, raw, "", "/ws", false, false);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqualStrings("a.c:1:hit\nz.c:1:hit\n", s.matches);
+    try testing.expectEqualStrings("Binary file lat.c matches", s.diagnostics);
+    // The notice as the last thing on stdout is kept, not dropped.
+    const last = try shapeGrep(testing.allocator, "/ws/a.c\x001:hit\nBinary file /ws/lat.c matches\n", "grep: /ws/x: Permission denied\n", "/ws", false, false);
+    defer last.deinit(testing.allocator);
+    try testing.expectEqualStrings("a.c:1:hit\n", last.matches);
+    try testing.expectEqualStrings("grep: x: Permission denied\nBinary file lat.c matches", last.diagnostics);
+    // A cut-short run never turns a half-written root into a notice.
+    const cut = try shapeGrep(testing.allocator, "/ws/a.c\x001:hit\n/w", "", "/ws", false, true);
+    defer cut.deinit(testing.allocator);
+    try testing.expectEqualStrings("a.c:1:hit\n", cut.matches);
+    try testing.expectEqualStrings("", cut.diagnostics);
+}
+
+fn captureOnce(gpa: std.mem.Allocator) !void {
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo out; echo err >&2" };
+    const got = try runCaptureReport(gpa, "/bin/sh", &argv, null, .{ .timeout_ms = 10_000, .split_stderr = true });
+    got.deinit(gpa);
+}
+
+test "runCaptureReport: an allocation failure at any point leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, captureOnce, .{});
+}
+
+test "grep: the fixed argv carries every flag the output parser relies on" {
+    var strings: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (strings.items) |s| testing.allocator.free(s);
+        strings.deinit(testing.allocator);
+    }
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    defer argv.deinit(testing.allocator);
+    try buildGrepArgv(testing.allocator, &strings, &argv, false, "*.c", "-v flag", "/ws/src");
+    const want = [_][]const u8{
+        "grep",          "-rnIEH",                      "--null",                  "--line-buffered", "-D",      "skip",
+        "--include=*.c", "--exclude-dir=.[gG][iI][tT]", "--exclude=.[gG][iI][tT]", "-e",              "-v flag", "--",
+        "/ws/src",
+    };
+    try testing.expectEqual(want.len + 1, argv.items.len);
+    for (want, argv.items[0..want.len]) |w, got| try testing.expectEqualStrings(w, std.mem.span(got.?));
+    try testing.expect(argv.items[want.len] == null);
+    // Ignore-case joins the short flags, with no include the glob flag is gone.
+    var strings2: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (strings2.items) |s| testing.allocator.free(s);
+        strings2.deinit(testing.allocator);
+    }
+    var argv2: std.ArrayList(?[*:0]const u8) = .empty;
+    defer argv2.deinit(testing.allocator);
+    try buildGrepArgv(testing.allocator, &strings2, &argv2, true, null, "p", "/ws");
+    try testing.expectEqualStrings("-rnIEHi", std.mem.span(argv2.items[1].?));
+    try testing.expectEqual(want.len, argv2.items.len);
 }

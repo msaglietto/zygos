@@ -268,8 +268,12 @@ newlines) and the rest up to the next `\n`. The raw workspace root and its `/`
 are removed from the whole path first, then each newline left in the name is
 written as the two characters `\n` (the same escape `glob` uses), so a root
 that itself holds a newline is handled too. A literal backslash and `n` in a
-name is not distinguished from the escape. There is no other output format: a
-trailing piece with no NUL is never a match.
+name is not distinguished from the escape. A record always starts with the raw
+root and `/`. A line that does not is a note, not a match, and joins grep's
+diagnostics with the root removed: old GNU grep (3.4 and before: Ubuntu 20.04,
+Debian 10, RHEL 8) prints `Binary file X matches` on stdout with no NUL, shown
+as `Binary file X matches` among the `grep reported` text. A trailing piece with
+no NUL is never a match.
 
 `--line-buffered` (GNU and BSD grep both take it) makes grep flush after each
 line, so a timeout loses little of what it had found. Without it grep
@@ -320,7 +324,14 @@ ones found so far and the list may be incomplete; narrow "path" or "include"
 ...]` instead; when grep also reported errors, their `[... grep reported errors:
 ... ...]` note comes before the timeout note. A record cut by the deadline (no
 NUL yet, or no closing newline) is dropped, never shown as a fragment, and the
-same holds when the output hit its size cap or grep was killed by a signal.
+same holds when the output hit its size cap or grep was killed by a signal. One
+exception: a record that has its NUL and whose line is already longer than
+`grep_line_cap` is shown cut (` [... line cut ...]`), like any long line, so a
+minified file whose single line runs past the 1 MiB cap still returns its match,
+with the size-limit note. A capped run that leaves no record to show is
+`grep's output reached its size limit before a complete match could be read;
+narrow "path" or "include", or use a more specific pattern.`, never "No
+matches".
 Matches grep had not yet flushed when the deadline passed can still be missing,
 even with `--line-buffered`, so "found so far" is not "all it had read". Only a
 deadline that really passed says that; a pipe, fork, poll or read failure is
@@ -369,6 +380,11 @@ directory order (not sorted).
 
 ### Known limits
 
+- A file name that contains `\ngrep: ` splits one stderr diagnostic into two,
+  because a `grep: ` line starts a record. It is only ever a diagnostic, never
+  read as a match.
+- grep's stderr is kept to 64 KiB. Past that, a final `memory exhausted` line
+  can be cut off, and the reply then lacks the out-of-memory hint.
 - The containment check and the open are separate steps, as for `read_file`: a
   directory swapped for a symbolic link between them by a concurrent process
   could be followed. `bash` is not jailed, so these tools add no boundary a shell
