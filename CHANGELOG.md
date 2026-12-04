@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.1.7] - 2026-12-04
+
+### Fixed
+
+- Transcript and AG-UI redaction now hides the value of a secret-named quoted JSON key when a line break sits between the key and the value (`"password":` and then `"hunter2hunter2"` on the next line, as pretty-printed JSON, also with CRLF or `\n` escapes inside a serialized tool reply), and when the key is quoted one to three escape levels deep (`\\\"password\\\":\\\"...\\\"`, a payload serialized up to three times). A pair at the top level or one the parser rejects (a tool output cut by the clip) is covered too: a value cut off at the end of the input is hidden up to the end or up to the `…[N bytes total]` suffix. Before, those pairs reached the transcript and the AG-UI projection in clear. The pair must stand like JSON: after a `{`, or after a `,` that follows a value, and before a `}`, a `,` and the next quote, or the end of the input. YAML (`api_key:` and a value on the next line, a block scalar), prose that mentions `"password":` and a pair at the very start of the input with no `{` or `,` before it are left as they were. Depth 4 and deeper, a `\u000a` line break and single-quoted keys are not covered. A secret-looking name such as `keyboard` inside real JSON is masked, as the older rule already did on one line, and a pair cut in the middle of an object is masked to the end of the input.
+
 ## [8.1.6] - 2026-12-04
 
 ### Fixed
