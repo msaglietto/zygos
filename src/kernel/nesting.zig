@@ -11,6 +11,13 @@ const json = std.json;
 /// that callers add around a forwarded value.
 pub const max_nesting: usize = 128;
 
+/// Levels reserved for what callers wrap around a forwarded value (zygos nests
+/// a tool schema about 4 levels deep inside a request or a provider frame). A
+/// value accepted at the edge of `max_nesting` would pass its own check and then
+/// be refused later as part of the larger frame, so entry points that take a
+/// value to be wrapped later check against `max_nesting - wrap_headroom`.
+pub const wrap_headroom: usize = 8;
+
 /// True when `bytes` opens more than `limit` nested arrays or objects at once.
 /// A lexical scan that skips string contents; it does not validate the JSON.
 pub fn nestsPast(bytes: []const u8, limit: usize) bool {

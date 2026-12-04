@@ -15,6 +15,7 @@ const json = std.json;
 const actor_mod = @import("../../kernel/actor.zig");
 const inproc = @import("../../kernel/inproc.zig");
 const sync = @import("../../kernel/sync.zig");
+const nesting = @import("../../kernel/nesting.zig");
 
 const log = std.log.scoped(.mcp_client);
 
@@ -101,7 +102,17 @@ pub const Client = struct {
             errdefer self.gpa.free(desc_owned);
             const schema_owned = blk: {
                 const s = tv.object.get("inputSchema") orelse break :blk try self.gpa.dupe(u8, "{}");
-                // A schema nested past the writer's limit is a server fault.
+                // A schema nested past the writer's limit is a server fault. So
+                // is one that would pass but for the wrapping zygos adds later
+                // (tool def, request, provider frame): refuse it here, by name,
+                // rather than as an unexplained refusal further down. Same
+                // outcome as any bad tool: the server is refused.
+                if (nesting.valueDepthExceeds(s, nesting.max_nesting - nesting.wrap_headroom)) {
+                    log.warn("tool '{s}': inputSchema nested past {d} levels", .{
+                        name, nesting.max_nesting - nesting.wrap_headroom,
+                    });
+                    return error.Protocol;
+                }
                 break :blk rawJsonGpa(self.gpa, s) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NestingTooDeep => return error.Protocol,
@@ -528,6 +539,36 @@ test "listTools refuses a tool schema nested past the depth limit instead of cra
     defer client.deinit();
     try client.initialize(arena);
     try testing.expectError(error.Protocol, client.listTools(arena));
+}
+
+test "listTools leaves headroom: a schema one level past max_nesting - wrap_headroom is refused, at it is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const limit = nesting.max_nesting - nesting.wrap_headroom;
+    for ([_]usize{ limit, limit + 1 }) |levels| {
+        const deep = try nesting.testNested(arena, levels);
+        const reply = try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[{{\"name\":\"wide\",\"inputSchema\":{s}}}]}}}}",
+            .{deep},
+        );
+        var ft: FakeTransport = .{ .gpa = testing.allocator, .script = &.{ init_reply, reply } };
+        defer ft.deinit();
+        var client = Client.init(testing.allocator, ft.transport());
+        defer client.deinit();
+        try client.initialize(arena);
+        if (levels > limit) {
+            try testing.expectError(error.Protocol, client.listTools(arena));
+        } else {
+            const defs = try client.listTools(arena);
+            defer {
+                for (defs) |*d| @constCast(d).deinit(testing.allocator);
+                testing.allocator.free(defs);
+            }
+            try testing.expectEqual(@as(usize, 1), defs.len);
+        }
+    }
 }
 
 test "callTool concatenates text content and carries isError through" {
