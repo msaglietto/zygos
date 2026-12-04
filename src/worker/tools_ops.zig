@@ -1369,13 +1369,15 @@ pub const GrepArgs = struct {
 pub const GrepShape = struct {
     matches: []u8,
     diagnostics: []u8,
-    /// One of the diagnostics, judged before `diagnostics` was cut to
-    /// `grep_diag_cap`, says an allocation failed.
-    memory_failure: bool = false,
+    /// The diagnostic, as shown (root removed), that says an allocation failed,
+    /// judged on the whole text before `diagnostics` was cut to
+    /// `grep_diag_cap`; empty when none does. Only complete stderr lines count.
+    memory_line: []u8 = &.{},
 
     pub fn deinit(self: GrepShape, gpa: std.mem.Allocator) void {
         gpa.free(self.matches);
         gpa.free(self.diagnostics);
+        gpa.free(self.memory_line);
     }
 };
 
@@ -1423,6 +1425,7 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, errors: []const u8, ro
             have = true;
         }
     }
+    const stderr_len = diag.items.len; // what follows is stdout's notes
     // stdout is strict `--null` framing: every record is `PATH\0LINE:TEXT\n`
     // and PATH may hold newlines. A trailing record with no NUL, or (when the
     // run was cut short) no closing newline, is unfinished and never shown,
@@ -1482,11 +1485,19 @@ pub fn shapeGrep(gpa: std.mem.Allocator, raw: []const u8, errors: []const u8, ro
     } else if (capped and matches.items.len > 0) {
         matches.appendSlice(gpa, "[... grep's output reached its size limit, so more matching lines may not be shown; narrow with path, include or a more specific pattern ...]") catch return error.OutOfMemory;
     }
-    const memory_failure = isMemoryFailure(diag.items); // on the whole text, before the cut
+    // Judged on the whole text, before the cut, and only on complete lines:
+    // grep ends every line, so an unterminated last piece of stderr was cut by
+    // `stderr_cap` and may be the front of a file name.
+    var scan = diag.items[0..stderr_len];
+    if (errors.len > 0 and errors[errors.len - 1] != '\n')
+        scan = scan[0 .. std.mem.lastIndexOfScalar(u8, scan, '\n') orelse 0];
+    const memory_found = findMemoryLine(scan) orelse findMemoryLine(diag.items[stderr_len..]) orelse "";
+    const memory_owned = gpa.dupe(u8, memory_found) catch return error.OutOfMemory;
+    errdefer gpa.free(memory_owned);
     const diag_text = std.mem.trim(u8, utf8Prefix(diag.items, grep_diag_cap), " \n");
     const diag_owned = gpa.dupe(u8, diag_text) catch return error.OutOfMemory;
     errdefer gpa.free(diag_owned);
-    return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned, .memory_failure = memory_failure };
+    return .{ .matches = matches.toOwnedSlice(gpa) catch return error.OutOfMemory, .diagnostics = diag_owned, .memory_line = memory_owned };
 }
 
 /// `line` appended to `out` with `root/` removed and a bare `root` (followed by
@@ -1655,9 +1666,10 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
     defer shape.deinit(gpa);
     // The shown diagnostics are cut; when the memory failure fell past the cut,
     // name it again so the reply still says it.
-    const restated = shape.memory_failure and !isMemoryFailure(shape.diagnostics);
+    const memory_failure = shape.memory_line.len > 0;
+    const restated = memory_failure and !isMemoryFailure(shape.diagnostics);
     const diagnostics: []const u8 = if (restated)
-        std.fmt.allocPrint(gpa, "{s}\ngrep: memory exhausted", .{shape.diagnostics}) catch return error.OutOfMemory
+        std.fmt.allocPrint(gpa, "{s}\n{s}", .{ shape.diagnostics, shape.memory_line }) catch return error.OutOfMemory
     else
         shape.diagnostics;
     defer if (restated) gpa.free(diagnostics);
@@ -1692,7 +1704,7 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
     }
     if (shape.matches.len > 0) return .{ .text = try errorsNote(gpa, shape.matches, diagnostics, ran.exit_code) };
     if (diagnostics.len == 0) return rejectText(gpa, "grep failed: exit status {d}.", .{ran.exit_code});
-    if (shape.memory_failure)
+    if (memory_failure)
         return rejectText(gpa, "grep failed: {s} (grep ran out of memory; use a simpler pattern or narrow \"path\" or \"include\")", .{diagnostics});
     return rejectText(gpa, "grep failed: {s}", .{diagnostics});
 }
@@ -1702,13 +1714,18 @@ fn grepReply(gpa: std.mem.Allocator, ran: Captured, pattern: []const u8, shown: 
 /// Only the message counts, the last `: `-separated part, so a file that is
 /// named like the message does not.
 fn isMemoryFailure(diagnostics: []const u8) bool {
+    return findMemoryLine(diagnostics) != null;
+}
+
+/// The first diagnostic line that `isMemoryFailure` accepts, or null.
+fn findMemoryLine(diagnostics: []const u8) ?[]const u8 {
     const messages = [_][]const u8{ "memory exhausted", "out of memory", "cannot allocate memory" };
     var lines = std.mem.splitScalar(u8, diagnostics, '\n');
     while (lines.next()) |line| {
         const msg = if (std.mem.lastIndexOf(u8, line, ": ")) |i| line[i + 2 ..] else line;
-        for (messages) |m| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, msg, " "), m)) return true;
+        for (messages) |m| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, msg, " "), m)) return line;
     }
-    return false;
+    return null;
 }
 
 // ===========================================================================
@@ -3486,15 +3503,17 @@ test "grep: the spawn path passes grep_memory_cap_bytes" {
 }
 
 fn limitMemoryNeverRaises() bool {
-    // The hard limit is unlimited, so an unconditional setrlimit(1 GiB, 1 GiB)
-    // (the first version of limitMemory) would succeed and raise the soft
-    // limit; with a hard limit of 60 MiB it would fail with EPERM and the test
-    // would pass without proving anything.
-    var cur: c.rlimit = .{ .cur = 50 * 1024 * 1024, .max = std.math.maxInt(c.rlim_t) };
+    // Start from the inherited hard limit, never raising it (that would fail
+    // with EPERM for a non-root user). When it is unlimited or above 1 GiB, as
+    // on CI, an unconditional setrlimit(1 GiB, 1 GiB) (the first version of
+    // limitMemory) would succeed and raise the soft limit, so this fails it.
+    var orig: c.rlimit = undefined;
+    if (c.getrlimit(.AS, &orig) != 0) return false;
+    var cur: c.rlimit = .{ .cur = @min(orig.cur, 50 * 1024 * 1024), .max = orig.max };
     if (c.setrlimit(.AS, &cur) != 0) return false;
     limitMemory(1024 * 1024 * 1024); // a cap above the soft limit already in force
     if (c.getrlimit(.AS, &cur) != 0) return false;
-    if (cur.cur != 50 * 1024 * 1024 or cur.max != 1024 * 1024 * 1024) return false;
+    if (cur.cur != 50 * 1024 * 1024 or cur.max != @min(orig.max, 1024 * 1024 * 1024)) return false;
     limitMemory(40 * 1024 * 1024); // a lower cap lowers both
     if (c.getrlimit(.AS, &cur) != 0) return false;
     return cur.cur == 40 * 1024 * 1024 and cur.max == 40 * 1024 * 1024;
@@ -3502,6 +3521,11 @@ fn limitMemoryNeverRaises() bool {
 
 test "limitMemory: never raises a limit the process already has (Linux)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // The child inherits these limits. With a soft limit under 50 MiB or a hard
+    // limit at or under it, the test has no room to show anything.
+    var inherited: c.rlimit = undefined;
+    if (c.getrlimit(.AS, &inherited) != 0) return error.SkipZigTest;
+    if (inherited.cur < 50 * 1024 * 1024 or inherited.max <= 50 * 1024 * 1024) return error.SkipZigTest;
     try testing.expect(fork_guard.runInChildWithClosed(&.{}, limitMemoryNeverRaises));
 }
 
@@ -3721,27 +3745,62 @@ test "grep: the fixed argv carries every flag the output parser relies on" {
 }
 
 test "grep: the out-of-memory hint survives the 500-byte diagnostic cut" {
-    var errs: std.ArrayList(u8) = .empty;
-    defer errs.deinit(testing.allocator);
-    for (0..15) |i| try errs.print(testing.allocator, "grep: /ws/locked{d}: Permission denied\n", .{i});
-    try errs.appendSlice(testing.allocator, "grep: memory exhausted\n");
-    try testing.expect(errs.items.len > grep_diag_cap);
-    const dead: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = errs.items };
-    const out = try grepReply(testing.allocator, dead, "x+", ".", "/ws", 30_000);
-    switch (out) {
+    // The line grep printed is restated as itself, whichever message it was.
+    for ([_][]const u8{ "grep: memory exhausted\n", "grep: Cannot allocate memory\n" }) |last| {
+        var errs: std.ArrayList(u8) = .empty;
+        defer errs.deinit(testing.allocator);
+        for (0..15) |i| try errs.print(testing.allocator, "grep: /ws/locked{d}: Permission denied\n", .{i});
+        try errs.appendSlice(testing.allocator, last);
+        try testing.expect(errs.items.len > grep_diag_cap);
+        const want = std.mem.trimEnd(u8, last, "\n");
+        // The precondition: the cut diagnostics really do not hold the line.
+        const cut = try shapeGrep(testing.allocator, "", errs.items, "/ws", false, false);
+        defer cut.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, cut.diagnostics, want) == null);
+
+        const dead: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = errs.items };
+        const out = try grepReply(testing.allocator, dead, "x+", ".", "/ws", 30_000);
+        switch (out) {
+            .rejected => |msg| {
+                defer testing.allocator.free(msg);
+                try testing.expect(std.mem.indexOf(u8, msg, want) != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "grep ran out of memory; use a simpler pattern") != null);
+            },
+            .text => |text| {
+                testing.allocator.free(text);
+                return error.TestUnexpectedResult;
+            },
+        }
+        // With matches, the closing note still names the failure.
+        const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt\x001:hit\n"), .errors = errs.items };
+        try expectTextContains(try grepReply(testing.allocator, partial, "hit", ".", "/ws", 30_000), want);
+    }
+}
+
+test "shapeGrep: a stderr line cut by the cap is not read as a memory failure" {
+    // The cap cut `grep: /ws/memory exhausted report.txt: Permission denied`
+    // after "exhausted": the front of a file name, not a message.
+    const cut = "grep: /ws/a: Permission denied\ngrep: /ws/memory exhausted";
+    const s = try shapeGrep(testing.allocator, "", cut, "/ws", false, false);
+    defer s.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), s.memory_line.len);
+    const dead: Captured = .{ .exit_code = 2, .output = @constCast(""), .errors = @constCast(cut) };
+    try expectRejectedText(try grepReply(testing.allocator, dead, "x", ".", "/ws", 30_000), "grep failed: grep: a: Permission denied\ngrep: memory exhausted");
+    const reply = try grepReply(testing.allocator, dead, "x", ".", "/ws", 30_000);
+    switch (reply) {
         .rejected => |msg| {
             defer testing.allocator.free(msg);
-            try testing.expect(std.mem.indexOf(u8, msg, "memory exhausted") != null);
-            try testing.expect(std.mem.indexOf(u8, msg, "grep ran out of memory; use a simpler pattern") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "ran out of memory") == null);
         },
         .text => |text| {
             testing.allocator.free(text);
             return error.TestUnexpectedResult;
         },
     }
-    // With matches, the closing note still names the failure.
-    const partial: Captured = .{ .exit_code = 2, .output = @constCast("/ws/a.txt\x001:hit\n"), .errors = errs.items };
-    try expectTextContains(try grepReply(testing.allocator, partial, "hit", ".", "/ws", 30_000), "memory exhausted");
+    // The same line, whole, is a failure.
+    const whole = try shapeGrep(testing.allocator, "", "grep: /ws/a: Permission denied\ngrep: memory exhausted\n", "/ws", false, false);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqualStrings("grep: memory exhausted", whole.memory_line);
 }
 
 fn expectTextContains(out: TextOutcome, needle: []const u8) !void {
