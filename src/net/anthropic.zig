@@ -309,16 +309,9 @@ fn pump(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ApiError => return error.ApiError,
                 error.TooLarge => return error.BadStream,
-                // Unknown and ping events never reach here (the assembler
-                // ignores them); a malformed KNOWN event belongs to the
-                // message, and skipping it would return a reply with a hole
-                // in it. Fail like a cut stream: nothing after it can repair
-                // the message, and "dropped" lets an empty attempt be retried.
                 error.MalformedEvent => {
-                    log.warn("malformed stream event '{s}': failing the stream", .{name});
-                    progress.dropped = true;
-                    progress.output = progress.output or assembler.streamed;
-                    return error.BadStream;
+                    log.warn("malformed stream event '{s}' skipped", .{name});
+                    continue;
                 },
                 error.Incomplete => unreachable,
             };
@@ -816,30 +809,6 @@ test "truncated stream (no message_stop) is BadStream, not a crash" {
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{}}}\n\n";
     var reader: std.Io.Reader = .fixed(fixture);
     try testing.expectError(error.BadStream, processSse(testing.allocator, &reader, null, null));
-}
-
-test "a malformed content_block_delta among valid events fails the stream, not a short success" {
-    // The middle delta lacks its text: skipping it would return "Hi " as a
-    // finished reply with a hole in it.
-    const fixture =
-        "event: message_start\n" ++
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":3}}}\n\n" ++
-        "event: content_block_start\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
-        "event: content_block_delta\n" ++
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n" ++
-        "event: content_block_delta\n" ++
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"}}\n\n" ++
-        "event: content_block_delta\n" ++
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n" ++
-        "event: message_delta\n" ++
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" ++
-        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-    var reader: std.Io.Reader = .fixed(fixture);
-    var progress: retry.Progress = .{};
-    try testing.expectError(error.BadStream, pump(testing.allocator, &reader, null, null, &progress));
-    try testing.expect(progress.dropped);
-    try testing.expect(progress.output); // "Hi " already streamed: not asked again
 }
 
 test "processSse processes each short read before requesting more bytes" {

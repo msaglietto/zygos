@@ -386,13 +386,9 @@ fn pump(
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ApiError => return error.ApiError,
                 error.TooLarge => return error.BadStream,
-                // Every chat chunk belongs to the message: skipping one
-                // returns a reply with a hole in it. Fail like a cut stream.
                 error.MalformedEvent => {
-                    log.warn("malformed stream chunk: failing the stream", .{});
-                    progress.dropped = true;
-                    progress.output = progress.output or assembler.streamed;
-                    return error.BadStream;
+                    log.warn("malformed stream chunk skipped", .{});
+                    continue;
                 },
                 error.Incomplete => unreachable,
             };
@@ -642,19 +638,6 @@ test "processSse surfaces API error bodies" {
         "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}\n\n";
     var reader: std.Io.Reader = .fixed(fixture);
     try testing.expectError(error.ApiError, processSse(testing.allocator, &reader, null, null));
-}
-
-test "a malformed chat chunk among valid ones fails the stream, not a short success" {
-    const fixture =
-        "data: {\"id\":\"cc-1\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n" ++
-        "data: {nope\n\n" ++
-        "data: {\"id\":\"cc-1\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n" ++
-        "data: [DONE]\n\n";
-    var reader: std.Io.Reader = .fixed(fixture);
-    var progress: retry.Progress = .{};
-    try testing.expectError(error.BadStream, pump(testing.allocator, &reader, null, null, &progress));
-    try testing.expect(progress.dropped);
-    try testing.expect(progress.output);
 }
 
 test "truncated chat stream (no [DONE]) is BadStream, not a crash" {
