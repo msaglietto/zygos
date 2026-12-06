@@ -352,6 +352,34 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(probe_status_tests).step);
 
+    // Opt-in line coverage for the CI PR report (Linux, needs kcov). Separate
+    // test compiles on the LLVM backend, whose DWARF kcov reads; `zig build
+    // test` keeps its own compiles. Counts src/ only. Each binary's report is
+    // kcov-out/coverage-<name>/cobertura.xml. The runs share kcov-out/ (kcov
+    // does not create parent directories), so they go one after the other.
+    const coverage_step = b.step("coverage", "Run the src/ tests under kcov into kcov-out/ (Linux, needs kcov)");
+    const coverage_roots = [_]struct { name: []const u8, module: *std.Build.Module }{
+        .{ .name = "mod", .module = mod },
+        .{ .name = "exe", .module = exe.root_module },
+    };
+    var previous_kcov: ?*std.Build.Step = null;
+    for (coverage_roots) |root| {
+        const cov_tests = b.addTest(.{
+            .name = b.fmt("coverage-{s}", .{root.name}),
+            .root_module = root.module,
+            .use_llvm = true,
+        });
+        const kcov = b.addSystemCommand(&.{
+            "kcov",
+            b.fmt("--include-path={s}", .{b.pathFromRoot("src")}),
+            b.pathFromRoot("kcov-out"),
+        });
+        kcov.addArtifactArg(cov_tests);
+        if (previous_kcov) |step| kcov.step.dependOn(step);
+        previous_kcov = &kcov.step;
+        coverage_step.dependOn(&kcov.step);
+    }
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means
