@@ -106,3 +106,59 @@ jobs:
         run: node test/e2e/ws/admission.mjs
       - name: Real filter integration
         run: ./test/probe/filter/run.sh && ./test/e2e/m8/run.sh
+
+  # PR report: coverage, binary size, diff stats and new TODOs in one PR
+  # comment. Pushes to master save the baseline PRs compare against. The
+  # check job above stays the gate; this job only reports.
+  report:
+    # kcov is in Ubuntu 26.04's apt (universe), not in 24.04's.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write # post the PR comment
+      actions: read # read the baseline artifact
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-global-cache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: xyzzylabs/setup-zig@ab632f9cc6f98d89d3b8f2c2e1577a929d0e70f3 # v1.0.4
+        with:
+          # Matches minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+      - name: Cache fetched build dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.zig-global-cache/p
+          key: zig-packages-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-packages-0.16.0-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install kcov
+        run: sudo apt-get update && sudo apt-get install -y kcov
+      - name: Fetch pinned build dependencies
+        run: zig build --fetch
+      - name: Tests under kcov
+        run: zig build coverage --system zig-pkg --summary all
+      - name: Coverage files
+        if: ${{ !cancelled() }}
+        run: |
+          find kcov-out -maxdepth 2 | sort || true
+          for f in kcov-out/mod/coverage-mod/cobertura.xml kcov-out/exe/coverage-exe/cobertura.xml; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -m1 -o '<coverage [^>]*>' "$f" || true
+            grep -o '<source>[^<]*</source>' "$f" || true
+            grep -o 'filename="[^"]*"' "$f" | head -5 || true
+          done
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: zig build --system zig-pkg
+      - uses: msaglietto/gnomon@v1
+        if: ${{ !cancelled() }}
+        with:
+          coverage: |
+            kcov-out/mod/coverage-mod/cobertura.xml
+            kcov-out/exe/coverage-exe/cobertura.xml
+          size: zygos=zig-out/bin/zygos
