@@ -133,17 +133,6 @@ jobs:
         run: zig build --fetch
       - name: Tests under kcov
         run: zig build coverage --system zig-pkg --summary all
-      - name: Coverage files
-        if: ${{ !cancelled() }}
-        run: |
-          find kcov-out -maxdepth 2 | sort || true
-          for f in kcov-out/coverage-mod/cobertura.xml kcov-out/coverage-exe/cobertura.xml; do
-            [ -f "$f" ] || continue
-            echo "== $f"
-            grep -m1 -o '<coverage [^>]*>' "$f" || true
-            grep -o '<source>[^<]*</source>' "$f" || true
-            grep -o 'filename="[^"]*"' "$f" | head -5 || true
-          done
       - name: Build
         if: ${{ !cancelled() }}
         run: zig build --system zig-pkg
