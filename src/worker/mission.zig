@@ -345,6 +345,19 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
         "{{\"refused\":true,\"reason\":\"invalid_steps\",\"detail\":{f}}}",
         .{json.fmt(reason, .{})},
     );
+    // Loop bodies need the loop driver (issue #59, L2+). Until it runs them a
+    // loop refuses the start: running its body once would pass a loop config
+    // off as a straight line.
+    if (p.loops.len > 0) return std.fmt.allocPrint(
+        arena,
+        "{{\"refused\":true,\"reason\":\"invalid_steps\",\"detail\":{f}}}",
+        .{json.fmt(try std.fmt.allocPrint(arena, "{s}: loop steps are not run by this build", .{loop_path: {
+            // The first loop is top-level: its path is the first segment of
+            // its first body step's.
+            const inner = try pipeline.stepPath(arena, p.loops, p.loops[0].start);
+            break :loop_path inner[0..std.mem.indexOfScalar(u8, inner, '.').?];
+        }}), .{})},
+    );
 
     // A structurally malformed policy record is refused, not dropped: the
     // trace must never claim a policy the start did not carry.
@@ -946,6 +959,9 @@ fn runStep(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
         .verifier => try stepVerifier(self, arena, cfg, m, step),
         .custom => try stepCustom(self, arena, cfg, m, step),
         .check => try stepCheck(self, arena, cfg, m, step),
+        // Loop bodies run under the loop driver (docs/specs/mission.md "Loop
+        // steps"); reached any other way they fail closed, never pass.
+        .reviewer, .artifact => try failRole(m, try std.fmt.allocPrint(arena, "{s} step outside a loop driver", .{step.id})),
     }
 }
 
@@ -2457,6 +2473,10 @@ test "an invalid steps list refuses the start before anything is persisted or ru
         .{ .steps = "[]", .reason = "steps: empty" },
         .{ .steps = "[{\"id\":\"planner\"}]", .reason = "steps: no executor" },
         .{ .steps = "[{\"id\":\"architect\",\"system\":\"x\",\"definition_sha256\":\"00\"},{\"id\":\"executor\"}]", .reason = "steps[0]: definition hash mismatch" },
+        // Until the loop driver runs them, a valid loop refuses rather than
+        // running its body once as a straight line.
+        .{ .steps = "[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\"}]}}]", .reason = "steps[0]: loop steps are not run by this build" },
+        .{ .steps = "[{\"id\":\"executor\"},{\"loop\":{\"id\":\"r\",\"over\":\"pass\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"until\":{\"dry\":{\"ledger\":\"l\",\"key\":\"id\",\"rounds\":1}},\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\"}]}}]}},{\"id\":\"executor\"}]", .reason = "steps[1]: loop steps are not run by this build" },
     };
     for (cases) |c| {
         const extra = try std.fmt.allocPrint(
@@ -2471,7 +2491,9 @@ test "an invalid steps list refuses the start before anything is persisted or ru
         defer res.deinit(testing.allocator);
         try testing.expect(res == .ok);
         try testing.expect(std.mem.indexOf(u8, res.ok, "\"refused\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, res.ok, c.reason) != null);
+        const quoted = try std.fmt.allocPrint(testing.allocator, "\"detail\":\"{s}", .{c.reason});
+        defer testing.allocator.free(quoted);
+        try testing.expect(std.mem.indexOf(u8, res.ok, quoted) != null);
     }
     try testing.expectError(error.NotFound, h.store().load(testing.allocator));
     try testing.expectEqual(@as(usize, 0), h.provider.callCount());

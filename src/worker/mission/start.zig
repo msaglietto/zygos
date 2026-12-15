@@ -54,6 +54,8 @@ pub const step_sha256_key = "definition_sha256";
 pub const step_tools_key = "tools";
 pub const step_command_key = "command";
 pub const step_timeout_key = "timeout_ms";
+pub const step_loop_key = "loop";
+pub const step_artifact_key = "artifact";
 pub const policy_key = "policy";
 pub const policy_source_key = "source";
 pub const policy_rules_key = "rules";
@@ -79,6 +81,9 @@ pub const StartParams = struct {
     /// The CLI-pinned pipeline. Null (no `.steps` in zygos.zon) omits the
     /// field, which the worker reads as the default pipeline.
     steps: ?[]const pipeline.Step = null,
+    /// The loop table beside `steps` (empty without loops). The wire nests
+    /// each body inside its loop entry, as the config does.
+    loops: []const pipeline.Loop = &.{},
     /// The effective policy rules the CLI handed the policy worker. Null (no
     /// `.policy` in zygos.zon) omits the field: no `policy` trace event.
     policy: ?[]const policy_mod.Rule = null,
@@ -108,6 +113,8 @@ pub const Parsed = struct {
     /// Validated pipeline; the default four when the request carries none.
     /// Meaningless when `steps_refusal` is set.
     steps: []const pipeline.Step,
+    /// The loop table beside `steps`; empty without loops.
+    loops: []const pipeline.Loop,
     /// `pipeline.validate` reason; the orchestrator refuses the start.
     steps_refusal: ?[]const u8,
     /// The request's policy record, uninterpreted; null when the request
@@ -130,32 +137,74 @@ pub fn extractObjective(text: []const u8) []const u8 {
 /// `,"steps":[...]` for a configured list, "" when none. Every step pins its
 /// effective `tools`; `system` and `definition_sha256` ride only for a
 /// pinned definition. A command step rides as `id`, `command` and (when set)
-/// `timeout_ms`, and nothing else.
-fn stepsFragment(gpa: std.mem.Allocator, steps: ?[]const pipeline.Step) error{OutOfMemory}![]u8 {
+/// `timeout_ms`, and nothing else. A loop rides as `{"loop":{...,"steps":[...]}}`
+/// with its body nested; an artifact gate as `id` and `artifact`; a reviewer
+/// without `tools` (its tool set is fixed).
+fn stepsFragment(gpa: std.mem.Allocator, steps: ?[]const pipeline.Step, loops: []const pipeline.Loop) error{OutOfMemory}![]u8 {
     const list = steps orelse return gpa.dupe(u8, "");
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
-    w.print(",\"{s}\":[", .{steps_key}) catch return error.OutOfMemory;
-    for (list, 0..) |step, i| {
-        if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
-        w.print("{{\"{s}\":{f}", .{ step_id_key, json.fmt(step.id, .{}) }) catch return error.OutOfMemory;
-        if (step.command) |command| {
-            w.print(",\"{s}\":{f}", .{ step_command_key, json.fmt(command, .{}) }) catch return error.OutOfMemory;
-            if (step.timeout_ms) |t| w.print(",\"{s}\":{d}", .{ step_timeout_key, t }) catch return error.OutOfMemory;
-            w.writeByte('}') catch return error.OutOfMemory;
+    w.print(",\"{s}\":", .{steps_key}) catch return error.OutOfMemory;
+    writeSpan(w, list, loops, 0, list.len, null) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// `[...]` for `steps[lo..hi]`, nesting each loop whose parent is `parent`.
+fn writeSpan(w: *std.Io.Writer, steps: []const pipeline.Step, loops: []const pipeline.Loop, lo: usize, hi: usize, parent: ?usize) std.Io.Writer.Error!void {
+    try w.writeByte('[');
+    var i = lo;
+    var first = true;
+    while (i < hi) {
+        if (!first) try w.writeByte(',');
+        first = false;
+        const child: ?usize = for (loops, 0..) |l, li| {
+            if (l.parent == parent and l.start == i) break li;
+        } else null;
+        if (child) |li| {
+            const l = loops[li];
+            try w.print("{{\"{s}\":{{\"id\":{f},\"over\":\"{t}\",\"max_iterations\":{d},\"on_cap\":\"{t}\"", .{
+                step_loop_key, json.fmt(l.id, .{}), l.over, l.max_iterations, l.on_cap,
+            });
+            if (l.until) |d| try w.print(",\"until\":{{\"dry\":{{\"ledger\":{f},\"key\":{f},\"rounds\":{d}}}}}", .{
+                json.fmt(d.ledger, .{}), json.fmt(d.key, .{}), d.rounds,
+            });
+            try w.print(",\"{s}\":", .{steps_key});
+            try writeSpan(w, steps, loops, l.start, l.end, li);
+            try w.writeAll("}}");
+            i = l.end;
             continue;
         }
-        if (step.system) |text| {
-            w.print(",\"{s}\":{f}", .{ step_system_key, json.fmt(text, .{}) }) catch return error.OutOfMemory;
-        }
-        if (step.definition_sha256) |sha| {
-            w.print(",\"{s}\":{f}", .{ step_sha256_key, json.fmt(sha, .{}) }) catch return error.OutOfMemory;
-        }
-        w.print(",\"{s}\":{}}}", .{ step_tools_key, step.tools }) catch return error.OutOfMemory;
+        try writeStep(w, steps[i]);
+        i += 1;
     }
-    w.writeByte(']') catch return error.OutOfMemory;
-    return out.toOwnedSlice() catch error.OutOfMemory;
+    try w.writeByte(']');
+}
+
+fn writeStep(w: *std.Io.Writer, step: pipeline.Step) std.Io.Writer.Error!void {
+    try w.print("{{\"{s}\":{f}", .{ step_id_key, json.fmt(step.id, .{}) });
+    if (step.command) |command| {
+        try w.print(",\"{s}\":{f}", .{ step_command_key, json.fmt(command, .{}) });
+        if (step.timeout_ms) |t| try w.print(",\"{s}\":{d}", .{ step_timeout_key, t });
+        return w.writeByte('}');
+    }
+    if (step.artifact) |a| {
+        try w.print(",\"{s}\":{{\"path\":{f},\"pred\":", .{ step_artifact_key, json.fmt(a.path, .{}) });
+        switch (a.pred) {
+            .exists => try w.writeAll("\"exists\""),
+            .min_lines => |n| try w.print("{{\"min_lines\":{d}}}", .{n}),
+            .min_rows => |n| try w.print("{{\"min_rows\":{d}}}", .{n}),
+        }
+        return w.writeAll("}}");
+    }
+    if (step.system) |text| {
+        try w.print(",\"{s}\":{f}", .{ step_system_key, json.fmt(text, .{}) });
+    }
+    if (step.definition_sha256) |sha| {
+        try w.print(",\"{s}\":{f}", .{ step_sha256_key, json.fmt(sha, .{}) });
+    }
+    if (step.kind == .reviewer) return w.writeByte('}');
+    try w.print(",\"{s}\":{}}}", .{ step_tools_key, step.tools });
 }
 
 /// `,"policy":{"source":"config","rules":[...]}` for a configured list, ""
@@ -182,7 +231,7 @@ fn policyFragment(gpa: std.mem.Allocator, rules: ?[]const policy_mod.Rule) error
 }
 
 pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
-    const steps_json = try stepsFragment(gpa, p.steps);
+    const steps_json = try stepsFragment(gpa, p.steps, p.loops);
     defer gpa.free(steps_json);
     const policy_json = try policyFragment(gpa, p.policy);
     defer gpa.free(policy_json);
@@ -272,42 +321,66 @@ pub fn build(gpa: std.mem.Allocator, p: StartParams) error{OutOfMemory}![]u8 {
 }
 
 const StepsResult = union(enum) {
-    steps: []const pipeline.Step,
+    steps: pipeline.Pipeline,
     refused: []const u8,
 };
 
-fn refusedAt(arena: std.mem.Allocator, index: usize, what: []const u8) error{OutOfMemory}!StepsResult {
-    return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: {s}", .{ index, what }) };
+fn refusedAt(arena: std.mem.Allocator, path: []const u8, what: []const u8) error{OutOfMemory}!StepsResult {
+    return .{ .refused = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, what }) };
 }
 
 /// Absent `steps` is the default pipeline; a present one is held to the same
 /// rules the CLI applied, so a hand-built request cannot smuggle in a list
 /// the boot refusals would have stopped.
 fn parseSteps(arena: std.mem.Allocator, obj: json.ObjectMap) error{OutOfMemory}!StepsResult {
-    const v = obj.get(steps_key) orelse return .{ .steps = try pipeline.defaultSteps(arena) };
+    const v = obj.get(steps_key) orelse return .{ .steps = .{ .steps = try pipeline.defaultSteps(arena) } };
     if (v != .array) return .{ .refused = "steps: malformed" };
-    const entries = try arena.alloc(pipeline.Entry, v.array.items.len);
-    for (entries, v.array.items, 0..) |*entry, item, i| {
+    const entries = switch (try wireEntries(arena, v.array.items, null)) {
+        .refused => |reason| return .{ .refused = reason },
+        .entries => |e| e,
+    };
+    return switch (try pipeline.validate(arena, entries)) {
+        .ok => |p| .{ .steps = p },
+        .refused => |reason| .{ .refused = reason },
+    };
+}
+
+const WireList = union(enum) {
+    entries: []pipeline.Entry,
+    refused: []const u8,
+};
+
+fn wireRefuse(arena: std.mem.Allocator, path: []const u8, what: []const u8) error{OutOfMemory}!WireList {
+    return .{ .refused = (try refusedAt(arena, path, what)).refused };
+}
+
+fn wireEntries(arena: std.mem.Allocator, items: []const json.Value, prefix: ?[]const u8) error{OutOfMemory}!WireList {
+    const entries = try arena.alloc(pipeline.Entry, items.len);
+    for (entries, items, 0..) |*entry, item, i| {
         entry.* = .{};
-        if (item != .object) return refusedAt(arena, i, "malformed");
+        const path = if (prefix) |p|
+            try std.fmt.allocPrint(arena, "{s}.steps[{d}]", .{ p, i })
+        else
+            try std.fmt.allocPrint(arena, "steps[{d}]", .{i});
+        if (item != .object) return wireRefuse(arena, path, "malformed");
         var it = item.object.iterator();
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
             const val = kv.value_ptr.*;
             if (std.mem.eql(u8, key, step_id_key)) {
-                if (val != .string) return refusedAt(arena, i, "bad id");
+                if (val != .string) return wireRefuse(arena, path, "bad id");
                 entry.id = val.string;
             } else if (std.mem.eql(u8, key, step_system_key)) {
-                if (val != .string) return refusedAt(arena, i, "no definition");
+                if (val != .string) return wireRefuse(arena, path, "no definition");
                 entry.system = val.string;
             } else if (std.mem.eql(u8, key, step_sha256_key)) {
-                if (val != .string) return refusedAt(arena, i, "definition hash mismatch");
+                if (val != .string) return wireRefuse(arena, path, "definition hash mismatch");
                 entry.definition_sha256 = val.string;
             } else if (std.mem.eql(u8, key, step_tools_key)) {
-                if (val != .bool) return refusedAt(arena, i, "bad tools");
+                if (val != .bool) return wireRefuse(arena, path, "bad tools");
                 entry.tools = val.bool;
             } else if (std.mem.eql(u8, key, step_command_key)) {
-                if (val != .string) return refusedAt(arena, i, "bad command");
+                if (val != .string) return wireRefuse(arena, path, "bad command");
                 entry.command = val.string;
             } else if (std.mem.eql(u8, key, step_timeout_key)) {
                 if (val == .integer and val.integer > 0 and val.integer <= pipeline.max_check_timeout_ms) {
@@ -315,15 +388,111 @@ fn parseSteps(arena: std.mem.Allocator, obj: json.ObjectMap) error{OutOfMemory}!
                 } else {
                     entry.bad_timeout = true;
                 }
+            } else if (std.mem.eql(u8, key, step_artifact_key)) {
+                entry.artifact = wireArtifact(val);
+            } else if (std.mem.eql(u8, key, step_loop_key)) {
+                const le = try arena.create(pipeline.LoopEntry);
+                le.* = .{};
+                if (val == .object) {
+                    if (try wireLoop(arena, val.object, le, path)) |reason| return .{ .refused = reason };
+                } else le.bad = "malformed loop";
+                entry.loop = le;
             } else if (entry.unknown_key == null) {
                 entry.unknown_key = key;
             }
         }
     }
-    return switch (try pipeline.validate(arena, entries)) {
-        .ok => |steps| .{ .steps = steps },
-        .refused => |reason| .{ .refused = reason },
-    };
+    return .{ .entries = entries };
+}
+
+/// A positive integer that fits u32, else null.
+fn wireCount(val: json.Value) ?u32 {
+    if (val != .integer or val.integer < 0 or val.integer > std.math.maxInt(u32)) return null;
+    return @intCast(val.integer);
+}
+
+fn wireArtifact(val: json.Value) pipeline.ArtifactEntry {
+    if (val != .object) return .{ .bad = true };
+    var a: pipeline.ArtifactEntry = .{};
+    var it = val.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const v = kv.value_ptr.*;
+        if (std.mem.eql(u8, key, "path")) {
+            if (v != .string) return .{ .bad = true };
+            a.path = v.string;
+        } else if (std.mem.eql(u8, key, "pred")) {
+            a.pred = wirePred(v) orelse return .{ .bad = true };
+        } else return .{ .bad = true };
+    }
+    return a;
+}
+
+fn wirePred(val: json.Value) ?pipeline.Pred {
+    switch (val) {
+        .string => |name| return if (std.mem.eql(u8, name, "exists")) .exists else null,
+        .object => |o| {
+            if (o.count() != 1) return null;
+            if (o.get("min_lines")) |n| return .{ .min_lines = wireCount(n) orelse return null };
+            if (o.get("min_rows")) |n| return .{ .min_rows = wireCount(n) orelse return null };
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn wireLoop(arena: std.mem.Allocator, obj: json.ObjectMap, le: *pipeline.LoopEntry, path: []const u8) error{OutOfMemory}!?[]const u8 {
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const val = kv.value_ptr.*;
+        if (std.mem.eql(u8, key, "id")) {
+            if (val == .string) le.id = val.string else le.bad = le.bad orelse "bad id";
+        } else if (std.mem.eql(u8, key, "over")) {
+            le.over = (if (val == .string) std.meta.stringToEnum(pipeline.Over, val.string) else null) orelse blk: {
+                le.bad = le.bad orelse "bad over";
+                break :blk null;
+            };
+        } else if (std.mem.eql(u8, key, "on_cap")) {
+            le.on_cap = (if (val == .string) std.meta.stringToEnum(pipeline.OnCap, val.string) else null) orelse blk: {
+                le.bad = le.bad orelse "bad on_cap";
+                break :blk null;
+            };
+        } else if (std.mem.eql(u8, key, "max_iterations")) {
+            le.max_iterations = wireCount(val) orelse blk: {
+                le.bad = le.bad orelse "loop cap";
+                break :blk null;
+            };
+        } else if (std.mem.eql(u8, key, "until")) {
+            le.until = wireUntil(val) orelse blk: {
+                le.bad = le.bad orelse "bad until";
+                break :blk null;
+            };
+        } else if (std.mem.eql(u8, key, steps_key)) {
+            if (val != .array) {
+                le.bad = le.bad orelse "loop body malformed";
+                continue;
+            }
+            switch (try wireEntries(arena, val.array.items, path)) {
+                .entries => |body| le.steps = body,
+                .refused => |reason| return reason,
+            }
+        } else if (le.unknown_key == null) {
+            le.unknown_key = key;
+        }
+    }
+    return null;
+}
+
+fn wireUntil(val: json.Value) ?pipeline.Dry {
+    if (val != .object or val.object.count() != 1) return null;
+    const dry = val.object.get("dry") orelse return null;
+    if (dry != .object or dry.object.count() != 3) return null;
+    const ledger = dry.object.get("ledger") orelse return null;
+    const key = dry.object.get("key") orelse return null;
+    const rounds = wireCount(dry.object.get("rounds") orelse return null) orelse return null;
+    if (ledger != .string or key != .string) return null;
+    return .{ .ledger = ledger.string, .key = key.string, .rounds = rounds };
 }
 
 const PolicyResult = union(enum) {
@@ -430,7 +599,11 @@ pub fn parse(arena: std.mem.Allocator, request_json: []const u8) ParseError!Pars
         .role_max_steps = uintFieldOr(obj, role_max_steps_key, 8),
         .trace_path = strField(obj, trace_path_key),
         .steps = switch (steps_result) {
-            .steps => |s| s,
+            .steps => |s| s.steps,
+            .refused => &.{},
+        },
+        .loops = switch (steps_result) {
+            .steps => |s| s.loops,
             .refused => &.{},
         },
         .steps_refusal = switch (steps_result) {
@@ -724,6 +897,120 @@ test "steps: a hand-built command step is held to the same refusals" {
     try expectStepsRefusal("steps[1]: bad timeout", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\",\"timeout_ms\":\"9\"}]");
     try expectStepsRefusal("steps[1]: timeout without command", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"timeout_ms\":9}]");
     try expectStepsRefusal("steps[1]: unknown key \"comand\"", ",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"comand\":\"true\"}]");
+}
+
+const loop_zon =
+    \\.{ .steps = .{
+    \\    .{ .id = "scoper", .definition = "agents/scoper.md", .tools = true },
+    \\    .{ .loop = .{
+    \\        .id = "rounds", .over = .pass,
+    \\        .until = .{ .dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 } },
+    \\        .max_iterations = 6, .on_cap = .proceed,
+    \\        .steps = .{
+    \\            .{ .id = "planner" },
+    \\            .{ .loop = .{
+    \\                .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .replan,
+    \\                .steps = .{
+    \\                    .{ .id = "executor" },
+    \\                    .{ .id = "answer-check", .command = "./checks/answer.sh", .timeout_ms = 5000 },
+    \\                    .{ .id = "answer-file", .artifact = .{ .path = "notes/a.md", .pred = .exists } },
+    \\                    .{ .id = "rows", .artifact = .{ .path = "memory/claims.jsonl", .pred = .{ .min_rows = 2 } } },
+    \\                    .{ .id = "reviewer" },
+    \\                },
+    \\            } },
+    \\            .{ .id = "critic", .definition = "agents/gaps.md" },
+    \\        },
+    \\    } },
+    \\    .{ .id = "executor", .definition = "agents/integrate.md" },
+    \\    .{ .id = "verifier" },
+    \\} }
+;
+
+/// A validated loop pipeline with every definition pinned as the CLI would.
+fn loopPipeline(arena: std.mem.Allocator) !pipeline.Pipeline {
+    const parsed = try pipeline.parseZon(testing.allocator, arena, loop_zon);
+    const p = switch (try pipeline.validate(arena, parsed.entries)) {
+        .ok => |p| p,
+        .refused => return error.TestUnexpectedRefusal,
+    };
+    for (p.steps) |*st| if (st.kind == .custom) {
+        const text = try std.fmt.allocPrint(arena, "Definition of {s}.\n", .{st.id});
+        st.system = text;
+        st.definition_sha256 = try arena.dupe(u8, &pipeline.sha256Hex(text));
+    };
+    return p;
+}
+
+test "start carries loops nested and the worker rebuilds the same flat steps and loop table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const configured = try loopPipeline(arena);
+
+    var params = steps_params;
+    params.steps = configured.steps;
+    params.loops = configured.loops;
+    const body = try build(arena, params);
+
+    const v = try json.parseFromSliceLeaky(json.Value, arena, body, .{});
+    const wire = v.object.get("steps").?.array.items;
+    try testing.expectEqual(@as(usize, 4), wire.len); // scoper, the pass loop, writer, verifier
+    const rounds = wire[1].object.get("loop").?.object;
+    try testing.expectEqual(@as(usize, 1), wire[1].object.count());
+    try testing.expectEqualStrings("rounds", rounds.get("id").?.string);
+    try testing.expectEqualStrings("pass", rounds.get("over").?.string);
+    try testing.expectEqualStrings("proceed", rounds.get("on_cap").?.string);
+    try testing.expectEqual(@as(i64, 6), rounds.get("max_iterations").?.integer);
+    const dry = rounds.get("until").?.object.get("dry").?.object;
+    try testing.expectEqualStrings("memory/claims.jsonl", dry.get("ledger").?.string);
+    try testing.expectEqual(@as(i64, 2), dry.get("rounds").?.integer);
+    const inner = rounds.get("steps").?.array.items;
+    try testing.expectEqual(@as(usize, 3), inner.len);
+    const answer = inner[1].object.get("loop").?.object;
+    try testing.expect(answer.get("until") == null);
+    const answer_body = answer.get("steps").?.array.items;
+    try testing.expectEqualStrings("exists", answer_body[2].object.get("artifact").?.object.get("pred").?.string);
+    try testing.expectEqual(@as(i64, 2), answer_body[3].object.get("artifact").?.object.get("pred").?.object.get("min_rows").?.integer);
+    try testing.expect(answer_body[2].object.get("tools") == null);
+    try testing.expect(answer_body[4].object.get("tools") == null); // the reviewer's tools are fixed
+
+    const p = try parse(arena, body);
+    if (p.steps_refusal) |r| {
+        std.debug.print("refused: {s}\n", .{r});
+        return error.TestUnexpectedRefusal;
+    }
+    try testing.expect(pipeline.samePipeline(configured.steps, p.steps));
+    try testing.expect(pipeline.sameLoops(configured.loops, p.loops));
+    for (configured.steps, p.steps) |want, got| try testing.expectEqual(want.kind, got.kind);
+}
+
+test "a pipeline without loops rides the wire byte for byte as before loops existed" {
+    const steps = [_]pipeline.Step{
+        .{ .id = "architect", .kind = .custom, .system = "Design.\n", .definition_sha256 = "ab", .tools = true },
+        .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+        .{ .id = "check", .kind = .check, .system = null, .definition_sha256 = null, .tools = false, .command = "zig build test", .timeout_ms = 5 },
+        .{ .id = "verifier", .kind = .verifier, .system = null, .definition_sha256 = null, .tools = false },
+    };
+    const out = try stepsFragment(testing.allocator, &steps, &.{});
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings(
+        \\,"steps":[{"id":"architect","system":"Design.\n","definition_sha256":"ab","tools":true},{"id":"executor","tools":true},{"id":"check","command":"zig build test","timeout_ms":5},{"id":"verifier","tools":false}]
+    , out);
+    const none = try stepsFragment(testing.allocator, null, &.{});
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("", none);
+}
+
+test "steps: a hand-built loop is held to the same refusals at its nested path" {
+    const ok_body = "\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\"}]";
+    try expectStepsRefusal("steps[0]: loop missing on_cap", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2," ++ ok_body ++ "}}]");
+    try expectStepsRefusal("steps[0]: bad over", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"sideways\",\"max_iterations\":2,\"on_cap\":\"proceed\"," ++ ok_body ++ "}}]");
+    try expectStepsRefusal("steps[0]: loop cap", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":0,\"on_cap\":\"proceed\"," ++ ok_body ++ "}}]");
+    try expectStepsRefusal("steps[0]: unknown key \"id\"", ",\"steps\":[{\"id\":\"x\",\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\"," ++ ok_body ++ "}}]");
+    try expectStepsRefusal("steps[0].steps[1]: bad command", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"steps\":[{\"id\":\"executor\"},{\"id\":\"c\",\"command\":7}]}}]");
+    try expectStepsRefusal("steps[0].steps[1]: bad artifact", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"steps\":[{\"id\":\"executor\"},{\"id\":\"f\",\"artifact\":{\"path\":\"a.md\",\"pred\":\"nonempty\"}}]}}]");
+    try expectStepsRefusal("steps[0]: bad until", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"pass\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"until\":{\"dry\":{\"ledger\":\"l\",\"key\":\"id\"}}," ++ ok_body ++ "}}]");
+    try expectStepsRefusal("steps[0].steps[0]: loop nesting", ",\"steps\":[{\"loop\":{\"id\":\"a\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\",\"steps\":[{\"loop\":{\"id\":\"b\",\"over\":\"task\",\"max_iterations\":2,\"on_cap\":\"proceed\"," ++ ok_body ++ "}},{\"id\":\"executor\"},{\"id\":\"c\",\"command\":\"true\"}]}}]");
 }
 
 test "absent steps omit the field and parse as the default four" {

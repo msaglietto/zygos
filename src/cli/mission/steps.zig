@@ -17,8 +17,9 @@ pub const max_definition_bytes: usize = 64 * 1024;
 pub const Resolved = union(enum) {
     /// No `.steps` in the file: the default pipeline (the start request omits `steps`).
     absent,
-    /// Validated steps with every `.definition` pinned. Allocated from `arena`.
-    ok: []pipeline.Step,
+    /// Validated steps (and the loop table) with every `.definition`
+    /// pinned. Allocated from `arena`.
+    ok: pipeline.Pipeline,
     /// Boot refusal reason, e.g. `steps[1]: definition unreadable`.
     refused: []const u8,
 };
@@ -42,14 +43,19 @@ pub fn resolve(
         .refused => |reason| return .{ .refused = reason },
         .entries => |e| e,
     };
-    const steps = switch (try pipeline.validate(arena, entries)) {
-        .ok => |s| s,
+    const validated = switch (try pipeline.validate(arena, entries)) {
+        .ok => |p| p,
         .refused => |reason| return .{ .refused = reason },
     };
 
+    // Loop bodies are flattened in the same order as the steps, so each step
+    // meets its own entry and the refusal names the nested path.
+    const flat = try pipeline.flatEntries(arena, entries);
+    std.debug.assert(flat.len == validated.steps.len);
     var dir: ?[]const u8 = null; // realpath of the zon directory, on first use
-    for (entries, steps, 0..) |entry, *step, i| {
-        const rel = entry.definition_path orelse continue;
+    for (flat, validated.steps) |fe, *step| {
+        const i = fe.path;
+        const rel = fe.entry.definition_path orelse continue;
         pipeline.checkDefinitionPath(rel) catch return refuseAt(arena, i, "definition path");
         if (dir == null) {
             dir = canonical(arena, zonDir(zon_path)) orelse return refuseAt(arena, i, "definition unreadable");
@@ -66,11 +72,39 @@ pub fn resolve(
         step.system = bytes;
         step.definition_sha256 = try arena.dupe(u8, &pipeline.sha256Hex(bytes));
     }
-    return .{ .ok = steps };
+    return .{ .ok = validated };
 }
 
-fn refuseAt(arena: std.mem.Allocator, index: usize, what: []const u8) error{OutOfMemory}!Resolved {
-    return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: {s}", .{ index, what }) };
+/// The CLI half of the loop refusals: a reviewer whose first route rung is
+/// the same provider and model as an executor's in the same task loop
+/// reviews its own work (docs/specs/mission.md "Loop steps"). The reason
+/// names the reviewer by its config path; null when every reviewer differs.
+pub fn reviewerSharesModel(arena: std.mem.Allocator, p: pipeline.Pipeline, routes: *const zygos.router.Config) error{OutOfMemory}!?[]const u8 {
+    for (p.loops) |l| {
+        if (l.over != .task) continue;
+        const body = p.steps[l.start..l.end];
+        for (body, l.start..) |reviewer, ri| {
+            if (reviewer.kind != .reviewer) continue;
+            const r = routes.resolve(reviewer.id, 0);
+            for (body) |executor| {
+                if (executor.kind != .executor) continue;
+                if (sameRung(r, routes.resolve(executor.id, 0))) {
+                    return try std.fmt.allocPrint(arena, "{s}: reviewer shares the executor's model", .{try pipeline.stepPath(arena, p.loops, ri)});
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn sameRung(a: ?zygos.router.Attempt, b: ?zygos.router.Attempt) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return std.mem.eql(u8, x.provider_function, y.provider_function) and std.mem.eql(u8, x.model, y.model);
+}
+
+fn refuseAt(arena: std.mem.Allocator, path: []const u8, what: []const u8) error{OutOfMemory}!Resolved {
+    return .{ .refused = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, what }) };
 }
 
 fn zonDir(zon_path: []const u8) []const u8 {
@@ -184,7 +218,7 @@ test "a definition is read once and pinned with its raw bytes and sha256" {
     const zon_path = try fx.path(arena, "cfg/zygos.zon");
 
     const got = try resolve(testing.allocator, arena, zon_path, try zonWith(arena, "agents/architect.md"));
-    const steps = got.ok;
+    const steps = got.ok.steps;
     try testing.expectEqual(@as(usize, 2), steps.len);
     try testing.expectEqualStrings("architect", steps[0].id);
     try testing.expectEqual(pipeline.Kind.custom, steps[0].kind);
@@ -210,7 +244,7 @@ test "a definition of exactly 64 KiB is accepted and one byte more is unreadable
     const zon_path = try fx.path(arena, "cfg/zygos.zon");
 
     const ok = try resolve(testing.allocator, arena, zon_path, try zonWith(arena, "exact.md"));
-    try testing.expectEqual(max_definition_bytes, ok.ok[0].system.?.len);
+    try testing.expectEqual(max_definition_bytes, ok.ok.steps[0].system.?.len);
     try expectRefused("steps[0]: definition unreadable", try resolve(testing.allocator, arena, zon_path, try zonWith(arena, "over.md")));
 }
 
@@ -275,7 +309,7 @@ test "a symlink that escapes the zon directory is refused as a path" {
     try expectRefused("steps[0]: definition path", try resolve(testing.allocator, arena, zon_path, try zonWith(arena, "linkdir/secret.md")));
     // A symlink that stays inside the directory is fine.
     const ok = try resolve(testing.allocator, arena, zon_path, try zonWith(arena, "alias.md"));
-    try testing.expectEqualStrings("inside", ok.ok[0].system.?);
+    try testing.expectEqualStrings("inside", ok.ok.steps[0].system.?);
 }
 
 test "a sibling directory sharing the zon directory's name prefix is outside" {
@@ -329,16 +363,16 @@ test "steps parse ignores .policy" {
         \\}
     );
     try testing.expect(got == .ok);
-    try testing.expectEqual(@as(usize, 2), got.ok.len);
-    try testing.expectEqualStrings("planner", got.ok[0].id);
-    try testing.expectEqualStrings("executor", got.ok[1].id);
+    try testing.expectEqual(@as(usize, 2), got.ok.steps.len);
+    try testing.expectEqualStrings("planner", got.ok.steps[0].id);
+    try testing.expectEqualStrings("executor", got.ok.steps[1].id);
 
     // A malformed .policy is not this parser's business either.
     const odd = try resolve(testing.allocator, arena, zon_path,
         \\.{ .steps = .{ .{ .id = "executor" } }, .policy = 3 }
     );
     try testing.expect(odd == .ok);
-    try testing.expectEqual(@as(usize, 1), odd.ok.len);
+    try testing.expectEqual(@as(usize, 1), odd.ok.steps.len);
 }
 
 test "a zon path without a directory resolves against the current directory" {
@@ -347,7 +381,7 @@ test "a zon path without a directory resolves against the current directory" {
     const arena = arena_state.allocator();
     // build.zig is in the test cwd (the repo root).
     const got = try resolve(testing.allocator, arena, "zygos.zon", try zonWith(arena, "build.zig"));
-    try testing.expect(got.ok[0].system.?.len > 0);
+    try testing.expect(got.ok.steps[0].system.?.len > 0);
 }
 
 test "resolving again after the definition file changed pins the new hash (what a resume compares)" {
@@ -360,9 +394,9 @@ test "resolving again after the definition file changed pins the new hash (what 
     const zon = try zonWith(arena, "agents/architect.md");
 
     try fx.write(arena, "cfg/agents/architect.md", "You are the architect.");
-    const first = (try resolve(testing.allocator, arena, zon_path, zon)).ok;
+    const first = (try resolve(testing.allocator, arena, zon_path, zon)).ok.steps;
     try fx.write(arena, "cfg/agents/architect.md", "You are a stricter architect.");
-    const second = (try resolve(testing.allocator, arena, zon_path, zon)).ok;
+    const second = (try resolve(testing.allocator, arena, zon_path, zon)).ok.steps;
 
     try testing.expect(pipeline.samePipeline(first, first));
     try testing.expect(!pipeline.samePipeline(first, second));
@@ -380,7 +414,7 @@ test "a .command step resolves without touching a file, and its command is pinne
         \\    .{ .id = "verifier" },
         \\} }
     );
-    const steps = got.ok;
+    const steps = got.ok.steps;
     try testing.expectEqual(pipeline.Kind.check, steps[1].kind);
     try testing.expectEqualStrings("zig build test", steps[1].command.?);
     try testing.expectEqual(@as(?u32, 120_000), steps[1].timeout_ms);
@@ -392,7 +426,7 @@ test "a .command step resolves without touching a file, and its command is pinne
     const other = try resolve(testing.allocator, arena, "/nowhere/zygos.zon",
         \\.{ .steps = .{ .{ .id = "executor" }, .{ .id = "check", .command = "zig build" }, .{ .id = "verifier" } } }
     );
-    try testing.expect(!pipeline.samePipeline(steps, other.ok));
+    try testing.expect(!pipeline.samePipeline(steps, other.ok.steps));
 }
 
 test "a misspelled or mixed-up key in a step refuses boot instead of skipping the check" {
@@ -412,4 +446,81 @@ test "a misspelled or mixed-up key in a step refuses boot instead of skipping th
         const zon = try std.fmt.allocPrintSentinel(arena, ".{{ .steps = .{{ .{{ .id = \"executor\" }}, {s} }} }}", .{c.entry}, 0);
         try expectRefused(c.want, try resolve(testing.allocator, arena, "/nowhere/zygos.zon", zon));
     }
+}
+
+test "a definition inside a nested loop body is pinned, and a bad one refuses at its nested path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx = try Fixture.init();
+    defer fx.deinit();
+
+    try fx.write(arena, "cfg/agents/researcher.md", "Research one question.\n");
+    try fx.write(arena, "cfg/agents/skeptic.md", "Doubt every claim.\n");
+    const zon_path = try fx.path(arena, "cfg/zygos.zon");
+    const zon =
+        \\.{ .steps = .{
+        \\    .{ .id = "planner" },
+        \\    .{ .loop = .{
+        \\        .id = "rounds", .over = .pass, .max_iterations = 4, .on_cap = .proceed,
+        \\        .until = .{ .dry = .{ .ledger = "claims.jsonl", .key = "id", .rounds = 2 } },
+        \\        .steps = .{
+        \\            .{ .id = "planner" },
+        \\            .{ .loop = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = .{
+        \\                .{ .id = "executor", .definition = "agents/researcher.md" },
+        \\                .{ .id = "check", .command = "true" },
+        \\                .{ .id = "reviewer", .definition = "agents/skeptic.md" },
+        \\            } } },
+        \\        },
+        \\    } },
+        \\    .{ .id = "executor" },
+        \\    .{ .id = "verifier" },
+        \\} }
+    ;
+    const got = (try resolve(testing.allocator, arena, zon_path, zon)).ok;
+    try testing.expectEqual(@as(usize, 7), got.steps.len);
+    try testing.expectEqual(@as(usize, 2), got.loops.len);
+    try testing.expectEqualStrings("Research one question.\n", got.steps[2].system.?);
+    try testing.expectEqualStrings(&pipeline.sha256Hex("Doubt every claim.\n"), got.steps[4].definition_sha256.?);
+    try testing.expectEqual(pipeline.Kind.reviewer, got.steps[4].kind);
+
+    const missing = try std.mem.replaceOwned(u8, arena, zon, "agents/skeptic.md", "agents/missing.md");
+    try expectRefused("steps[1].steps[1].steps[2]: definition unreadable", try resolve(testing.allocator, arena, zon_path, try arena.dupeZ(u8, missing)));
+    const escape = try std.mem.replaceOwned(u8, arena, zon, "agents/researcher.md", "../researcher.md");
+    try expectRefused("steps[1].steps[1].steps[0]: definition path", try resolve(testing.allocator, arena, zon_path, try arena.dupeZ(u8, escape)));
+}
+
+test "a reviewer on the executor's first rung refuses; a different first rung passes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps_zon =
+        \\.steps = .{ .{ .loop = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = .{
+        \\    .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "reviewer" },
+        \\} } } },
+    ;
+    const cases = [_]struct { routes: []const u8, want: ?[]const u8 }{
+        // Both fall back to the default ladder: the same model reviews its own work.
+        .{ .routes = "", .want = "steps[0].steps[2]: reviewer shares the executor's model" },
+        // Same provider and model through two routes.
+        .{ .routes = ".routes = .{ .{ .step_id = \"reviewer\", .attempts = .{ .{ .provider_function = \"p::a\", .model = \"m1\" } } } },", .want = "steps[0].steps[2]: reviewer shares the executor's model" },
+        // A different model on the reviewer's first rung.
+        .{ .routes = ".routes = .{ .{ .step_id = \"reviewer\", .attempts = .{ .{ .provider_function = \"p::a\", .model = \"m2\" } } } },", .want = null },
+        // A different provider, same model name.
+        .{ .routes = ".routes = .{ .{ .step_id = \"reviewer\", .attempts = .{ .{ .provider_function = \"p::b\", .model = \"m1\" } } } },", .want = null },
+    };
+    for (cases) |c| {
+        const zon = try std.fmt.allocPrintSentinel(arena, ".{{ .default = .{{ .{{ .provider_function = \"p::a\", .model = \"m1\" }} }}, {s} {s} }}", .{ c.routes, steps_zon }, 0);
+        var routes = try zygos.router.Config.parse(testing.allocator, zon);
+        defer routes.deinit();
+        const p = (try resolve(testing.allocator, arena, "zygos.zon", zon)).ok;
+        const got = try reviewerSharesModel(arena, p, &routes);
+        if (c.want) |want| {
+            try testing.expectEqualStrings(want, got orelse return error.TestExpectedRefusal);
+        } else try testing.expect(got == null);
+    }
+    // Without loops there is nothing to check.
+    var routes = try zygos.router.Config.parse(testing.allocator, ".{}");
+    defer routes.deinit();
+    try testing.expect(try reviewerSharesModel(arena, .{ .steps = try pipeline.defaultSteps(arena) }, &routes) == null);
 }

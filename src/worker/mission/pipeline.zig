@@ -10,7 +10,10 @@ const Zoir = std.zig.Zoir;
 
 /// `check` is a command step (`.command` in `.steps`): it runs a command and
 /// calls no model. It is never derived from an id; `validate` sets it.
-pub const Kind = enum { product_owner, planner, executor, verifier, custom, check };
+/// `reviewer` (the id `reviewer` directly inside a task loop body) and
+/// `artifact` (an `.artifact` gate) exist only in a loop; `validate` sets
+/// them, `kindOf` never returns them.
+pub const Kind = enum { product_owner, planner, executor, verifier, custom, check, reviewer, artifact };
 
 pub fn kindOf(id: []const u8) Kind {
     const known = [_]struct { id: []const u8, kind: Kind }{
@@ -39,6 +42,66 @@ pub const Step = struct {
     command_sha256: ?[]const u8 = null,
     /// A command step's time limit; null means `default_check_timeout_ms`.
     timeout_ms: ?u32 = null,
+    /// An artifact gate's path and predicate (pinned with the pipeline).
+    artifact: ?Artifact = null,
+};
+
+// -- loops (docs/specs/mission.md "Loop steps") ------------------------------
+
+pub const Over = enum { task, pass };
+pub const OnCap = enum { escalate, replan, proceed };
+
+/// A pass loop's `.until = .{ .dry = ... }`.
+pub const Dry = struct {
+    ledger: []const u8,
+    key: []const u8,
+    rounds: u32,
+};
+
+pub const Pred = union(enum) {
+    exists,
+    min_lines: u32,
+    min_rows: u32,
+};
+
+pub const Artifact = struct {
+    path: []const u8,
+    pred: Pred,
+};
+
+/// A validated loop: the body is `steps[start..end]` of the flat list.
+pub const Loop = struct {
+    id: []const u8,
+    over: Over,
+    start: usize,
+    end: usize,
+    /// Index into the loop table of the enclosing loop.
+    parent: ?usize,
+    until: ?Dry,
+    max_iterations: u32,
+    on_cap: OnCap,
+};
+
+/// A configured loop before validation. `bad` is the parser's reason for a
+/// value of the wrong shape (`bad over`, `loop cap`, ...), reported at the
+/// loop's path.
+pub const LoopEntry = struct {
+    id: ?[]const u8 = null,
+    over: ?Over = null,
+    steps: ?[]const Entry = null,
+    until: ?Dry = null,
+    max_iterations: ?u32 = null,
+    on_cap: ?OnCap = null,
+    bad: ?[]const u8 = null,
+    unknown_key: ?[]const u8 = null,
+};
+
+/// A configured `.artifact` before validation; `bad` marks a value of the
+/// wrong shape.
+pub const ArtifactEntry = struct {
+    path: ?[]const u8 = null,
+    pred: ?Pred = null,
+    bad: bool = false,
 };
 
 /// A command step's limit when `.timeout_ms` is absent.
@@ -62,11 +125,20 @@ pub const Entry = struct {
     /// A `.timeout_ms` that is not an integer in 1..max_check_timeout_ms.
     bad_timeout: bool = false,
     unknown_key: ?[]const u8 = null,
+    /// `.loop`: this entry is a loop and carries no other key.
+    loop: ?*const LoopEntry = null,
+    artifact: ?ArtifactEntry = null,
+};
+
+/// The flat step list and, beside it, the loop table (empty without loops).
+pub const Pipeline = struct {
+    steps: []Step,
+    loops: []const Loop = &.{},
 };
 
 pub const Outcome = union(enum) {
     /// Allocated from the caller's arena; `id`/`system` borrow from the entries.
-    ok: []Step,
+    ok: Pipeline,
     refused: []const u8,
 };
 
@@ -91,43 +163,118 @@ fn refuse(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) err
 /// The boot-refusal table, minus the file checks (the CLI loads definitions
 /// after this). A step's `system` is set only when the entry carries one;
 /// `definition_path` entries stay unpinned until the loader fills them.
+/// Loop bodies are flattened in order; a refusal names the entry by its
+/// nested path (`steps[1].steps[2]: ...`).
 pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}!Outcome {
     if (entries.len == 0) return refuse(arena, "steps: empty", .{});
-    const steps = try arena.alloc(Step, entries.len);
-    var has_executor = false;
+    var v: Validator = .{ .arena = arena };
+    if (try v.walk(entries, null, null, null)) |reason| return .{ .refused = reason };
+    if (!v.has_executor) return refuse(arena, "steps: no executor", .{});
+    if (try v.reworkStaysOut()) |reason| return .{ .refused = reason };
+    return .{ .ok = .{
+        .steps = try v.steps.toOwnedSlice(arena),
+        .loops = if (v.loops.items.len == 0) &.{} else try v.loops.toOwnedSlice(arena),
+    } };
+}
+
+/// What a task loop body has seen so far.
+const Body = struct {
+    executor: bool = false,
+    gate: bool = false,
+    gate_after_executor: bool = false,
+};
+
+const Validator = struct {
+    arena: std.mem.Allocator,
+    steps: std.ArrayList(Step) = .empty,
+    /// The innermost loop of each step, in step order.
+    step_loop: std.ArrayList(?usize) = .empty,
+    loops: std.ArrayList(Loop) = .empty,
+    has_executor: bool = false,
     // A verifier since the last executor: a check after it would rework to that
     // executor through the verifier, whose pass resets the failure count.
-    var verifier_since_executor = false;
-    for (entries, steps, 0..) |e, *out, i| {
-        if (e.unknown_key) |k| return refuse(arena, "steps[{d}]: unknown key \"{s}\"", .{ i, k });
-        const id = e.id orelse return refuse(arena, "steps[{d}]: missing id", .{i});
-        if (!validId(id)) return refuse(arena, "steps[{d}]: bad id", .{i});
+    verifier_since_executor: bool = false,
+
+    fn fail(self: *Validator, path: []const u8, comptime what: []const u8, args: anytype) error{OutOfMemory}![]const u8 {
+        return std.fmt.allocPrint(self.arena, "{s}: " ++ what, .{path} ++ args);
+    }
+
+    /// Null when every entry passed; else the refusal reason.
+    fn walk(self: *Validator, entries: []const Entry, prefix: ?[]const u8, loop: ?usize, body: ?*Body) error{OutOfMemory}!?[]const u8 {
+        for (entries, 0..) |e, i| {
+            const path = if (prefix) |p|
+                try std.fmt.allocPrint(self.arena, "{s}.steps[{d}]", .{ p, i })
+            else
+                try std.fmt.allocPrint(self.arena, "steps[{d}]", .{i});
+            if (e.loop) |le| {
+                if (keyBesideLoop(e)) |k| return try self.fail(path, "unknown key \"{s}\"", .{k});
+                if (try self.loopEntry(le, path, loop)) |reason| return reason;
+                continue;
+            }
+            if (try self.entry(e, path, loop, body)) |reason| return reason;
+        }
+        return null;
+    }
+
+    fn push(self: *Validator, step: Step, loop: ?usize) error{OutOfMemory}!void {
+        try self.steps.append(self.arena, step);
+        try self.step_loop.append(self.arena, loop);
+    }
+
+    fn inTaskLoop(self: *const Validator, loop: ?usize) bool {
+        const l = loop orelse return false;
+        return self.loops.items[l].over == .task;
+    }
+
+    fn entry(self: *Validator, e: Entry, path: []const u8, loop: ?usize, body: ?*Body) error{OutOfMemory}!?[]const u8 {
+        if (e.unknown_key) |k| return try self.fail(path, "unknown key \"{s}\"", .{k});
+        const id = e.id orelse return try self.fail(path, "missing id", .{});
+        if (!validId(id)) return try self.fail(path, "bad id", .{});
         for (reserved_ids) |r| {
-            if (std.mem.eql(u8, id, r)) return refuse(arena, "steps[{d}]: reserved id", .{i});
+            if (std.mem.eql(u8, id, r)) return try self.fail(path, "reserved id", .{});
+        }
+        const in_task_loop = self.inTaskLoop(loop);
+        if (e.artifact) |a| {
+            if (!in_task_loop) return try self.fail(path, "artifact outside a task loop", .{});
+            const step = artifactStep(e, id, a) orelse return try self.fail(path, "bad artifact", .{});
+            try self.push(step, loop);
+            markGate(body);
+            return null;
         }
         if (e.command) |command| {
-            switch (try commandStep(arena, e, i, id, command)) {
-                .refused => |reason| return .{ .refused = reason },
+            switch (try commandStep(self.arena, e, path, id, command)) {
+                .refused => |reason| return reason,
                 // Nothing before it could take a failure back: fail closed here
                 // rather than let a failing check advance to the gate.
-                .ok => |step| if (has_executor) {
-                    if (verifier_since_executor) return refuse(arena, "steps[{d}]: command after a verifier with no executor between", .{i});
-                    out.* = step;
-                } else return refuse(arena, "steps[{d}]: command before any executor", .{i}),
+                .ok => |step| if (self.has_executor) {
+                    if (self.verifier_since_executor) return try self.fail(path, "command after a verifier with no executor between", .{});
+                    try self.push(step, loop);
+                } else return try self.fail(path, "command before any executor", .{}),
             }
-            continue;
+            if (in_task_loop) markGate(body);
+            return null;
         }
-        if (e.bad_timeout or e.timeout_ms != null) return refuse(arena, "steps[{d}]: timeout without command", .{i});
-        const kind = kindOf(id);
+        if (e.bad_timeout or e.timeout_ms != null) return try self.fail(path, "timeout without command", .{});
+        var kind = kindOf(id);
+        if (in_task_loop and std.mem.eql(u8, id, "reviewer")) kind = .reviewer;
+        if (loop != null) switch (kind) {
+            .verifier => return try self.fail(path, "verifier inside a loop", .{}),
+            .planner, .product_owner => if (in_task_loop) return try self.fail(path, "{s} inside a loop", .{id}),
+            else => {},
+        };
+        if (kind == .reviewer) {
+            if (e.tools != null) return try self.fail(path, "reviewer tools are fixed", .{});
+            if (!body.?.gate_after_executor) return try self.fail(path, "reviewer before gate", .{});
+        }
         const tools = e.tools orelse (kind == .executor);
         if (kind == .verifier and tools) {
-            return refuse(arena, "steps[{d}]: verifier cannot have tools", .{i});
+            return try self.fail(path, "verifier cannot have tools", .{});
         }
         const pinned_blank = if (e.system) |t| std.mem.trim(u8, t, &std.ascii.whitespace).len == 0 else false;
         const defined = (e.definition_path != null or e.system != null) and !pinned_blank;
         // A blank pinned text would silence the step's prompt, built-in or not.
         if (pinned_blank or (kind == .custom and !defined)) {
-            return refuse(arena, "steps[{d}]: no definition", .{i});
+            return try self.fail(path, "no definition", .{});
         }
 
         var sha: ?[]const u8 = null;
@@ -135,22 +282,180 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
             const computed = sha256Hex(text);
             if (e.definition_sha256) |declared| {
                 if (!std.mem.eql(u8, declared, &computed)) {
-                    return refuse(arena, "steps[{d}]: definition hash mismatch", .{i});
+                    return try self.fail(path, "definition hash mismatch", .{});
                 }
             }
-            sha = try arena.dupe(u8, &computed);
+            sha = try self.arena.dupe(u8, &computed);
         } else if (e.definition_sha256 != null) {
-            return refuse(arena, "steps[{d}]: definition hash mismatch", .{i});
+            return try self.fail(path, "definition hash mismatch", .{});
         }
 
         if (kind == .executor) {
-            has_executor = true;
-            verifier_since_executor = false;
-        } else if (kind == .verifier) verifier_since_executor = true;
-        out.* = .{ .id = id, .kind = kind, .system = e.system, .definition_sha256 = sha, .tools = tools };
+            self.has_executor = true;
+            self.verifier_since_executor = false;
+            if (in_task_loop) body.?.executor = true;
+        } else if (kind == .verifier) self.verifier_since_executor = true;
+        try self.push(.{ .id = id, .kind = kind, .system = e.system, .definition_sha256 = sha, .tools = tools }, loop);
+        return null;
     }
-    if (!has_executor) return refuse(arena, "steps: no executor", .{});
-    return .{ .ok = steps };
+
+    /// A failure outside a pass loop never sends work back into it: that
+    /// would run the loop again. Checks outside task loops and verifiers are
+    /// held to it at their path, a gate denial (the last executor) globally.
+    /// A task loop outside every pass loop may take the fix task.
+    fn reworkStaysOut(self: *Validator) error{OutOfMemory}!?[]const u8 {
+        const steps = self.steps.items;
+        const loops = self.loops.items;
+        if (loops.len == 0) return null;
+        for (steps, 0..) |s, i| {
+            const target = switch (s.kind) {
+                .check => if (inLoopOf(loops, i, .task)) continue else checkReworkTarget(steps, i),
+                .verifier => verifyReworkTarget(steps, i),
+                else => continue,
+            } orelse continue;
+            if (passLoopLeft(loops, target, i)) {
+                return try self.fail(try stepPath(self.arena, loops, i), "rework target inside a pass loop", .{});
+            }
+            // The reverse: the target sits before the failing step's pass
+            // loop, so the rework would leave it and re-enter at its start.
+            if (passLoopLeft(loops, i, target)) {
+                return try self.fail(try stepPath(self.arena, loops, i), "rework target outside its pass loop", .{});
+            }
+        }
+        if (gateReworkTarget(steps)) |target| {
+            if (inLoopOf(loops, target, .pass)) return try std.fmt.allocPrint(self.arena, "steps: last executor inside a pass loop", .{});
+        }
+        return null;
+    }
+
+    fn loopEntry(self: *Validator, le: *const LoopEntry, path: []const u8, parent: ?usize) error{OutOfMemory}!?[]const u8 {
+        if (le.unknown_key) |k| return try self.fail(path, "unknown key \"{s}\"", .{k});
+        if (le.bad) |what| return try self.fail(path, "{s}", .{what});
+        const id = le.id orelse return try self.fail(path, "loop missing id", .{});
+        const over = le.over orelse return try self.fail(path, "loop missing over", .{});
+        const body_entries = le.steps orelse return try self.fail(path, "loop missing steps", .{});
+        const max_iterations = le.max_iterations orelse return try self.fail(path, "loop missing max_iterations", .{});
+        const on_cap = le.on_cap orelse return try self.fail(path, "loop missing on_cap", .{});
+        if (!validId(id)) return try self.fail(path, "bad id", .{});
+        for (reserved_ids) |r| {
+            if (std.mem.eql(u8, id, r)) return try self.fail(path, "reserved id", .{});
+        }
+        for (self.loops.items) |l| {
+            if (std.mem.eql(u8, l.id, id)) return try self.fail(path, "duplicate loop id", .{});
+        }
+        if (parent) |p| {
+            if (self.loops.items[p].over == .task or over == .pass) return try self.fail(path, "loop nesting", .{});
+        }
+        if (max_iterations < 1) return try self.fail(path, "loop cap", .{});
+        if (body_entries.len == 0) return try self.fail(path, "loop body empty", .{});
+        if ((over == .task) == (le.until != null)) return try self.fail(path, "dry only on a pass loop", .{});
+        if (le.until) |d| {
+            checkDefinitionPath(d.ledger) catch return try self.fail(path, "bad until", .{});
+            if (std.mem.trim(u8, d.key, &std.ascii.whitespace).len == 0 or d.rounds < 1) {
+                return try self.fail(path, "bad until", .{});
+            }
+        }
+        if (on_cap == .replan) {
+            // Only a planner in the loop's own scope: one elsewhere would
+            // send the cursor out of (or into) another loop.
+            const planned = for (self.steps.items, self.step_loop.items) |s, sl| {
+                if (s.kind == .planner and sl == parent) break true;
+            } else false;
+            if (!planned) return try self.fail(path, "replan with no planner", .{});
+        }
+
+        const index = self.loops.items.len;
+        try self.loops.append(self.arena, .{
+            .id = id,
+            .over = over,
+            .start = self.steps.items.len,
+            .end = self.steps.items.len,
+            .parent = parent,
+            .until = le.until,
+            .max_iterations = max_iterations,
+            .on_cap = on_cap,
+        });
+        var body: Body = .{};
+        if (try self.walk(body_entries, path, index, &body)) |reason| return reason;
+        self.loops.items[index].end = self.steps.items.len;
+        if (over == .task) {
+            if (!body.gate) return try self.fail(path, "loop has no stop hook", .{});
+            if (!body.executor) return try self.fail(path, "task loop has no executor", .{});
+        }
+        return null;
+    }
+};
+
+/// `{task}` is the only placeholder; any other brace is a typo.
+fn placeholdersOk(path: []const u8) bool {
+    var i: usize = 0;
+    while (i < path.len) {
+        if (path[i] == '{') {
+            if (!std.mem.startsWith(u8, path[i..], "{task}")) return false;
+            i += "{task}".len;
+        } else if (path[i] == '}') return false else i += 1;
+    }
+    return true;
+}
+
+fn inLoopOf(loops: []const Loop, i: usize, over: Over) bool {
+    for (loops) |l| if (l.over == over and l.start <= i and i < l.end) return true;
+    return false;
+}
+
+/// True when `target` sits in a pass loop that does not also hold `from`.
+fn passLoopLeft(loops: []const Loop, target: usize, from: usize) bool {
+    for (loops) |l| {
+        if (l.over != .pass) continue;
+        const holds_target = l.start <= target and target < l.end;
+        const holds_from = l.start <= from and from < l.end;
+        if (holds_target and !holds_from) return true;
+    }
+    return false;
+}
+
+fn markGate(body: ?*Body) void {
+    const b = body orelse return;
+    b.gate = true;
+    if (b.executor) b.gate_after_executor = true;
+}
+
+/// The first key set next to `.loop`, by its config name.
+fn keyBesideLoop(e: Entry) ?[]const u8 {
+    if (e.unknown_key) |k| return k;
+    if (e.id != null) return "id";
+    if (e.definition_path != null) return "definition";
+    if (e.system != null) return "system";
+    if (e.definition_sha256 != null) return "definition_sha256";
+    if (e.tools != null) return "tools";
+    if (e.command != null) return "command";
+    if (e.timeout_ms != null or e.bad_timeout) return "timeout_ms";
+    if (e.artifact != null) return "artifact";
+    return null;
+}
+
+/// An `.artifact` gate, or null when it is malformed, sits on a role id or
+/// carries a definition, tools or a command.
+fn artifactStep(e: Entry, id: []const u8, a: ArtifactEntry) ?Step {
+    if (kindOf(id) != .custom or a.bad) return null;
+    if (e.definition_path != null or e.system != null or e.definition_sha256 != null or e.tools != null) return null;
+    if (e.command != null or e.timeout_ms != null or e.bad_timeout) return null;
+    const path = a.path orelse return null;
+    checkDefinitionPath(path) catch return null;
+    if (!placeholdersOk(path)) return null;
+    const pred = a.pred orelse return null;
+    switch (pred) {
+        .exists => {},
+        .min_lines, .min_rows => |n| if (n < 1) return null,
+    }
+    return .{
+        .id = id,
+        .kind = .artifact,
+        .system = null,
+        .definition_sha256 = null,
+        .tools = false,
+        .artifact = .{ .path = path, .pred = pred },
+    };
 }
 
 const CommandStep = union(enum) { ok: Step, refused: []const u8 };
@@ -158,18 +463,18 @@ const CommandStep = union(enum) { ok: Step, refused: []const u8 };
 /// A `.command` entry: runs the command, calls no model. It carries no
 /// definition and no tools, and its id must not be a role id (a command that
 /// shared `executor` would be read as the executor).
-fn commandStep(arena: std.mem.Allocator, e: Entry, i: usize, id: []const u8, command: []const u8) error{OutOfMemory}!CommandStep {
-    if (kindOf(id) != .custom) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command on a role id", .{i}) };
+fn commandStep(arena: std.mem.Allocator, e: Entry, path: []const u8, id: []const u8, command: []const u8) error{OutOfMemory}!CommandStep {
+    if (kindOf(id) != .custom) return .{ .refused = try std.fmt.allocPrint(arena, "{s}: command on a role id", .{path}) };
     if (e.definition_path != null or e.system != null or e.definition_sha256 != null) {
-        return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command with definition", .{i}) };
+        return .{ .refused = try std.fmt.allocPrint(arena, "{s}: command with definition", .{path}) };
     }
-    if (e.tools != null) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: command with tools", .{i}) };
+    if (e.tools != null) return .{ .refused = try std.fmt.allocPrint(arena, "{s}: command with tools", .{path}) };
     if (std.mem.trim(u8, command, &std.ascii.whitespace).len == 0) {
-        return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad command", .{i}) };
+        return .{ .refused = try std.fmt.allocPrint(arena, "{s}: bad command", .{path}) };
     }
-    if (e.bad_timeout) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad timeout", .{i}) };
+    if (e.bad_timeout) return .{ .refused = try std.fmt.allocPrint(arena, "{s}: bad timeout", .{path}) };
     if (e.timeout_ms) |t| {
-        if (t == 0 or t > max_check_timeout_ms) return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad timeout", .{i}) };
+        if (t == 0 or t > max_check_timeout_ms) return .{ .refused = try std.fmt.allocPrint(arena, "{s}: bad timeout", .{path}) };
     }
     return .{ .ok = .{
         .id = id,
@@ -211,8 +516,97 @@ pub fn samePipeline(pinned: []const Step, requested: []const Step) bool {
         if (a.command_sha256 == null or b.command_sha256 == null) {
             if (a.command_sha256 != null or b.command_sha256 != null) return false;
         } else if (!std.mem.eql(u8, a.command_sha256.?, b.command_sha256.?)) return false;
+        // An artifact gate pins its path and predicate.
+        if (a.artifact == null or b.artifact == null) {
+            if (a.artifact != null or b.artifact != null) return false;
+        } else if (!sameArtifact(a.artifact.?, b.artifact.?)) return false;
     }
     return true;
+}
+
+fn sameArtifact(a: Artifact, b: Artifact) bool {
+    if (!std.mem.eql(u8, a.path, b.path)) return false;
+    return switch (a.pred) {
+        .exists => b.pred == .exists,
+        .min_lines => |n| b.pred == .min_lines and b.pred.min_lines == n,
+        .min_rows => |n| b.pred == .min_rows and b.pred.min_rows == n,
+    };
+}
+
+/// Resume's pin check for the loop table: ids, kinds, spans, nesting, the
+/// dry gate, caps and `on_cap`, in order. Two empty tables are the same.
+pub fn sameLoops(pinned: []const Loop, requested: []const Loop) bool {
+    if (pinned.len != requested.len) return false;
+    for (pinned, requested) |a, b| {
+        if (!std.mem.eql(u8, a.id, b.id)) return false;
+        if (a.over != b.over or a.start != b.start or a.end != b.end) return false;
+        if (a.parent != b.parent or a.max_iterations != b.max_iterations or a.on_cap != b.on_cap) return false;
+        if (a.until == null or b.until == null) {
+            if (a.until != null or b.until != null) return false;
+        } else {
+            const x = a.until.?;
+            const y = b.until.?;
+            if (!std.mem.eql(u8, x.ledger, y.ledger) or !std.mem.eql(u8, x.key, y.key) or x.rounds != y.rounds) return false;
+        }
+    }
+    return true;
+}
+
+/// The nested config path of flat step `index` (`steps[1].steps[2]`),
+/// rebuilt from the loop spans: each loop counts as one entry of its parent.
+pub fn stepPath(arena: std.mem.Allocator, loops: []const Loop, index: usize) error{OutOfMemory}![]const u8 {
+    var path: std.ArrayList(u8) = .empty;
+    var lo: usize = 0;
+    var parent: ?usize = null;
+    outer: while (true) {
+        var i = lo;
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            const child: ?usize = for (loops, 0..) |l, li| {
+                if (l.parent == parent and l.start == i) break li;
+            } else null;
+            if (child) |li| {
+                if (index < loops[li].end) {
+                    try appendSegment(arena, &path, k);
+                    lo = loops[li].start;
+                    parent = li;
+                    continue :outer;
+                }
+                i = loops[li].end;
+            } else {
+                if (i == index) {
+                    try appendSegment(arena, &path, k);
+                    return path.toOwnedSlice(arena);
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn appendSegment(arena: std.mem.Allocator, path: *std.ArrayList(u8), k: usize) error{OutOfMemory}!void {
+    if (path.items.len > 0) try path.append(arena, '.');
+    try path.print(arena, "steps[{d}]", .{k});
+}
+
+/// A non-loop entry in flat order with its config path: `flat[i]` built
+/// `steps[i]`. The CLI pins definitions through it.
+pub const FlatEntry = struct { entry: *const Entry, path: []const u8 };
+
+/// Only for entries `validate` accepted.
+pub fn flatEntries(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}![]FlatEntry {
+    var out: std.ArrayList(FlatEntry) = .empty;
+    try flattenInto(arena, &out, entries, null);
+    return out.toOwnedSlice(arena);
+}
+
+fn flattenInto(arena: std.mem.Allocator, out: *std.ArrayList(FlatEntry), entries: []const Entry, prefix: ?[]const u8) error{OutOfMemory}!void {
+    for (entries, 0..) |*e, i| {
+        const path = try zonPath(arena, prefix, i);
+        if (e.loop) |le| {
+            try flattenInto(arena, out, le.steps orelse &.{}, path);
+        } else try out.append(arena, .{ .entry = e, .path = path });
+    }
 }
 
 pub const pipeline_changed_detail = "pipeline changed since start";
@@ -266,58 +660,217 @@ pub fn parseZon(scratch: std.mem.Allocator, arena: std.mem.Allocator, text: [:0]
         .array_literal => |r| r,
         else => return .{ .refused = "steps: malformed" },
     };
+    return switch (try zonEntries(arena, zoir, items, null)) {
+        .ok => |entries| .{ .entries = entries },
+        .refused => |reason| .{ .refused = reason },
+    };
+}
+
+const ZonList = union(enum) { ok: []Entry, refused: []const u8 };
+
+fn zonPath(arena: std.mem.Allocator, prefix: ?[]const u8, i: usize) error{OutOfMemory}![]const u8 {
+    return if (prefix) |p|
+        std.fmt.allocPrint(arena, "{s}.steps[{d}]", .{ p, i })
+    else
+        std.fmt.allocPrint(arena, "steps[{d}]", .{i});
+}
+
+fn zonRefuse(arena: std.mem.Allocator, path: []const u8, what: []const u8) error{OutOfMemory}!ZonList {
+    return .{ .refused = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, what }) };
+}
+
+fn zonString(arena: std.mem.Allocator, val: Zoir.Node) error{OutOfMemory}!?[]const u8 {
+    return switch (val) {
+        .string_literal => |str| try arena.dupe(u8, str),
+        else => null,
+    };
+}
+
+/// A positive integer that fits u32, else null.
+fn zonCount(val: Zoir.Node) ?u32 {
+    return switch (val) {
+        .int_literal => |n| switch (n) {
+            .small => |v| if (v >= 0) @intCast(v) else null,
+            .big => null,
+        },
+        else => null,
+    };
+}
+
+fn zonEntries(arena: std.mem.Allocator, zoir: Zoir, items: ?Zoir.Node.Index.Range, prefix: ?[]const u8) error{OutOfMemory}!ZonList {
     const count: usize = if (items) |r| r.len else 0;
     const entries = try arena.alloc(Entry, count);
     for (entries, 0..) |*entry, i| {
         entry.* = .{};
+        const path = try zonPath(arena, prefix, i);
         const node = items.?.at(@intCast(i)).get(zoir);
         const names, const vals = switch (node) {
             .empty_literal => continue,
             .struct_literal => |s| .{ s.names, s.vals },
-            else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: malformed", .{i}) },
+            else => return zonRefuse(arena, path, "malformed"),
         };
         for (names, 0..) |name_nts, k| {
             const name = name_nts.get(zoir);
             const val = vals.at(@intCast(k)).get(zoir);
             if (std.mem.eql(u8, name, "id")) {
-                entry.id = switch (val) {
-                    .string_literal => |str| try arena.dupe(u8, str),
-                    else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad id", .{i}) },
-                };
+                entry.id = try zonString(arena, val) orelse return zonRefuse(arena, path, "bad id");
             } else if (std.mem.eql(u8, name, "definition")) {
-                entry.definition_path = switch (val) {
-                    .string_literal => |str| try arena.dupe(u8, str),
-                    else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: definition path", .{i}) },
-                };
+                entry.definition_path = try zonString(arena, val) orelse return zonRefuse(arena, path, "definition path");
             } else if (std.mem.eql(u8, name, "command")) {
-                entry.command = switch (val) {
-                    .string_literal => |str| try arena.dupe(u8, str),
-                    else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad command", .{i}) },
-                };
+                entry.command = try zonString(arena, val) orelse return zonRefuse(arena, path, "bad command");
             } else if (std.mem.eql(u8, name, "timeout_ms")) {
-                switch (val) {
-                    .int_literal => |n| switch (n) {
-                        .small => |v| if (v > 0 and v <= max_check_timeout_ms) {
-                            entry.timeout_ms = @intCast(v);
-                        } else {
-                            entry.bad_timeout = true;
-                        },
-                        .big => entry.bad_timeout = true,
-                    },
-                    else => entry.bad_timeout = true,
-                }
+                if (zonCount(val)) |v| {
+                    if (v > 0 and v <= max_check_timeout_ms) entry.timeout_ms = v else entry.bad_timeout = true;
+                } else entry.bad_timeout = true;
             } else if (std.mem.eql(u8, name, "tools")) {
                 entry.tools = switch (val) {
                     .true => true,
                     .false => false,
-                    else => return .{ .refused = try std.fmt.allocPrint(arena, "steps[{d}]: bad tools", .{i}) },
+                    else => return zonRefuse(arena, path, "bad tools"),
                 };
+            } else if (std.mem.eql(u8, name, "artifact")) {
+                entry.artifact = try zonArtifact(arena, zoir, val);
+            } else if (std.mem.eql(u8, name, "loop")) {
+                const le = try arena.create(LoopEntry);
+                le.* = .{};
+                switch (val) {
+                    .struct_literal => |ls| if (try zonLoop(arena, zoir, ls.names, ls.vals, le, path)) |reason| {
+                        return .{ .refused = reason };
+                    },
+                    else => le.bad = "malformed loop",
+                }
+                entry.loop = le;
             } else if (entry.unknown_key == null) {
                 entry.unknown_key = try arena.dupe(u8, name);
             }
         }
     }
-    return .{ .entries = entries };
+    return .{ .ok = entries };
+}
+
+fn zonArtifact(arena: std.mem.Allocator, zoir: Zoir, val: Zoir.Node) error{OutOfMemory}!ArtifactEntry {
+    var a: ArtifactEntry = .{};
+    const s = switch (val) {
+        .struct_literal => |s| s,
+        else => return .{ .bad = true },
+    };
+    for (s.names, 0..) |name_nts, k| {
+        const name = name_nts.get(zoir);
+        const v = s.vals.at(@intCast(k)).get(zoir);
+        if (std.mem.eql(u8, name, "path")) {
+            a.path = try zonString(arena, v) orelse return .{ .bad = true };
+        } else if (std.mem.eql(u8, name, "pred")) {
+            a.pred = zonPred(zoir, v) orelse return .{ .bad = true };
+        } else return .{ .bad = true };
+    }
+    return a;
+}
+
+fn zonPred(zoir: Zoir, val: Zoir.Node) ?Pred {
+    switch (val) {
+        .enum_literal => |name| return if (std.mem.eql(u8, name.get(zoir), "exists")) .exists else null,
+        .struct_literal => |s| {
+            if (s.names.len != 1) return null;
+            const n = zonCount(s.vals.at(0).get(zoir)) orelse return null;
+            const name = s.names[0].get(zoir);
+            if (std.mem.eql(u8, name, "min_lines")) return .{ .min_lines = n };
+            if (std.mem.eql(u8, name, "min_rows")) return .{ .min_rows = n };
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn zonEnum(comptime E: type, zoir: Zoir, val: Zoir.Node) ?E {
+    return switch (val) {
+        .enum_literal => |name| std.meta.stringToEnum(E, name.get(zoir)),
+        else => null,
+    };
+}
+
+/// Fills `le` from a `.loop` struct. Shape errors go to `le.bad` (reported
+/// at validation, in path order); a malformed body entry refuses here.
+fn zonLoop(
+    arena: std.mem.Allocator,
+    zoir: Zoir,
+    names: []const Zoir.NullTerminatedString,
+    vals: Zoir.Node.Index.Range,
+    le: *LoopEntry,
+    path: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    for (names, 0..) |name_nts, k| {
+        const name = name_nts.get(zoir);
+        const val = vals.at(@intCast(k)).get(zoir);
+        if (std.mem.eql(u8, name, "id")) {
+            le.id = try zonString(arena, val) orelse {
+                le.bad = le.bad orelse "bad id";
+                continue;
+            };
+        } else if (std.mem.eql(u8, name, "over")) {
+            le.over = zonEnum(Over, zoir, val) orelse {
+                le.bad = le.bad orelse "bad over";
+                continue;
+            };
+        } else if (std.mem.eql(u8, name, "on_cap")) {
+            le.on_cap = zonEnum(OnCap, zoir, val) orelse {
+                le.bad = le.bad orelse "bad on_cap";
+                continue;
+            };
+        } else if (std.mem.eql(u8, name, "max_iterations")) {
+            le.max_iterations = zonCount(val) orelse {
+                le.bad = le.bad orelse "loop cap";
+                continue;
+            };
+        } else if (std.mem.eql(u8, name, "until")) {
+            le.until = try zonUntil(arena, zoir, val) orelse {
+                le.bad = le.bad orelse "bad until";
+                continue;
+            };
+        } else if (std.mem.eql(u8, name, "steps")) {
+            const items: ?Zoir.Node.Index.Range = switch (val) {
+                .empty_literal => null,
+                .array_literal => |r| r,
+                else => {
+                    le.bad = le.bad orelse "loop body malformed";
+                    continue;
+                },
+            };
+            switch (try zonEntries(arena, zoir, items, path)) {
+                .ok => |body| le.steps = body,
+                .refused => |reason| return reason,
+            }
+        } else if (le.unknown_key == null) {
+            le.unknown_key = try arena.dupe(u8, name);
+        }
+    }
+    return null;
+}
+
+fn zonUntil(arena: std.mem.Allocator, zoir: Zoir, val: Zoir.Node) error{OutOfMemory}!?Dry {
+    const outer = switch (val) {
+        .struct_literal => |s| s,
+        else => return null,
+    };
+    if (outer.names.len != 1 or !std.mem.eql(u8, outer.names[0].get(zoir), "dry")) return null;
+    const inner = switch (outer.vals.at(0).get(zoir)) {
+        .struct_literal => |s| s,
+        else => return null,
+    };
+    var ledger: ?[]const u8 = null;
+    var key: ?[]const u8 = null;
+    var rounds: ?u32 = null;
+    for (inner.names, 0..) |name_nts, k| {
+        const name = name_nts.get(zoir);
+        const v = inner.vals.at(@intCast(k)).get(zoir);
+        if (std.mem.eql(u8, name, "ledger")) {
+            ledger = try zonString(arena, v) orelse return null;
+        } else if (std.mem.eql(u8, name, "key")) {
+            key = try zonString(arena, v) orelse return null;
+        } else if (std.mem.eql(u8, name, "rounds")) {
+            rounds = zonCount(v) orelse return null;
+        } else return null;
+    }
+    return .{ .ledger = ledger orelse return null, .key = key orelse return null, .rounds = rounds orelse return null };
 }
 
 // ===========================================================================
@@ -408,7 +961,7 @@ pub fn fixedArtifact(kind: Kind) ?[]const u8 {
         .planner => "PLAN.md",
         .executor => "EXEC.md",
         .verifier => "VERIFY.md",
-        .custom, .check => null,
+        .custom, .check, .reviewer, .artifact => null,
     };
 }
 
@@ -896,6 +1449,7 @@ const builtin_product_owner = std.mem.trim(u8, @embedFile("agents/product-owner.
 const builtin_planner = std.mem.trim(u8, @embedFile("agents/planner.md"), ws);
 const builtin_executor = std.mem.trim(u8, @embedFile("agents/executor.md"), ws);
 const builtin_verifier = std.mem.trim(u8, @embedFile("agents/verifier.md"), ws);
+const builtin_reviewer = std.mem.trim(u8, @embedFile("agents/reviewer.md"), ws);
 
 /// Behaviour text only; null for custom kinds.
 pub fn builtInPrompt(kind: Kind) ?[]const u8 {
@@ -904,7 +1458,8 @@ pub fn builtInPrompt(kind: Kind) ?[]const u8 {
         .planner => builtin_planner,
         .executor => builtin_executor,
         .verifier => builtin_verifier,
-        .custom, .check => null,
+        .reviewer => builtin_reviewer,
+        .custom, .check, .artifact => null,
     };
 }
 
@@ -916,7 +1471,9 @@ pub fn replyContract(kind: Kind) ?[]const u8 {
             "{\"objective\": <one precise sentence>, \"acceptance\": <how completion is judged>}.",
         .planner => "Reply with ONLY a JSON object: {\"tasks\": [<task description>, ...]}.",
         .verifier => "Reply with ONLY a JSON object: {\"passed\": true|false, \"reason\": <one sentence>}.",
-        .executor, .custom, .check => null,
+        .reviewer => "Reply with ONLY a JSON object: " ++
+            "{\"verdict\": \"accept\"|\"revise\", \"reason\": <one sentence>, \"must_fix\": [<fix>, ...]}.",
+        .executor, .custom, .check, .artifact => null,
     };
 }
 
@@ -951,8 +1508,12 @@ fn expectRefusal(entries: []const Entry, want: []const u8) !void {
 }
 
 fn expectOk(arena: std.mem.Allocator, entries: []const Entry) ![]Step {
+    return (try expectPipeline(arena, entries)).steps;
+}
+
+fn expectPipeline(arena: std.mem.Allocator, entries: []const Entry) !Pipeline {
     switch (try validate(arena, entries)) {
-        .ok => |steps| return steps,
+        .ok => |p| return p,
         .refused => |reason| {
             std.debug.print("unexpected refusal: {s}\n", .{reason});
             return error.TestUnexpectedRefusal;
@@ -2096,4 +2657,378 @@ test "fixTail keeps at most 200 lines and 32 KiB, from a line start when it can"
     const cut = fixTail(one.items);
     try testing.expect(cut.len <= check_fix_max_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
+// -- loop steps (docs/specs/mission.md "Loop steps") ---------------------------
+
+const research_zon =
+    \\.{ .steps = .{
+    \\    .{ .id = "scoper", .definition = "agents/scoper.md", .tools = true },
+    \\    .{ .loop = .{
+    \\        .id = "rounds", .over = .pass,
+    \\        .until = .{ .dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 } },
+    \\        .max_iterations = 6, .on_cap = .proceed,
+    \\        .steps = .{
+    \\            .{ .id = "planner", .definition = "agents/questions.md" },
+    \\            .{ .loop = .{
+    \\                .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed,
+    \\                .steps = .{
+    \\                    .{ .id = "executor", .definition = "agents/researcher.md" },
+    \\                    .{ .id = "answer-check", .command = "./checks/answer.sh" },
+    \\                    .{ .id = "answer-file", .artifact = .{ .path = "notes/answer.md", .pred = .{ .min_lines = 5 } } },
+    \\                    .{ .id = "reviewer", .definition = "agents/skeptic.md" },
+    \\                },
+    \\            } },
+    \\            .{ .id = "critic", .definition = "agents/gaps.md", .tools = true },
+    \\        },
+    \\    } },
+    \\    .{ .id = "executor", .definition = "agents/integrate.md" },
+    \\    .{ .id = "brief-check", .command = "./checks/brief.sh" },
+    \\    .{ .id = "verifier" },
+    \\} }
+;
+
+test "loops: the research shape flattens in order beside a loop table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try parseZon(testing.allocator, arena, research_zon);
+    const p = try expectPipeline(arena, parsed.entries);
+
+    const want_ids = [_][]const u8{ "scoper", "planner", "executor", "answer-check", "answer-file", "reviewer", "critic", "executor", "brief-check", "verifier" };
+    const want_kinds = [_]Kind{ .custom, .planner, .executor, .check, .artifact, .reviewer, .custom, .executor, .check, .verifier };
+    try testing.expectEqual(want_ids.len, p.steps.len);
+    for (p.steps, want_ids, want_kinds) |s, id, kind| {
+        try testing.expectEqualStrings(id, s.id);
+        try testing.expectEqual(kind, s.kind);
+    }
+    try testing.expect(!p.steps[5].tools); // the reviewer's tool set is fixed, not the executor's
+    try testing.expectEqualStrings("notes/answer.md", p.steps[4].artifact.?.path);
+    try testing.expectEqual(@as(u32, 5), p.steps[4].artifact.?.pred.min_lines);
+
+    try testing.expectEqual(@as(usize, 2), p.loops.len);
+    const rounds = p.loops[0];
+    try testing.expectEqualStrings("rounds", rounds.id);
+    try testing.expectEqual(Over.pass, rounds.over);
+    try testing.expectEqual(@as(usize, 1), rounds.start);
+    try testing.expectEqual(@as(usize, 7), rounds.end);
+    try testing.expectEqual(@as(?usize, null), rounds.parent);
+    try testing.expectEqualStrings("memory/claims.jsonl", rounds.until.?.ledger);
+    try testing.expectEqualStrings("id", rounds.until.?.key);
+    try testing.expectEqual(@as(u32, 2), rounds.until.?.rounds);
+    try testing.expectEqual(@as(u32, 6), rounds.max_iterations);
+    try testing.expectEqual(OnCap.proceed, rounds.on_cap);
+    const answer = p.loops[1];
+    try testing.expectEqualStrings("answer", answer.id);
+    try testing.expectEqual(Over.task, answer.over);
+    try testing.expectEqual(@as(usize, 2), answer.start);
+    try testing.expectEqual(@as(usize, 6), answer.end);
+    try testing.expectEqual(@as(?usize, 0), answer.parent);
+    try testing.expect(answer.until == null);
+    try testing.expectEqual(@as(u32, 3), answer.max_iterations);
+
+    // The CLI pins definitions through the flat view: one per step, in order.
+    const flat = try flatEntries(arena, parsed.entries);
+    try testing.expectEqual(p.steps.len, flat.len);
+    try testing.expectEqualStrings("steps[1].steps[1].steps[3]", flat[5].path);
+    try testing.expectEqualStrings("agents/skeptic.md", flat[5].entry.definition_path.?);
+    try testing.expectEqualStrings("steps[3]", flat[8].path);
+}
+
+test "loops: a pipeline without loops has an empty loop table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const p = try expectPipeline(arena_state.allocator(), &.{ .{ .id = "planner" }, .{ .id = "executor" }, .{ .id = "verifier" } });
+    try testing.expectEqual(@as(usize, 0), p.loops.len);
+    try testing.expect(sameLoops(p.loops, &.{}));
+}
+
+test "loops: reviewer is a known kind only directly inside a task loop" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Outside a task loop the id stays custom, as before loops existed.
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .id = "reviewer" } }, "steps[1]: no definition");
+    const outside = try expectOk(arena, &.{ .{ .id = "executor" }, .{ .id = "reviewer", .definition_path = "r.md", .tools = true } });
+    try testing.expectEqual(Kind.custom, outside[1].kind);
+    try testing.expect(outside[1].tools);
+    // Inside one it has a built-in prompt and needs no definition.
+    const inside = try expectOk(arena, &.{.{ .loop = &.{
+        .id = "answer",
+        .over = .task,
+        .max_iterations = 2,
+        .on_cap = .escalate,
+        .steps = &.{ .{ .id = "executor" }, .{ .id = "check", .command = "true" }, .{ .id = "reviewer" } },
+    } }});
+    try testing.expectEqual(Kind.reviewer, inside[2].kind);
+    try testing.expect(builtInPrompt(.reviewer) != null);
+    try testing.expect(std.mem.indexOf(u8, replyContract(.reviewer).?, "\"must_fix\"") != null);
+}
+
+fn taskLoop(steps: []const Entry) LoopEntry {
+    return .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = steps };
+}
+
+const gate: Entry = .{ .id = "check", .command = "true" };
+const good_body = [_]Entry{ .{ .id = "executor" }, gate, .{ .id = "reviewer" } };
+
+test "loops: every boot refusal names the entry by its nested path" {
+    const L = struct {
+        fn of(le: LoopEntry) Entry {
+            const p = std.testing.allocator.create(LoopEntry) catch unreachable;
+            p.* = le;
+            return .{ .loop = p };
+        }
+    };
+    const cases = [_]struct { loop: LoopEntry, want: []const u8, extra: Entry = .{} }{
+        .{ .loop = .{ .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: loop missing id" },
+        .{ .loop = .{ .id = "a", .steps = &good_body, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: loop missing over" },
+        .{ .loop = .{ .id = "a", .over = .task, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: loop missing steps" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .on_cap = .proceed }, .want = "steps[1]: loop missing max_iterations" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .max_iterations = 3 }, .want = "steps[1]: loop missing on_cap" },
+        .{ .loop = .{ .id = "A", .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: bad id" },
+        .{ .loop = .{ .id = "task", .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: reserved id" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .max_iterations = 0, .on_cap = .proceed }, .want = "steps[1]: loop cap" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &.{}, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: loop body empty" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .proceed, .until = .{ .ledger = "l.jsonl", .key = "id", .rounds = 1 } }, .want = "steps[1]: dry only on a pass loop" },
+        .{ .loop = .{ .id = "a", .over = .pass, .steps = &.{.{ .id = "planner" }}, .max_iterations = 3, .on_cap = .proceed }, .want = "steps[1]: dry only on a pass loop" },
+        .{ .loop = .{ .id = "a", .over = .pass, .steps = &.{.{ .id = "planner" }}, .max_iterations = 3, .on_cap = .proceed, .until = .{ .ledger = "/abs.jsonl", .key = "id", .rounds = 1 } }, .want = "steps[1]: bad until" },
+        .{ .loop = .{ .id = "a", .over = .pass, .steps = &.{.{ .id = "planner" }}, .max_iterations = 3, .on_cap = .proceed, .until = .{ .ledger = "../l.jsonl", .key = "id", .rounds = 1 } }, .want = "steps[1]: bad until" },
+        .{ .loop = .{ .id = "a", .over = .pass, .steps = &.{.{ .id = "planner" }}, .max_iterations = 3, .on_cap = .proceed, .until = .{ .ledger = "l.jsonl", .key = " ", .rounds = 1 } }, .want = "steps[1]: bad until" },
+        .{ .loop = .{ .id = "a", .over = .pass, .steps = &.{.{ .id = "planner" }}, .max_iterations = 3, .on_cap = .proceed, .until = .{ .ledger = "l.jsonl", .key = "id", .rounds = 0 } }, .want = "steps[1]: bad until" },
+        .{ .loop = taskLoop(&.{.{ .id = "executor" }}), .want = "steps[1]: loop has no stop hook" },
+        .{ .loop = taskLoop(&.{gate}), .want = "steps[1]: task loop has no executor" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "reviewer" }, gate }), .want = "steps[1].steps[1]: reviewer before gate" },
+        .{ .loop = taskLoop(&.{ gate, .{ .id = "executor" }, .{ .id = "reviewer" } }), .want = "steps[1].steps[2]: reviewer before gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "reviewer", .tools = false } }), .want = "steps[1].steps[2]: reviewer tools are fixed" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "verifier" } }), .want = "steps[1].steps[2]: verifier inside a loop" },
+        .{ .loop = taskLoop(&.{ .{ .id = "planner" }, .{ .id = "executor" }, gate }), .want = "steps[1].steps[0]: planner inside a loop" },
+        .{ .loop = taskLoop(&.{ .{ .id = "product-owner" }, .{ .id = "executor" }, gate }), .want = "steps[1].steps[0]: product-owner inside a loop" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "file", .artifact = .{ .path = "/x.md", .pred = .exists } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "file", .artifact = .{ .path = "x.md", .pred = .{ .min_rows = 0 } } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "file", .artifact = .{ .path = "x.md" } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "file", .artifact = .{ .bad = true } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "file", .command = "true", .artifact = .{ .path = "x.md", .pred = .exists } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "verifier", .artifact = .{ .path = "x.md", .pred = .exists } } }), .want = "steps[1].steps[1]: bad artifact" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .replan }, .want = "steps[1]: replan with no planner" },
+        .{ .loop = .{ .id = "a", .over = .task, .steps = &good_body, .max_iterations = 3, .on_cap = .proceed, .unknown_key = "until_dry" }, .want = "steps[1]: unknown key \"until_dry\"" },
+        .{ .loop = .{ .bad = "bad over" }, .want = "steps[1]: bad over" },
+        .{ .loop = taskLoop(&good_body), .extra = .{ .id = "answer" }, .want = "steps[1]: unknown key \"id\"" },
+    };
+    for (cases) |c| {
+        var e = L.of(c.loop);
+        defer std.testing.allocator.destroy(e.loop.?);
+        if (c.extra.id) |id| e.id = id;
+        try expectRefusal(&.{ .{ .id = "executor" }, e }, c.want);
+    }
+}
+
+test "loops: nesting is at most a task loop inside a pass loop" {
+    const dry: Dry = .{ .ledger = "l.jsonl", .key = "id", .rounds = 2 };
+    const inner_task: LoopEntry = taskLoop(&good_body);
+    const inner_pass: LoopEntry = .{ .id = "inner", .over = .pass, .until = dry, .max_iterations = 2, .on_cap = .proceed, .steps = &.{.{ .id = "planner" }} };
+    // task in task
+    const outer_task: LoopEntry = .{ .id = "outer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, gate, .{ .loop = &inner_task } } };
+    try expectRefusal(&.{.{ .loop = &outer_task }}, "steps[0].steps[2]: loop nesting");
+    // pass in pass
+    const outer_pass: LoopEntry = .{ .id = "outer", .over = .pass, .until = dry, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, .{ .loop = &inner_pass } } };
+    try expectRefusal(&.{.{ .loop = &outer_pass }}, "steps[0].steps[1]: loop nesting");
+    // pass in task
+    const task_with_pass: LoopEntry = .{ .id = "outer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, gate, .{ .loop = &inner_pass } } };
+    try expectRefusal(&.{.{ .loop = &task_with_pass }}, "steps[0].steps[2]: loop nesting");
+    // duplicate loop id across nesting
+    const same_id_inner: LoopEntry = .{ .id = "outer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &good_body };
+    const dup: LoopEntry = .{ .id = "outer", .over = .pass, .until = dry, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &same_id_inner } } };
+    try expectRefusal(&.{.{ .loop = &dup }}, "steps[0].steps[1]: duplicate loop id");
+    // task in pass is the research shape and validates
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const ok: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &inner_task } } };
+    _ = try expectOk(arena_state.allocator(), &.{ .{ .loop = &ok }, .{ .id = "executor" } });
+    // replan finds a planner earlier in the enclosing pass loop
+    const replan_inner: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .replan, .steps = &good_body };
+    const with_planner: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &replan_inner } } };
+    _ = try expectOk(arena_state.allocator(), &.{ .{ .loop = &with_planner }, .{ .id = "executor" } });
+}
+
+test "loops: an artifact gate outside a task loop refuses" {
+    const file: Entry = .{ .id = "file", .artifact = .{ .path = "x.md", .pred = .exists } };
+    try expectRefusal(&.{ .{ .id = "executor" }, file }, "steps[1]: artifact outside a task loop");
+    const pass: LoopEntry = .{ .id = "r", .over = .pass, .until = .{ .ledger = "l.jsonl", .key = "id", .rounds = 1 }, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, file } };
+    try expectRefusal(&.{.{ .loop = &pass }}, "steps[0].steps[1]: artifact outside a task loop");
+}
+
+test "loops: parseZon reads loops, artifacts and until; bad shapes refuse at their path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = ".{ .steps = .{ .{ .id = \"executor\" }, .{ .loop = .{ .id = \"a\", ";
+    const body = ".steps = .{ .{ .id = \"executor\" }, .{ .id = \"c\", .command = \"true\" } } } } } }";
+    const cases = [_]struct { mid: []const u8, want: []const u8 }{
+        .{ .mid = ".over = .sideways, .max_iterations = 2, .on_cap = .proceed, ", .want = "steps[1]: bad over" },
+        .{ .mid = ".over = .task, .max_iterations = 2, .on_cap = .retry, ", .want = "steps[1]: bad on_cap" },
+        .{ .mid = ".over = .task, .max_iterations = -1, .on_cap = .proceed, ", .want = "steps[1]: loop cap" },
+        .{ .mid = ".over = .task, .max_iterations = \"3\", .on_cap = .proceed, ", .want = "steps[1]: loop cap" },
+        .{ .mid = ".over = .task, .max_iterations = 0, .on_cap = .proceed, ", .want = "steps[1]: loop cap" },
+        .{ .mid = ".over = .task, .max_iterations = 2, .on_cap = .proceed, .until = .{ .wet = 1 }, ", .want = "steps[1]: bad until" },
+        .{ .mid = ".over = .task, .max_iterations = 2, .on_cap = .proceed, .cap = 4, ", .want = "steps[1]: unknown key \"cap\"" },
+    };
+    for (cases) |c| {
+        const zon = try std.mem.concatWithSentinel(arena, u8, &.{ head, c.mid, body }, 0);
+        const out = try parseZon(testing.allocator, arena, zon);
+        try expectRefusal(out.entries, c.want);
+    }
+    // a malformed entry inside a body refuses at parse time with its nested path
+    const nested = try parseZon(testing.allocator, arena,
+        \\.{ .steps = .{ .{ .loop = .{ .id = "a", .over = .task, .max_iterations = 2, .on_cap = .proceed,
+        \\    .steps = .{ .{ .id = "executor" }, .{ .id = 7 } } } } } }
+    );
+    try testing.expectEqualStrings("steps[0].steps[1]: bad id", nested.refused);
+    // pred shapes
+    const preds = try parseZon(testing.allocator, arena,
+        \\.{ .steps = .{ .{ .loop = .{ .id = "a", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = .{
+        \\    .{ .id = "executor" },
+        \\    .{ .id = "f1", .artifact = .{ .path = "a.md", .pred = .exists } },
+        \\    .{ .id = "f2", .artifact = .{ .path = "b.jsonl", .pred = .{ .min_rows = 3 } } },
+        \\    .{ .id = "f3", .artifact = .{ .path = "c.md", .pred = .nonempty } },
+        \\} } } } }
+    );
+    const loop_body = preds.entries[0].loop.?.steps.?;
+    try testing.expect(loop_body[1].artifact.?.pred.? == .exists);
+    try testing.expectEqual(@as(u32, 3), loop_body[2].artifact.?.pred.?.min_rows);
+    try testing.expect(loop_body[3].artifact.?.bad);
+    try expectRefusal(preds.entries, "steps[0].steps[3]: bad artifact");
+    // scratch is released for nested input too
+    _ = try parseZon(testing.allocator, arena, research_zon);
+}
+
+test "loops: samePipeline pins an artifact's path and predicate; sameLoops pins the table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try expectPipeline(arena, (try parseZon(testing.allocator, arena, research_zon)).entries);
+    try testing.expect(samePipeline(base.steps, base.steps));
+    try testing.expect(sameLoops(base.loops, base.loops));
+
+    const steps = try arena.dupe(Step, base.steps);
+    steps[4].artifact = .{ .path = "notes/other.md", .pred = .{ .min_lines = 5 } };
+    try testing.expect(!samePipeline(base.steps, steps));
+    steps[4].artifact = .{ .path = "notes/answer.md", .pred = .{ .min_lines = 6 } };
+    try testing.expect(!samePipeline(base.steps, steps));
+    steps[4].artifact = .{ .path = "notes/answer.md", .pred = .exists };
+    try testing.expect(!samePipeline(base.steps, steps));
+    steps[4].artifact = null;
+    try testing.expect(!samePipeline(base.steps, steps));
+
+    const fields = [_]*const fn (*Loop) void{
+        struct {
+            fn f(l: *Loop) void {
+                l.max_iterations += 1;
+            }
+        }.f,
+        struct {
+            fn f(l: *Loop) void {
+                l.on_cap = .escalate;
+            }
+        }.f,
+        struct {
+            fn f(l: *Loop) void {
+                l.end -= 1;
+            }
+        }.f,
+        struct {
+            fn f(l: *Loop) void {
+                l.until.?.rounds = 3;
+            }
+        }.f,
+        struct {
+            fn f(l: *Loop) void {
+                l.until = null;
+            }
+        }.f,
+        struct {
+            fn f(l: *Loop) void {
+                l.id = "turns";
+            }
+        }.f,
+    };
+    for (fields) |mutate| {
+        const loops = try arena.dupe(Loop, base.loops);
+        mutate(&loops[0]);
+        try testing.expect(!sameLoops(base.loops, loops));
+    }
+    try testing.expect(!sameLoops(base.loops, base.loops[0..1]));
+    try testing.expect(!sameLoops(base.loops, &.{}));
+}
+
+test "loops: stepPath names a flat step by its nested config path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try parseZon(testing.allocator, arena, research_zon);
+    const p = try expectPipeline(arena, parsed.entries);
+    const flat = try flatEntries(arena, parsed.entries);
+    for (flat, 0..) |fe, i| try testing.expectEqualStrings(fe.path, try stepPath(arena, p.loops, i));
+    try testing.expectEqualStrings("steps[2]", try stepPath(arena, &.{}, 2));
+}
+
+test "loops: a failure outside a pass loop never reworks into it; a top-level task loop may take it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dry: Dry = .{ .ledger = "l.jsonl", .key = "id", .rounds = 2 };
+    const inner: LoopEntry = taskLoop(&good_body);
+    const rounds: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &inner } } };
+    const writer: Entry = .{ .id = "writer", .definition_path = "w.md", .tools = true };
+    const check: Entry = .{ .id = "brief-check", .command = "true" };
+
+    // The writer is custom: a check, a verifier or a gate denial after the
+    // loop would send its fix to the researcher inside it.
+    try expectRefusal(&.{ .{ .loop = &rounds }, writer, check, .{ .id = "verifier" } }, "steps[2]: rework target inside a pass loop");
+    try expectRefusal(&.{ .{ .loop = &rounds }, writer, .{ .id = "verifier" } }, "steps[2]: rework target inside a pass loop");
+    try expectRefusal(&.{ .{ .loop = &rounds }, writer }, "steps: last executor inside a pass loop");
+    // An executor before the loop does not help a check after it: the
+    // rework would run the whole loop again.
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .loop = &rounds }, writer, check }, "steps[3]: rework target inside a pass loop");
+    // The writer as an executor after the loop takes every rework.
+    _ = try expectOk(arena, &.{ .{ .loop = &rounds }, .{ .id = "executor", .definition_path = "w.md" }, check, .{ .id = "verifier" } });
+
+    // A check inside the same pass loop may rework into its task loop.
+    const with_check: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &inner }, check } };
+    _ = try expectOk(arena, &.{ .{ .loop = &with_check }, .{ .id = "executor" } });
+
+    // A top-level task loop takes a verifier's or a gate's fix task.
+    const p = try expectPipeline(arena, &.{ .{ .id = "planner" }, .{ .loop = &inner }, .{ .id = "verifier" } });
+    try testing.expectEqual(@as(?usize, 1), verifyReworkTarget(p.steps, 4));
+    try testing.expectEqual(@as(?usize, 1), gateReworkTarget(p.steps));
+}
+
+test "loops: replan needs a planner in the task loop's own scope; rework never leaves a pass loop; {task} is the only placeholder" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dry: Dry = .{ .ledger = "l.jsonl", .key = "id", .rounds = 2 };
+    const replan: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .replan, .steps = &good_body };
+    // The only planner sits outside the pass loop that holds the task loop:
+    // replanning there would leave the pass loop.
+    const rounds: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "critic", .definition_path = "c.md" }, .{ .loop = &replan } } };
+    try expectRefusal(&.{ .{ .id = "planner" }, .{ .loop = &rounds }, .{ .id = "executor" } }, "steps[1].steps[1]: replan with no planner");
+    // A planner in an earlier pass loop does not count either.
+    const earlier: LoopEntry = .{ .id = "early", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .id = "executor" } } };
+    try expectRefusal(&.{ .{ .loop = &earlier }, .{ .id = "executor" }, .{ .loop = &replan } }, "steps[2]: replan with no planner");
+    // A top-level task loop replans to a top-level planner.
+    _ = try expectOk(arena, &.{ .{ .id = "planner" }, .{ .loop = &replan } });
+
+    // A check in a pass loop body whose rework target sits before the loop
+    // would leave the loop and re-enter it at the start.
+    const leaves: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .id = "c", .command = "true" } } };
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .loop = &leaves }, .{ .id = "executor" } }, "steps[1].steps[1]: rework target outside its pass loop");
+
+    // `{task}` is the only placeholder an artifact path may carry.
+    const typo: Entry = .{ .id = "f", .artifact = .{ .path = "notes/q{tsk}.md", .pred = .exists } };
+    try expectRefusal(&.{.{ .loop = &taskLoop(&.{ .{ .id = "executor" }, typo }) }}, "steps[0].steps[1]: bad artifact");
+    const open_brace: Entry = .{ .id = "f", .artifact = .{ .path = "notes/q{task.md", .pred = .exists } };
+    try expectRefusal(&.{.{ .loop = &taskLoop(&.{ .{ .id = "executor" }, open_brace }) }}, "steps[0].steps[1]: bad artifact");
+    const per_task: Entry = .{ .id = "f", .artifact = .{ .path = "notes/q{task}-{task}.md", .pred = .exists } };
+    _ = try expectOk(arena, &.{.{ .loop = &taskLoop(&.{ .{ .id = "executor" }, per_task }) }});
 }

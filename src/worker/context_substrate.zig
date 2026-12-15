@@ -120,7 +120,8 @@ pub fn assembleContent(
             );
         },
         // `check` never comes out of `kindOf`: a command step runs no turn.
-        .custom, .check => return finish(arena, step, budget, m.objective, &.{}, tail),
+        // kindOf never yields the loop-only kinds; they read as custom here.
+        .custom, .check, .reviewer, .artifact => return finish(arena, step, budget, m.objective, &.{}, tail),
     }
 }
 
