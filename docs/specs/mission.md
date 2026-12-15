@@ -47,6 +47,7 @@ disk.
   model, use a different id.
 - **Order is free and ids may repeat.** Each entry is its own occurrence,
   with its own `.definition` and `.tools`.
+- **Loops.** An entry may be a loop over a body of entries; see "Loop steps".
 - **Kinds.** The id decides the step kind: `product-owner`, `planner`,
   `executor` and `verifier` are the known kinds; any other id is `custom`.
   An entry with `.command` is the `check` kind whatever its id (the id must
@@ -372,6 +373,257 @@ lets its exit code decide.
 - **Wire.** The start request carries a command step as
   `{"id","command"[,"timeout_ms"]}` and nothing else (no `tools`, `system`
   or `definition_sha256`). The worker applies the same refusals as the CLI.
+
+## Loop steps
+
+Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
+Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
+and travels byte for byte as before.
+
+```zig
+.steps = .{
+    .{ .id = "scoper", .definition = "agents/scoper.md", .tools = true },
+    .{ .loop = .{
+        .id = "rounds", .over = .pass,
+        .until = .{ .dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 } },
+        .max_iterations = 6, .on_cap = .proceed,
+        .steps = .{
+            .{ .id = "planner", .definition = "agents/questions.md" },
+            .{ .loop = .{
+                .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed,
+                .steps = .{
+                    .{ .id = "executor", .definition = "agents/researcher.md" },
+                    .{ .id = "answer-check", .command = "./checks/answer.sh" },
+                    .{ .id = "answer-file", .artifact = .{ .path = "notes/q{task}.md", .pred = .{ .min_lines = 5 } } },
+                    .{ .id = "reviewer", .definition = "agents/skeptic.md" },
+                },
+            } },
+            .{ .id = "critic", .definition = "agents/gaps.md", .tools = true },
+        },
+    } },
+    .{ .id = "executor", .definition = "agents/integrate.md" },   // the writer
+    .{ .id = "brief-check", .command = "./checks/brief.sh" },
+    .{ .id = "verifier" },
+},
+```
+
+The writer is an `executor` occurrence after the loop so that a failed
+`brief-check`, a failed verify or a gate denial has a rework target that
+does not re-run the research (see "Rework and loops").
+
+### Shape
+
+- **Loop entry.** `.{ .loop = .{ ... } }` and no other key. Inside it:
+  `.id` (`[a-z0-9-]{1,32}`, not reserved, unique among loops), `.over`
+  (`.task` or `.pass`), `.steps` (a non-empty body of ordinary entries),
+  `.max_iterations` (integer ≥ 1), `.on_cap` (`.escalate`, `.replan` or
+  `.proceed`; `.replan` needs a `planner` earlier in the loop's own scope:
+  the enclosing pass loop's body, or the top level for a top-level loop) and, on a pass loop only, `.until`.
+- **`.until`** is `.{ .dry = .{ .ledger, .key, .rounds } }`: `.ledger` a
+  relative workspace path with no `..` component, `.key` a non-blank field
+  name, `.rounds` an integer ≥ 1. A pass loop requires it; a task loop
+  refuses it.
+- **Artifact gate.** `.{ .id, .artifact = .{ .path, .pred } }`, with `.pred`
+  `.exists`, `.{ .min_lines = n }` or `.{ .min_rows = n }` (n ≥ 1; rows are
+  non-blank JSONL lines that parse as JSON objects). Kind `artifact`; no
+  definition, no tools, no command; the id must not be a role id. The path
+  has the ledger's shape rule; the driver replaces each `{task}` in it with
+  the current task's 1-based index and resolves it with `Workspace.resolve`,
+  so a per-task file (`notes/q{task}.md`) is checked per task instead of
+  passing on the file an earlier task wrote. `{task}` is the only
+  placeholder; any other brace refuses. Allowed only directly inside a
+  task loop body.
+- **Nesting.** A pass loop may hold task loops; a task loop holds no loop;
+  a pass loop holds no pass loop. Depth is at most 2.
+- **Representation.** `validate` flattens the bodies in order into the usual
+  `[]Step` and returns a loop table beside it:
+  `Loop{ id, over, start, end, parent, until, max_iterations, on_cap }`, with
+  `[start, end)` the body span in the flat list and `parent` the index of the
+  enclosing loop. The cursor, `step_runs`, the policy step ids and the TUI
+  index the flat list as before. Re-entering a body is a cursor move.
+- **Wire and store.** The start request carries the nested form
+  (`{"loop":{"id","over","max_iterations","on_cap","until"?,"steps":[...]}}`,
+  `{"id","artifact":{"path","pred"}}`); the worker validates it with the same
+  rules. `mission.json` keeps the flat `pipeline` plus a `loops` array. Both
+  keys appear only when a loop exists.
+- **Refusal paths.** A reason names the entry by its path in the nested
+  config: `steps[1].steps[1].steps[2]: ...`. A loop entry is
+  `steps[i]`; its body entries are `steps[i].steps[j]`.
+
+### Kinds inside loops
+
+- **`reviewer`** is a known kind only directly inside a task loop body.
+  Anywhere else the id `reviewer` stays `custom`, as before this change. A
+  reviewer has a built-in prompt (`agents/reviewer.md`), may carry a
+  `.definition`, and refuses `.tools` (its tool set is fixed: `read_file`,
+  `grep`, `glob`). Reply contract:
+  `{"verdict":"accept"|"revise","reason":"...","must_fix":["..."]}`, parsed
+  fail closed (a reply that does not parse is `revise` with the parse error
+  as `must_fix`, and is kept as `REJECTED-reviewer.md`). Its input is the
+  current task, the outputs of this iteration's gates and the artifacts
+  written in this iteration, never the executor transcript.
+- **`planner` inside a pass loop** may return `{"tasks":[]}`. Everywhere
+  else the contract stays 1–32 tasks. A planner inside a pass loop replaces
+  the unfinished tasks as today, and capped tasks stay.
+- **Gates** are `check` and `artifact` steps directly inside a task loop
+  body, plus a pass loop's `.until`. Inside a task loop a failing gate fails
+  the iteration (below); it does not rework.
+
+### Task loop (`.over = .task`)
+
+- The cursor reaches the body with unfinished tasks; the loop runs on the
+  first unfinished task at iteration 1.
+- An iteration runs the body in order. The executor runs this task only.
+- **Pass:** every gate in the iteration passed and the reviewer (if any)
+  said `accept`. The task is marked done (only here: the executor's
+  `end_turn` alone never marks a task in a task loop done) and the loop moves
+  to the next unfinished task at iteration 1.
+- **Fail:** a gate failed (the rest of the body is skipped) or the reviewer
+  said `revise`. The next iteration's executor gets the last 200 lines of the
+  failing gate's output, or `reason` and `must_fix`.
+- **Cap** (`max_iterations` failed iterations on one task): `.escalate`
+  ends the mission `failed` (`escalated`, detail names the loop and task);
+  `.replan` sends the cursor to the nearest `planner` before the loop with
+  the last feedback (refused at boot when there is none); `.proceed` marks
+  the task `capped` and moves on.
+- No unfinished task left: the cursor leaves the loop at `end`.
+- Inside a command gate the env carries `ZYGOS_LOOP_ID`,
+  `ZYGOS_LOOP_ITERATION` and `ZYGOS_TASK_INDEX` (1-based).
+
+### Pass loop (`.over = .pass`)
+
+- At `end` the driver runs the dry gate: it reads the ledger (JSONL), takes
+  every row's `.key` value, and appends each value not yet seen to
+  `<planning>/loops/<id>/seen.txt`. The set is append-only and filled at
+  find time, so a key whose row was later rejected or deleted stays seen.
+- A pass that adds no new key is dry; `dry_streak` counts consecutive dry
+  passes and resets on a pass with a new key. A missing ledger is zero rows.
+  A non-blank line that is not a JSON object, or a row without the key as a
+  string, fails the gate closed: the pass is not dry, and the failure text
+  rides the next pass as planner feedback.
+- `dry_streak == rounds` leaves the loop (`why: dry`). Otherwise the cursor
+  returns to `start` for the next pass, until `max_iterations` passes, then
+  `.on_cap` applies (`.proceed` leaves the loop and records
+  `loop <id> capped after N passes, not dry` in `LOOP.md`).
+- A planner returning `[]` gives a pass with no executor turn.
+- The mission budget and `max_role_turns` stay stacked on top. A loop config
+  never raises `max_role_turns`; a long run sets `ZYGOS_MAX_ROLE_TURNS`.
+
+### Tasks
+
+- A task is `pending`, `done` or `capped`. `capped` counts as finished for
+  `firstUnfinished` and `replaceUnfinished` (no later executor re-runs it, a
+  repeated planner does not erase it) and not as done for `tasks_done`.
+  `PLAN.md` renders it `- [~]`.
+
+### Rework and loops
+
+The rework targets (`checkReworkTarget`, `verifyReworkTarget`,
+`gateReworkTarget`) are unchanged; boot makes sure none of them leads back
+into a pass loop:
+
+- A check outside every task loop, and a verifier, refuse at boot when
+  their rework target sits in a pass loop that does not also hold them
+  (`rework target inside a pass loop`). Reworking there would run the whole
+  loop again.
+- The reverse: a check in a pass loop body whose rework target sits before
+  that loop refuses (`rework target outside its pass loop`); the rework would
+  leave the loop and re-enter it at its start with a stale iteration count.
+- The last executor of the list (the gate-denial target) must not sit in a
+  pass loop (`steps: last executor inside a pass loop`).
+- So a research pipeline puts its writer as an `executor` occurrence after
+  the pass loop.
+- A target inside a task loop that is outside every pass loop is allowed.
+  The driver sends the cursor to that loop's `start` with the appended fix
+  task as the first unfinished task, so the fix runs through the loop's
+  gates and reviewer like any task. A target inside a task loop within the
+  same pass loop as the failing check is allowed the same way.
+- **The writer's arrival (L2).** An `executor` occurrence after a loop
+  arrives with every task finished. Today's rule would append a fix task
+  built from the artifacts since the previous executor (the critic's
+  output), which is the wrong input for integration. After a loop the
+  arrival appends one task carrying the objective and `LOOP.md` plus the
+  loop's artifact paths instead; a rework fix task arriving there runs as
+  today.
+- **One id, one ladder.** The writer and the researcher share the id
+  `executor`, so they share one route ladder and both append to `EXEC.md`.
+  Giving the writer another model needs per-occurrence routes, which stay out
+  of scope here (Z-18 `route::select` is the next milestone).
+
+### Persistence, resume, consumers
+
+- `mission.json` gains `loops`: per loop `{id, iteration, dry_streak,
+  task_index, capped}`. Each iteration appends a JSON line to
+  `<planning>/loops/<id>.jsonl` (iteration, task, step, gate exit, verdict,
+  new keys, tokens); `LOOP.md` is the readable roll-up later steps read.
+- The loop table (ids, over, spans, until, caps, on_cap) and each artifact
+  gate's path and predicate are pinned with the pipeline. Resume refuses on
+  any change (`pipeline changed since start`) and otherwise continues at the
+  persisted cursor, iteration and dry streak.
+- Trace: `loop_iteration {loop, iteration, task?, outcome, new_keys,
+  dry_streak}` with outcome `pass|revise|gate_failed|dry|new`, and
+  `loop_end {loop, why: dry|passed|cap, iterations}`. Shown by
+  `zygos mission trace`, the TUI band, AG-UI (`zygos.loop_*`) and
+  `mission status`. The campaign arm identity covers the loop config.
+
+### Boot refusals (loops)
+
+| Condition | Reason |
+|---|---|
+| a loop entry with a key besides `.loop`, or an unknown key inside it | `<path>: unknown key "<k>"` |
+| a loop missing `.id`, `.over`, `.steps`, `.max_iterations` or `.on_cap` | `<path>: loop missing <key>` |
+| a loop id that is bad, reserved or repeats another loop's id | `<path>: bad id` / `reserved id` / `duplicate loop id` |
+| `.over` / `.on_cap` not one of its values | `<path>: bad over` / `bad on_cap` |
+| `.steps` empty | `<path>: loop body empty` |
+| `.max_iterations` < 1 or not an integer | `<path>: loop cap` |
+| `.until` on a task loop, or a pass loop without one | `<path>: dry only on a pass loop` |
+| `.until` malformed (path shape, blank key, rounds < 1) | `<path>: bad until` |
+| a task loop with no `check` or `artifact` step directly in its body | `<path>: loop has no stop hook` |
+| a task loop with no `executor` directly in its body | `<path>: task loop has no executor` |
+| a reviewer before the first gate after the executor in a task loop | `<path>: reviewer before gate` |
+| `.tools` on a reviewer | `<path>: reviewer tools are fixed` |
+| a loop in a task loop, or a pass loop in a pass loop | `<path>: loop nesting` |
+| a `verifier` in any loop, or a `planner` / `product-owner` in a task loop | `<path>: <kind> inside a loop` |
+| an `.artifact` outside a task loop body | `<path>: artifact outside a task loop` |
+| `.artifact` malformed (path shape, unknown pred, n < 1) or next to `.definition`/`.tools`/`.command`, or on a role id | `<path>: bad artifact` |
+| `.on_cap = .replan` with no `planner` earlier in the loop's own scope | `<path>: replan with no planner` |
+| a check (outside task loops) or verifier whose rework target is in a pass loop that does not hold it | `<path>: rework target inside a pass loop` |
+| a check in a pass loop body whose rework target sits before that loop | `<path>: rework target outside its pass loop` |
+| an artifact path with a brace other than `{task}` | `<path>: bad artifact` |
+| the last executor of the list inside a pass loop | `steps: last executor inside a pass loop` |
+| a reviewer whose route's first rung is the same provider and model as the executor's in that loop (CLI, against `.routes`) | `<path>: reviewer shares the executor's model` |
+
+### Kinds after load (L2, L4)
+
+`reviewer` and `artifact` depend on position, not only on the id. Code that
+re-derives a kind with `kindOf(id)` sees a reviewer as a definition-less
+custom step. So the store persists the `artifact` field and the `loops`
+table and rebuilds kinds from them on load. Context assembly and the
+reviewer's tool set key off `step.kind`, never `kindOf(step.role)`. A
+reviewer's `step.tools` is false; its read-only tool set is granted by kind.
+
+Until the loop driver lands, the CLI and the worker refuse any loop
+(`<path>: loop steps are not run by this build`) rather than run its body
+once as a straight line.
+
+### Test contract (RED first)
+
+- **L1** pure and CLI: loop entries parse from zon and the start request;
+  every refusal above with its path; the flat list and loop table for the
+  research shape; a definition inside a nested body is pinned; a pipeline
+  without loops parses, travels and persists byte-identical.
+- **L2** driver, fake provider: gate fails twice then passes, task done;
+  `revise` carries `must_fix`; a never-passing gate never marks the task
+  done; cap `escalate` / `replan` / `proceed`; rework after a loop never
+  re-enters it.
+- **L3** driver, scripted ledger: new-key counts 5, 2, 0, 0 stop after 2
+  dry passes; a rejected key seen again does not reset the streak; `[]` is
+  dry; a malformed row fails closed; `max_iterations` caps.
+- **L4** resume mid-loop at the same iteration and streak; a changed loop
+  shape refuses.
+- **L5** trace, TUI, AG-UI, status, campaign identity.
+- **L6** `test/e2e/loop/run.sh`: the shape above reaches `gating` offline
+  against a localhost stub with at least 2 passes and a dry exit.
 
 ## Store (V2) — `src/worker/mission_store.zig`
 
