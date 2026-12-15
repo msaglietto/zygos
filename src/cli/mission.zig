@@ -153,14 +153,10 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
                 eprint("mission: invalid .steps in {s}: {s}\n", .{ zon_path, reason });
                 return 2;
             }
-            // Loop bodies need the loop driver (issue #59, L2+); refuse here,
+            // Pass loops need the dry gate (issue #59, L3); refuse here,
             // before any worker starts, as the worker would.
-            if (p.loops.len > 0) {
-                // The first loop is top-level: its path is the first segment
-                // of its first body step's.
-                const inner = zygos.mission.pipeline.stepPath(gpa, p.loops, p.loops[0].start) catch return oom();
-                const at = inner[0 .. std.mem.indexOfScalar(u8, inner, '.') orelse inner.len];
-                eprint("mission: invalid .steps in {s}: {s}: loop steps are not run by this build\n", .{ zon_path, at });
+            if (zygos.mission.pipeline.unrunLoop(gpa, p.loops) catch return oom()) |at| {
+                eprint("mission: invalid .steps in {s}: {s}: pass loops are not run by this build\n", .{ zon_path, at });
                 return 2;
             }
             loops = p.loops;

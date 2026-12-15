@@ -173,8 +173,10 @@ fn serialize(gpa: std.mem.Allocator, m: *const mission_mod.Mission) StoreError![
         task_parts.deinit(gpa);
     }
     for (m.tasks) |t| {
-        const part = std.fmt.allocPrint(gpa, "{{\"desc\":{f},\"done\":{}}}", .{
-            json.fmt(t.desc, .{}), t.done,
+        // `capped` only when set: a mission without loops writes the bytes it
+        // always wrote.
+        const part = std.fmt.allocPrint(gpa, "{{\"desc\":{f},\"done\":{}{s}}}", .{
+            json.fmt(t.desc, .{}), t.done, if (t.capped) ",\"capped\":true" else "",
         }) catch return error.OutOfMemory;
         errdefer gpa.free(part);
         task_parts.append(gpa, part) catch return error.OutOfMemory;
@@ -358,6 +360,7 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         if (strField(tv.object, "desc") == null) return error.Corrupt;
         const done = tv.object.get("done") orelse return error.Corrupt;
         if (done != .bool) return error.Corrupt;
+        if (tv.object.get("capped")) |cv| if (cv != .bool) return error.Corrupt;
     }
 
     const mission_id = gpa.dupe(u8, strField(obj, "mission_id") orelse return error.Corrupt) catch
@@ -387,6 +390,7 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         tasks[i] = .{
             .desc = gpa.dupe(u8, strField(tv.object, "desc").?) catch return error.OutOfMemory,
             .done = tv.object.get("done").?.bool,
+            .capped = if (tv.object.get("capped")) |cv| cv.bool else false,
         };
         built += 1;
     }
@@ -856,4 +860,35 @@ test "a malformed command_sha256 pin is Corrupt" {
         try store.writeArtifact(testing.allocator, state_file, text);
         try testing.expectError(error.Corrupt, store.load(testing.allocator));
     }
+}
+
+test "a capped task round-trips; files without one never mention capped; a non-bool capped is Corrupt" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+
+    var m = sampleMission();
+    var tasks = [_]mission_mod.Task{
+        .{ .desc = "q one", .done = true },
+        .{ .desc = "q two", .capped = true },
+    };
+    m.tasks = &tasks;
+    try store.save(testing.allocator, &m);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expect(got.tasks[1].capped);
+    try testing.expect(!got.tasks[1].done);
+    try testing.expect(!got.tasks[0].capped);
+
+    var plain = sampleMission();
+    try store.save(testing.allocator, &plain);
+    const plain_text = try store.readArtifact(testing.allocator, state_file);
+    defer testing.allocator.free(plain_text);
+    try testing.expect(std.mem.indexOf(u8, plain_text, "capped") == null);
+
+    const bad = try std.mem.replaceOwned(u8, testing.allocator, plain_text, "\"done\":true", "\"done\":true,\"capped\":1");
+    defer testing.allocator.free(bad);
+    try testing.expect(!std.mem.eql(u8, bad, plain_text));
+    try store.writeArtifact(testing.allocator, state_file, bad);
+    try testing.expectError(error.Corrupt, store.load(testing.allocator));
 }

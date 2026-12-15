@@ -158,7 +158,23 @@ pub const ToolsWorker = struct {
         var ws = self.ws;
         ws.shell_timeout_ms = @intCast(limit);
 
-        const result = ops.bash(self.gpa, ws, command) catch |err| return opError(arena, err);
+        // `env` (a loop gate's ZYGOS_LOOP_* values) is exported ahead of the
+        // command; a name that is not a shell identifier or a value that is
+        // not a string is malformed, never dropped.
+        const full = if (obj.get("env")) |env| blk: {
+            if (env != .object) return error.Failed;
+            var prefix: std.ArrayList(u8) = .empty;
+            var it = env.object.iterator();
+            while (it.next()) |kv| {
+                if (!envName(kv.key_ptr.*) or kv.value_ptr.* != .string) return error.Failed;
+                const quoted = ops.shQuote(arena, kv.value_ptr.string) catch return error.OutOfMemory;
+                try prefix.print(arena, "export {s}={s}\n", .{ kv.key_ptr.*, quoted });
+            }
+            try prefix.appendSlice(arena, command);
+            break :blk prefix.items;
+        } else command;
+
+        const result = ops.bash(self.gpa, ws, full) catch |err| return opError(arena, err);
         defer self.gpa.free(result.output);
         // Lossy: the JSON writer sends invalid UTF-8 as a number array, and a
         // passing check must not turn into an unreadable reply over one stray byte.
@@ -271,6 +287,14 @@ pub const ToolsWorker = struct {
         return arena.dupe(u8, "{\"ok\":true}");
     }
 };
+
+fn envName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
 
 fn opError(arena: std.mem.Allocator, err: ops.OpsError) error{ Failed, OutOfMemory }![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -469,6 +493,29 @@ test "check function: runs the command with the caller's limit, which is require
 
     // No limit, a zero limit and a non-number are malformed, never "no limit".
     for ([_][]const u8{ "{\"command\":\"true\"}", "{\"command\":\"true\",\"timeout_ms\":0}", "{\"command\":\"true\",\"timeout_ms\":\"9\"}" }) |body| {
+        const bad = try h.caller.call(ops.check_function, body);
+        defer bad.deinit(testing.allocator);
+        try testing.expect(bad == .err);
+    }
+}
+
+test "check function: an env object reaches the command as exported variables; a bad name or value is malformed" {
+    var h = try Harness.init(testing.allocator);
+    defer h.deinit();
+    const ok = try h.caller.call(ops.check_function,
+        \\{"command":"echo \"$ZYGOS_LOOP_ID|$ZYGOS_TASK_INDEX\"; sh -c 'echo child:$ZYGOS_LOOP_ID'","timeout_ms":5000,"env":{"ZYGOS_LOOP_ID":"it's answer","ZYGOS_TASK_INDEX":"2"}}
+    );
+    defer ok.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "\"exit_code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, ok.ok, "it's answer|2\\nchild:it's answer") != null);
+
+    for ([_][]const u8{
+        "{\"command\":\"true\",\"timeout_ms\":5000,\"env\":[]}",
+        "{\"command\":\"true\",\"timeout_ms\":5000,\"env\":{\"A\":1}}",
+        "{\"command\":\"true\",\"timeout_ms\":5000,\"env\":{\"A;rm\":\"x\"}}",
+        "{\"command\":\"true\",\"timeout_ms\":5000,\"env\":{\"\":\"x\"}}",
+        "{\"command\":\"true\",\"timeout_ms\":5000,\"env\":{\"1A\":\"x\"}}",
+    }) |body| {
         const bad = try h.caller.call(ops.check_function, body);
         defer bad.deinit(testing.allocator);
         try testing.expect(bad == .err);

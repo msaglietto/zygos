@@ -926,7 +926,7 @@ pub fn planText(arena: std.mem.Allocator, tasks: []const Task) error{OutOfMemory
     var md: std.ArrayList(u8) = .empty;
     try md.appendSlice(arena, "# Plan\n\n");
     for (tasks) |t| {
-        try md.appendSlice(arena, if (t.done) "- [x] " else "- [ ] ");
+        try md.appendSlice(arena, if (t.done) "- [x] " else if (t.capped) "- [~] " else "- [ ] ");
         try md.appendSlice(arena, try taskLabel(arena, t.desc));
         try md.append(arena, '\n');
     }
@@ -1168,8 +1168,9 @@ pub fn appendTask(arena: std.mem.Allocator, tasks: []const Task, task: Task) err
 
 // -- executor rule -------------------------------------------------------------
 
+/// A capped task counts as finished.
 pub fn firstUnfinished(tasks: []const Task) ?usize {
-    for (tasks, 0..) |t, i| if (!t.done) return i;
+    for (tasks, 0..) |t, i| if (!t.done and !t.capped) return i;
     return null;
 }
 
@@ -1191,12 +1192,16 @@ pub const Arrival = struct {
     plan_md: ?[]const u8,
 };
 
-/// What the cursor does on arriving at an `executor` occurrence.
+/// What the cursor does on arriving at an `executor` occurrence. An executor
+/// whose previous executor sits in a loop is the loop's writer: with every
+/// task finished it gets one integration task (the objective, `LOOP.md` and
+/// the loop's files) instead of a fix task over the steps since.
 pub fn arriveAtExecutor(
     arena: std.mem.Allocator,
     objective: []const u8,
     tasks: []const Task,
     steps: []const Step,
+    loops: []const Loop,
     step_index: usize,
     runs: StepRuns,
 ) error{OutOfMemory}!Arrival {
@@ -1207,13 +1212,50 @@ pub fn arriveAtExecutor(
     if (firstUnfinished(tasks)) |i| {
         return .{ .entry = .run_unfinished, .tasks = try arena.dupe(Task, tasks), .task_index = i, .plan_md = null };
     }
-    const sources = try fixSources(arena, steps, step_index, runs);
+    const task = if (writerLoop(loops, steps, step_index)) |li|
+        try integrationTask(arena, objective, steps, loops[li], tasks.len)
+    else
+        try artifactsTask(arena, try fixSources(arena, steps, step_index, runs));
     return .{
         .entry = .fix_appended,
-        .tasks = try appendTask(arena, tasks, try artifactsTask(arena, sources)),
+        .tasks = try appendTask(arena, tasks, task),
         .task_index = tasks.len,
         .plan_md = null,
     };
+}
+
+/// The loop holding the previous executor of an executor outside every loop.
+fn writerLoop(loops: []const Loop, steps: []const Step, step_index: usize) ?usize {
+    if (loopOf(loops, step_index) != null) return null;
+    const prev = lastExecutorBefore(steps, step_index) orelse return null;
+    return loopOf(loops, prev);
+}
+
+/// The innermost loop whose body holds step `i`.
+fn loopOf(loops: []const Loop, i: usize) ?usize {
+    var found: ?usize = null;
+    for (loops, 0..) |l, li| {
+        if (i >= l.start and i < l.end) found = li;
+    }
+    return found;
+}
+
+pub const loop_artifact = "LOOP.md";
+
+fn integrationTask(arena: std.mem.Allocator, objective: []const u8, steps: []const Step, loop: Loop, task_count: usize) error{OutOfMemory}!Task {
+    var desc: std.ArrayList(u8) = .empty;
+    try desc.print(arena, "Integrate the loop results: {s}\n\nThe loop's roll-up is {s} (below).", .{ objective, loop_artifact });
+    var listed = false;
+    for (steps[loop.start..loop.end]) |s| {
+        const a = s.artifact orelse continue;
+        if (!listed) try desc.appendSlice(arena, " Files the loop wrote, one per task (read them):");
+        listed = true;
+        for (1..task_count + 1) |n| {
+            try desc.appendSlice(arena, "\n- ");
+            try desc.appendSlice(arena, try expandTask(arena, a.path, n));
+        }
+    }
+    return .{ .desc = desc.items };
 }
 
 pub const AfterTask = union(enum) {
@@ -1235,14 +1277,113 @@ pub const Replan = struct {
     task_index: usize,
 };
 
-/// A planner occurrence's tasks replace the unfinished tasks; done tasks stay
-/// done (with their results), ahead of the new ones.
+/// A planner occurrence's tasks replace the unfinished tasks; done and capped
+/// tasks stay (with their results), ahead of the new ones.
 pub fn replaceUnfinished(arena: std.mem.Allocator, tasks: []const Task, new_descs: []const []const u8) error{OutOfMemory}!Replan {
     var out: std.ArrayList(Task) = .empty;
-    for (tasks) |t| if (t.done) try out.append(arena, t);
+    for (tasks) |t| if (t.done or t.capped) try out.append(arena, t);
     const first_new = out.items.len;
     for (new_descs) |d| try out.append(arena, .{ .desc = d });
     return .{ .tasks = out.items, .task_index = first_new };
+}
+
+// -- task loops (docs/specs/mission.md "Loop steps") -----------------------------
+
+/// The task loop whose body holds step `i`. Task loops hold no loop, so the
+/// body is flat.
+pub fn taskLoopOf(loops: []const Loop, i: usize) ?usize {
+    for (loops, 0..) |l, li| {
+        if (l.over == .task and i >= l.start and i < l.end) return li;
+    }
+    return null;
+}
+
+/// The task loop whose body starts at step `i`.
+pub fn taskLoopStartingAt(loops: []const Loop, i: usize) ?usize {
+    for (loops, 0..) |l, li| {
+        if (l.over == .task and l.start == i) return li;
+    }
+    return null;
+}
+
+pub const BodyNext = union(enum) {
+    /// Run this body step next: same task, same iteration.
+    next: usize,
+    /// The last body step passed: the task passed.
+    task_passed,
+};
+
+/// Where the cursor goes after body step `step_index` passed.
+pub fn afterBodyStep(loop: Loop, step_index: usize) BodyNext {
+    return if (step_index + 1 < loop.end) .{ .next = step_index + 1 } else .task_passed;
+}
+
+/// A rework target inside a task loop lands at the loop's start, so the fix
+/// task runs through the loop's gates and reviewer like any task.
+pub fn reworkLanding(loops: []const Loop, target: usize) usize {
+    const li = taskLoopOf(loops, target) orelse return target;
+    return loops[li].start;
+}
+
+/// `.on_cap = .replan`: the nearest planner before loop `li` in the loop's own
+/// scope (its parent's body, or the top level). Null cannot pass validation.
+pub fn replanTarget(steps: []const Step, loops: []const Loop, li: usize) ?usize {
+    var i = loops[li].start;
+    while (i > 0) {
+        i -= 1;
+        if (steps[i].kind == .planner and loopOf(loops, i) == loops[li].parent) return i;
+    }
+    return null;
+}
+
+/// The path of the top-level entry holding the first pass loop, which this
+/// build does not run yet (issue #59, L3); null when every loop is a task loop.
+pub fn unrunLoop(arena: std.mem.Allocator, loops: []const Loop) error{OutOfMemory}!?[]const u8 {
+    for (loops) |l| {
+        if (l.over != .pass) continue;
+        const inner = try stepPath(arena, loops, l.start);
+        return inner[0 .. std.mem.indexOfScalar(u8, inner, '.') orelse inner.len];
+    }
+    return null;
+}
+
+/// `{task}` replaced by `n`, the 1-based task index. Caller owns the result.
+pub fn expandTask(gpa: std.mem.Allocator, path: []const u8, n: usize) error{OutOfMemory}![]u8 {
+    var buf: [20]u8 = undefined;
+    const num = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
+    return std.mem.replaceOwned(u8, gpa, path, "{task}", num);
+}
+
+/// Null when `pred` holds over `content` (the file exists); otherwise why
+/// not. A `min_rows` line that is not a JSON object fails closed.
+pub fn predFails(arena: std.mem.Allocator, pred: Pred, content: []const u8) error{OutOfMemory}!?[]const u8 {
+    switch (pred) {
+        .exists => return null,
+        .min_lines => |want| {
+            var n: usize = 0;
+            var it = std.mem.splitScalar(u8, content, '\n');
+            while (it.next()) |line| {
+                if (std.mem.trim(u8, line, ws).len > 0) n += 1;
+            }
+            if (n >= want) return null;
+            return try std.fmt.allocPrint(arena, "has {d} {s}, needs at least {d}", .{ n, if (n == 1) "line" else "lines", want });
+        },
+        .min_rows => |want| {
+            var n: usize = 0;
+            var line_no: usize = 0;
+            var it = std.mem.splitScalar(u8, content, '\n');
+            while (it.next()) |line| {
+                line_no += 1;
+                if (std.mem.trim(u8, line, ws).len == 0) continue;
+                const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch
+                    return try std.fmt.allocPrint(arena, "line {d} is not a JSON object", .{line_no});
+                if (v != .object) return try std.fmt.allocPrint(arena, "line {d} is not a JSON object", .{line_no});
+                n += 1;
+            }
+            if (n >= want) return null;
+            return try std.fmt.allocPrint(arena, "has {d} {s}, needs at least {d}", .{ n, if (n == 1) "row" else "rows", want });
+        },
+    }
 }
 
 // -- rework targets -------------------------------------------------------------
@@ -1385,11 +1526,15 @@ const no_output = "(no output)";
 
 /// One EXEC.md section per completed task: the verifier's evidence of what
 /// each executor turn reported.
-pub fn execSection(arena: std.mem.Allocator, n: usize, desc: []const u8, outcome: []const u8) error{OutOfMemory}![]const u8 {
+/// `attempt` labels one try inside a task loop (`loop answer, iteration 2`).
+pub fn execSection(arena: std.mem.Allocator, n: usize, desc: []const u8, outcome: []const u8, attempt: ?[]const u8) error{OutOfMemory}![]const u8 {
     const body = std.mem.trim(u8, outcome, ws);
-    return std.fmt.allocPrint(arena, "## Task {d}: {s}\n\n{s}\n\n", .{
+    return std.fmt.allocPrint(arena, "## Task {d}: {s}{s}{s}{s}\n\n{s}\n\n", .{
         n,
         try taskLabel(arena, desc),
+        if (attempt != null) " (" else "",
+        attempt orelse "",
+        if (attempt != null) ")" else "",
         if (body.len == 0) no_output else body,
     });
 }
@@ -1411,8 +1556,62 @@ pub fn appendMissing(arena: std.mem.Allocator, names: []const []const u8, more: 
 /// The artifact names a step's input carries beyond its listed input, oldest
 /// first: a custom step reads everything written so far; a known kind reads
 /// each `step-*.md`; an executor fix task over artifacts reads its sources
-/// last, so clipping spares them longest.
+/// last, so clipping spares them longest. Inside a task loop the executor
+/// reads only what was written before the loop (its gate failures ride the
+/// feedback) and the reviewer reads this iteration's gate outputs; a step
+/// after a loop also reads `LOOP.md`.
 pub fn inputArtifacts(
+    arena: std.mem.Allocator,
+    steps: []const Step,
+    loops: []const Loop,
+    step_index: usize,
+    runs: StepRuns,
+    current_desc: ?[]const u8,
+) error{OutOfMemory}![]const []const u8 {
+    if (taskLoopOf(loops, step_index)) |li| return loopBodyInput(arena, steps, loops[li], step_index, runs);
+    const all = try outsideLoopInput(arena, steps, step_index, runs, current_desc);
+    if (loops.len == 0) return all;
+    // A gate or reviewer output inside a task loop judged one attempt; the
+    // outcome of each task is in LOOP.md and each attempt in EXEC.md.
+    var base: std.ArrayList([]const u8) = .empty;
+    for (all) |name| {
+        if (!(try loopAttemptOutput(arena, steps, loops, runs, name))) try base.append(arena, name);
+    }
+    for (loops) |l| {
+        if (l.end <= step_index) return appendMissing(arena, base.items, &.{loop_artifact});
+    }
+    return base.items;
+}
+
+fn loopAttemptOutput(arena: std.mem.Allocator, steps: []const Step, loops: []const Loop, runs: StepRuns, name: []const u8) error{OutOfMemory}!bool {
+    for (steps, 0..) |s, i| {
+        if (fixedArtifact(s.kind) != null or taskLoopOf(loops, i) == null) continue;
+        for (1..runs.get(s.id) + 1) |n| {
+            if (std.mem.eql(u8, name, try stepArtifactName(arena, s.id, n))) return true;
+        }
+    }
+    return false;
+}
+
+fn loopBodyInput(arena: std.mem.Allocator, steps: []const Step, loop: Loop, step_index: usize, runs: StepRuns) error{OutOfMemory}![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    if (steps[step_index].kind == .reviewer) {
+        for (steps[loop.start..step_index]) |s| {
+            if (s.kind != .check) continue;
+            const n = runs.get(s.id);
+            if (n > 0) try list.append(arena, try stepArtifactName(arena, s.id, n));
+        }
+        return list.items;
+    }
+    const before = steps[0..loop.start];
+    for (before, 0..) |s, i| {
+        if ((s.kind != .custom and s.kind != .check) or idSeenBefore(before, i, s.id)) continue;
+        try appendRuns(arena, &list, s, 1, runs.get(s.id));
+    }
+    return list.items;
+}
+
+fn outsideLoopInput(
     arena: std.mem.Allocator,
     steps: []const Step,
     step_index: usize,
@@ -1983,7 +2182,7 @@ test "executor rule: no tasks seeds one objective task; unfinished tasks run; al
     // (1) no tasks: PLAN.md seeded with one task equal to the objective.
     {
         const steps = [_]Step{ mk("executor"), mk("verifier") };
-        const a = try arriveAtExecutor(arena, "ship it", &.{}, &steps, 0, .{});
+        const a = try arriveAtExecutor(arena, "ship it", &.{}, &steps, &.{}, 0, .{});
         try testing.expectEqual(ExecutorEntry.seeded, a.entry);
         try testing.expectEqual(@as(usize, 1), a.tasks.len);
         try testing.expectEqualStrings("ship it", a.tasks[0].desc);
@@ -1996,7 +2195,7 @@ test "executor rule: no tasks seeds one objective task; unfinished tasks run; al
     {
         const tasks = [_]Task{ .{ .desc = "a", .done = true }, .{ .desc = "b" }, .{ .desc = "c" } };
         const steps = [_]Step{ mk("planner"), mk("executor") };
-        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, 1, .{});
+        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, &.{}, 1, .{});
         try testing.expectEqual(ExecutorEntry.run_unfinished, a.entry);
         try testing.expectEqual(@as(usize, 3), a.tasks.len);
         try testing.expectEqual(@as(usize, 1), a.task_index);
@@ -2008,7 +2207,7 @@ test "executor rule: no tasks seeds one objective task; unfinished tasks run; al
         const tasks = [_]Task{.{ .desc = "a", .done = true }};
         const steps = [_]Step{ mk("executor"), mk("reviewer"), mk("executor") };
         const runs = try runsOf(arena, &.{ .{ .id = "executor", .count = 1 }, .{ .id = "reviewer", .count = 1 } });
-        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, 2, runs);
+        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, &.{}, 2, runs);
         try testing.expectEqual(ExecutorEntry.fix_appended, a.entry);
         try testing.expectEqual(@as(usize, 2), a.tasks.len);
         try testing.expectEqual(@as(usize, 1), a.task_index);
@@ -2023,7 +2222,7 @@ test "executor rule: no tasks seeds one objective task; unfinished tasks run; al
         const tasks = [_]Task{.{ .desc = "a", .done = true }};
         const steps = [_]Step{ mk("product-owner"), mk("executor"), mk("executor") };
         const runs = try runsOf(arena, &.{ .{ .id = "product-owner", .count = 1 }, .{ .id = "executor", .count = 1 } });
-        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, 2, runs);
+        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, &.{}, 2, runs);
         try testing.expectEqual(ExecutorEntry.fix_appended, a.entry);
         try expectNames(&.{ "MISSION.md", "EXEC.md" }, (try parseFixTask(arena, a.tasks[1].desc)).?.artifacts);
     }
@@ -2033,7 +2232,7 @@ test "executor rule: no tasks seeds one objective task; unfinished tasks run; al
         const tasks = [_]Task{.{ .desc = "a", .done = true }};
         const steps = [_]Step{ mk("architect"), mk("executor") };
         const runs = try runsOf(arena, &.{ .{ .id = "architect", .count = 2 }, .{ .id = "executor", .count = 1 } });
-        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, 1, runs);
+        const a = try arriveAtExecutor(arena, "ship it", &tasks, &steps, &.{}, 1, runs);
         try expectNames(
             &.{ "step-architect-1.md", "step-architect-2.md", "EXEC.md" },
             (try parseFixTask(arena, a.tasks[1].desc)).?.artifacts,
@@ -2312,15 +2511,16 @@ test "execSection renders task, outcome and keeps fix tasks to a one-line label"
 
     try testing.expectEqualStrings(
         "## Task 1: build the gizmo\n\nbuilt it at ./gizmo\n\n",
-        try execSection(arena, 1, "build the gizmo", "built it at ./gizmo"),
+        try execSection(arena, 1, "build the gizmo", "built it at ./gizmo", null),
     );
     const fix = try feedbackTask(arena, "missing tests\nsecond line");
     try testing.expectEqualStrings(
         "## Task 3: fix: missing tests\n\ndone\n\n",
-        try execSection(arena, 3, fix.desc, "done"),
+        try execSection(arena, 3, fix.desc, "done", null),
     );
     // An empty outcome still leaves a section the verifier can read.
-    try testing.expectEqualStrings("## Task 2: t\n\n(no output)\n\n", try execSection(arena, 2, "t", ""));
+    try testing.expectEqualStrings("## Task 2: t\n\n(no output)\n\n", try execSection(arena, 2, "t", "", null));
+    try testing.expectEqualStrings("## Task 2: t (loop answer, iteration 2)\n\n(no output)\n\n", try execSection(arena, 2, "t", "", "loop answer, iteration 2"));
 }
 
 test "appendMissing keeps order and drops names already present" {
@@ -2346,8 +2546,8 @@ test "input artifacts: known kinds get step-*, custom gets everything so far, a 
     });
 
     // Known kinds: the step-*.md files only.
-    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, 5, runs, null));
-    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, 0, runs, "do it"));
+    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, &.{}, 5, runs, null));
+    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, &.{}, 0, runs, "do it"));
 
     // Custom: everything written so far, in step order (the reviewer has not run yet).
     const before_review = try runsOf(arena, &.{
@@ -2357,18 +2557,18 @@ test "input artifacts: known kinds get step-*, custom gets everything so far, a 
     });
     try expectNames(
         &.{ "MISSION.md", "step-architect-1.md", "EXEC.md" },
-        try inputArtifacts(arena, &steps, 3, before_review, null),
+        try inputArtifacts(arena, &steps, &.{}, 3, before_review, null),
     );
 
     // An executor fix task over artifacts: other step-* first, its sources last.
     const fix = try artifactsTask(arena, &.{ "step-reviewer-1.md", "PLAN.md" });
     try expectNames(
         &.{ "step-architect-1.md", "step-reviewer-1.md", "PLAN.md" },
-        try inputArtifacts(arena, &steps, 4, runs, fix.desc),
+        try inputArtifacts(arena, &steps, &.{}, 4, runs, fix.desc),
     );
     // A feedback fix task carries its text in the task itself.
     const fb = try feedbackTask(arena, "boom");
-    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, 4, runs, fb.desc));
+    try expectNames(&.{ "step-architect-1.md", "step-reviewer-1.md" }, try inputArtifacts(arena, &steps, &.{}, 4, runs, fb.desc));
 }
 
 test "samePipeline compares ids, definition hashes and tools in order" {
@@ -2587,7 +2787,7 @@ test "step artifacts of a check step reach later steps like a custom step's" {
     };
     const runs = try runsOf(arena, &.{ .{ .id = "executor", .count = 1 }, .{ .id = "check", .count = 2 } });
     try expectNames(&.{ "step-check-1.md", "step-check-2.md" }, try stepArtifactsSoFar(arena, &steps, runs));
-    try expectNames(&.{ "step-check-1.md", "step-check-2.md" }, try inputArtifacts(arena, &steps, 2, runs, null));
+    try expectNames(&.{ "step-check-1.md", "step-check-2.md" }, try inputArtifacts(arena, &steps, &.{}, 2, runs, null));
 }
 
 test "a command step before any executor is refused: it could not send a failure back" {
@@ -3031,4 +3231,155 @@ test "loops: replan needs a planner in the task loop's own scope; rework never l
     try expectRefusal(&.{.{ .loop = &taskLoop(&.{ .{ .id = "executor" }, open_brace }) }}, "steps[0].steps[1]: bad artifact");
     const per_task: Entry = .{ .id = "f", .artifact = .{ .path = "notes/q{task}-{task}.md", .pred = .exists } };
     _ = try expectOk(arena, &.{.{ .loop = &taskLoop(&.{ .{ .id = "executor" }, per_task }) }});
+}
+
+// -- loop driver rules (L2) ----------------------------------------------------
+
+fn researchLoopPipeline(arena: std.mem.Allocator) !Pipeline {
+    const body = [_]Entry{
+        .{ .id = "executor" },
+        .{ .id = "answer-check", .command = "true" },
+        .{ .id = "answer-file", .artifact = .{ .path = "notes/q{task}.md", .pred = .{ .min_lines = 2 } } },
+        .{ .id = "reviewer" },
+    };
+    const loop: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = &body };
+    // 0 planner, [1..5) loop body, 5 writer executor, 6 verifier.
+    return expectPipeline(arena, &.{ .{ .id = "planner" }, .{ .loop = &loop }, .{ .id = "executor" }, .{ .id = "verifier" } });
+}
+
+test "loop rules: a body step finds its task loop, the start is known, and the last body step ends the task" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const p = try researchLoopPipeline(arena_state.allocator());
+    try testing.expectEqual(@as(?usize, null), taskLoopOf(p.loops, 0));
+    for (1..5) |i| try testing.expectEqual(@as(?usize, 0), taskLoopOf(p.loops, i));
+    try testing.expectEqual(@as(?usize, null), taskLoopOf(p.loops, 5));
+    try testing.expectEqual(@as(?usize, 0), taskLoopStartingAt(p.loops, 1));
+    try testing.expectEqual(@as(?usize, null), taskLoopStartingAt(p.loops, 2));
+    try testing.expectEqual(BodyNext{ .next = 2 }, afterBodyStep(p.loops[0], 1));
+    try testing.expectEqual(BodyNext{ .next = 4 }, afterBodyStep(p.loops[0], 3));
+    try testing.expectEqual(BodyNext.task_passed, afterBodyStep(p.loops[0], 4));
+    // A fix task sent into the loop enters at its start, so it runs through
+    // the gates and the reviewer; a target outside every loop stays put.
+    try testing.expectEqual(@as(usize, 1), reworkLanding(p.loops, 1));
+    try testing.expectEqual(@as(usize, 5), reworkLanding(p.loops, 5));
+}
+
+test "loop rules: {task} becomes the 1-based task index everywhere in the path" {
+    const one = try expandTask(testing.allocator, "notes/q{task}.md", 2);
+    defer testing.allocator.free(one);
+    try testing.expectEqualStrings("notes/q2.md", one);
+    const twice = try expandTask(testing.allocator, "q{task}/a-{task}.md", 12);
+    defer testing.allocator.free(twice);
+    try testing.expectEqualStrings("q12/a-12.md", twice);
+    const plain = try expandTask(testing.allocator, "notes/all.md", 3);
+    defer testing.allocator.free(plain);
+    try testing.expectEqualStrings("notes/all.md", plain);
+}
+
+test "loop rules: artifact predicates pass or say why not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(?[]const u8, null), try predFails(arena, .exists, ""));
+    try testing.expectEqual(@as(?[]const u8, null), try predFails(arena, .{ .min_lines = 2 }, "a\nb\n"));
+    try testing.expectEqual(@as(?[]const u8, null), try predFails(arena, .{ .min_lines = 2 }, "a\nb"));
+    try testing.expectEqualStrings("has 1 line, needs at least 2", (try predFails(arena, .{ .min_lines = 2 }, "a\n\n  \n")).?);
+    try testing.expectEqual(@as(?[]const u8, null), try predFails(arena, .{ .min_rows = 2 }, "{\"id\":1}\n\n{\"id\":2}\n"));
+    try testing.expectEqualStrings("has 1 row, needs at least 2", (try predFails(arena, .{ .min_rows = 2 }, "{\"id\":1}\n")).?);
+    // A row that is not a JSON object fails closed instead of being skipped.
+    try testing.expectEqualStrings("line 2 is not a JSON object", (try predFails(arena, .{ .min_rows = 1 }, "{\"id\":1}\n[1]\n")).?);
+    try testing.expectEqualStrings("line 1 is not a JSON object", (try predFails(arena, .{ .min_rows = 1 }, "nope\n")).?);
+}
+
+test "capped tasks are finished but not done: no executor re-runs them, a replan keeps them, PLAN.md marks them [~]" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tasks = [_]Task{
+        .{ .desc = "a", .done = true },
+        .{ .desc = "b", .capped = true },
+        .{ .desc = "c" },
+    };
+    try testing.expectEqual(@as(?usize, 2), firstUnfinished(&tasks));
+    try testing.expectEqual(AfterTask.step_done, afterTask(tasks[0..2]));
+    const m: model.Mission = .{ .mission_id = "m", .tasks = @constCast(&tasks) };
+    try testing.expectEqual(@as(usize, 1), m.tasksDone());
+
+    const replan = try replaceUnfinished(arena, &tasks, &.{"d"});
+    try testing.expectEqual(@as(usize, 3), replan.tasks.len);
+    try testing.expect(replan.tasks[1].capped);
+    try testing.expectEqualStrings("d", replan.tasks[2].desc);
+    try testing.expectEqual(@as(usize, 2), replan.task_index);
+
+    try testing.expectEqualStrings("# Plan\n\n- [x] a\n- [~] b\n- [ ] c\n", try planText(arena, &tasks));
+}
+
+test "the writer after a loop arrives with one integration task carrying the objective, LOOP.md and the loop's files" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const p = try researchLoopPipeline(arena);
+    const tasks = [_]Task{
+        .{ .desc = "q one", .done = true },
+        .{ .desc = "q two", .capped = true },
+    };
+    const arrival = try arriveAtExecutor(arena, "Map the field", &tasks, p.steps, p.loops, 5, .{});
+    try testing.expectEqual(ExecutorEntry.fix_appended, arrival.entry);
+    try testing.expectEqual(@as(usize, 3), arrival.tasks.len);
+    try testing.expectEqual(@as(usize, 2), arrival.task_index);
+    const desc = arrival.tasks[2].desc;
+    try testing.expect(std.mem.startsWith(u8, desc, "Integrate the loop results: Map the field\n"));
+    try testing.expect(std.mem.indexOf(u8, desc, "LOOP.md") != null);
+    try testing.expect(std.mem.indexOf(u8, desc, "notes/q1.md") != null);
+    try testing.expect(std.mem.indexOf(u8, desc, "notes/q2.md") != null);
+    // Not a fix task over the critic's artifacts.
+    try testing.expectEqual(@as(?FixTask, null), try parseFixTask(arena, desc));
+
+    // A rework fix task arriving there runs as today.
+    const fix = try appendTask(arena, &tasks, try feedbackTask(arena, "tighten it"));
+    const rerun = try arriveAtExecutor(arena, "Map the field", fix, p.steps, p.loops, 5, .{});
+    try testing.expectEqual(ExecutorEntry.run_unfinished, rerun.entry);
+    try testing.expectEqual(@as(usize, 2), rerun.task_index);
+
+    // Without loops nothing changes: the fix task from artifacts.
+    const plain = try arriveAtExecutor(arena, "Map the field", &tasks, p.steps, &.{}, 5, .{});
+    try testing.expect((try parseFixTask(arena, plain.tasks[2].desc)) != null);
+}
+
+test "inside a task loop the executor reads no gate output of earlier iterations; the reviewer reads this iteration's gates; steps after a loop read LOOP.md and no attempt's gate output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = [_]Entry{
+        .{ .id = "executor" },
+        .{ .id = "answer-check", .command = "true" },
+        .{ .id = "reviewer" },
+    };
+    const loop: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = &body };
+    // 0 scoper (custom), [1..4) loop body, 4 writer, 5 verifier.
+    const p = try expectPipeline(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .loop = &loop }, .{ .id = "executor" }, .{ .id = "verifier" } });
+    const runs = try runsOf(arena, &.{ .{ .id = "scoper", .count = 1 }, .{ .id = "answer-check", .count = 3 } });
+
+    try expectNames(&.{"step-scoper-1.md"}, try inputArtifacts(arena, p.steps, p.loops, 1, runs, "q one"));
+    try expectNames(&.{"step-answer-check-3.md"}, try inputArtifacts(arena, p.steps, p.loops, 3, runs, "q one"));
+    try expectNames(&.{ "step-scoper-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 4, runs, "Integrate the loop results: x"));
+    try expectNames(&.{ "step-scoper-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 5, runs, null));
+    // Without loops the input is unchanged.
+    const flat = try expectOk(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .id = "executor" }, .{ .id = "answer-check", .command = "true" }, .{ .id = "verifier" } });
+    try expectNames(&.{ "step-scoper-1.md", "step-answer-check-1.md", "step-answer-check-2.md", "step-answer-check-3.md" }, try inputArtifacts(arena, flat, &.{}, 3, runs, null));
+}
+
+test "unrunLoop names the top-level entry of the first pass loop; task loops run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const p = try researchLoopPipeline(arena);
+    try testing.expectEqual(@as(?[]const u8, null), try unrunLoop(arena, p.loops));
+
+    const dry: Dry = .{ .ledger = "l.jsonl", .key = "id", .rounds = 2 };
+    const inner = taskLoop(&good_body);
+    const rounds: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &inner } } };
+    const nested = try expectPipeline(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .loop = &rounds }, .{ .id = "executor" } });
+    try testing.expectEqualStrings("steps[1]", (try unrunLoop(arena, nested.loops)).?);
 }

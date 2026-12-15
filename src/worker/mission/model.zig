@@ -21,6 +21,9 @@ pub const StopReason = enum {
 pub const Task = struct {
     desc: []const u8,
     done: bool = false,
+    /// A task loop gave up on it (`.on_cap = .proceed`): finished, never
+    /// done. No later executor re-runs it and a replan keeps it.
+    capped: bool = false,
     /// Excerpt of the executor's answer for this task — carried into later
     /// executor turns so they stop re-discovering finished work. In-memory
     /// only (not persisted); a resumed mission sees [done] without it.
@@ -55,6 +58,12 @@ pub const Mission = struct {
     /// The pinned pipeline. The driver sets it from the start request (a
     /// stored mission does not carry it yet); `step_index` indexes into it.
     pipeline: []const pipeline.Step = &.{},
+    /// The loop table beside `pipeline` (empty without loops). Shared, like
+    /// the pipeline; not persisted yet (a mission with loops does not resume).
+    loops: []const pipeline.Loop = &.{},
+    /// Failed iterations of the current task in its task loop; the next
+    /// iteration is `loop_fails + 1`. In-memory only, like `loops`.
+    loop_fails: usize = 0,
     /// Cursor into `pipeline` while `running`; the list length at `gating`
     /// and `done`.
     step_index: usize = 0,
@@ -122,7 +131,7 @@ pub fn cursorAt(pipeline_len: usize, state: State, step_index: usize) usize {
 pub fn cloneToArena(arena: std.mem.Allocator, m: *const Mission) error{OutOfMemory}!Mission {
     const tasks = try arena.alloc(Task, m.tasks.len);
     for (m.tasks, 0..) |t, i| {
-        tasks[i] = .{ .desc = try arena.dupe(u8, t.desc), .done = t.done };
+        tasks[i] = .{ .desc = try arena.dupe(u8, t.desc), .done = t.done, .capped = t.capped };
     }
     const runs = try arena.alloc(pipeline.RunCount, m.step_runs.items.len);
     for (m.step_runs.items, 0..) |r, i| runs[i] = .{ .id = try arena.dupe(u8, r.id), .count = r.count };
@@ -141,6 +150,8 @@ pub fn cloneToArena(arena: std.mem.Allocator, m: *const Mission) error{OutOfMemo
         .gate_denials = m.gate_denials,
         .role_turns_used = m.role_turns_used,
         .pipeline = m.pipeline,
+        .loops = m.loops,
+        .loop_fails = m.loop_fails,
         .step_index = m.step_index,
         .step_runs = .{ .items = runs },
         .mission_versions = m.mission_versions,
@@ -163,7 +174,8 @@ test "tasksDone counts only completed tasks" {
 test "cloneToArena copies every persisted field and detaches ownership" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var tasks = [_]Task{.{ .desc = "t0", .done = true, .result = "in-memory" }};
+    var tasks = [_]Task{ .{ .desc = "t0", .done = true, .result = "in-memory" }, .{ .desc = "t1", .capped = true } };
+    const loops = [_]pipeline.Loop{.{ .id = "answer", .over = .task, .start = 0, .end = 2, .parent = null, .until = null, .max_iterations = 3, .on_cap = .proceed }};
     var runs_src = [_]pipeline.RunCount{.{ .id = "executor", .count = 3 }};
     const src: Mission = .{
         .mission_id = "m-42",
@@ -181,6 +193,8 @@ test "cloneToArena copies every persisted field and detaches ownership" {
         .gate_denials = 4,
         .role_turns_used = 5,
         .pipeline = &pipeline.default_pipeline,
+        .loops = &loops,
+        .loop_fails = 2,
         .step_index = 2,
         .step_runs = .{ .items = &runs_src },
         .mission_versions = 6,
@@ -192,6 +206,9 @@ test "cloneToArena copies every persisted field and detaches ownership" {
     try testing.expectEqual(State.running, c.state);
     try testing.expectEqualStrings("t0", c.tasks[0].desc);
     try testing.expect(c.tasks[0].done);
+    try testing.expect(c.tasks[1].capped and !c.tasks[1].done);
+    try testing.expectEqual(@as(usize, 1), c.loops.len);
+    try testing.expectEqual(@as(usize, 2), c.loop_fails);
     // In-memory-only fields do not travel with the snapshot.
     try testing.expectEqualStrings("", c.tasks[0].result);
     try testing.expectEqualStrings("", c.steer);

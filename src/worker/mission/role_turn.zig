@@ -200,6 +200,44 @@ pub fn interpretVerify(arena: std.mem.Allocator, text: []const u8) error{OutOfMe
     } };
 }
 
+pub const ReviewOut = union(enum) {
+    ok: struct { accept: bool, reason: []const u8, must_fix: []const []const u8 },
+    reject: Reject,
+};
+
+/// A task loop reviewer's verdict. Only the exact string `accept` passes;
+/// the driver treats a rejected reply as a revise (fail closed).
+pub fn interpretReview(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!ReviewOut {
+    const parsed = json.parseFromSliceLeaky(json.Value, arena, unwrapFence(text), .{}) catch
+        return .{ .reject = reject(text, "reviewer output is not JSON") };
+    if (parsed != .object)
+        return .{ .reject = reject(text, "reviewer output is not an object") };
+    const verdict = parsed.object.get("verdict") orelse
+        return .{ .reject = reject(text, "reviewer output lacks verdict") };
+    const bad_verdict = reject(text, "reviewer verdict must be accept or revise");
+    if (verdict != .string) return .{ .reject = bad_verdict };
+    const accept = if (std.mem.eql(u8, verdict.string, "accept"))
+        true
+    else if (std.mem.eql(u8, verdict.string, "revise"))
+        false
+    else
+        return .{ .reject = bad_verdict };
+    var must_fix: std.ArrayList([]const u8) = .empty;
+    if (parsed.object.get("must_fix")) |list| {
+        const bad_list = reject(text, "reviewer must_fix must be a list of strings");
+        if (list != .array) return .{ .reject = bad_list };
+        for (list.array.items) |item| {
+            if (item != .string) return .{ .reject = bad_list };
+            try must_fix.append(arena, item.string);
+        }
+    }
+    return .{ .ok = .{
+        .accept = accept,
+        .reason = strField(parsed.object, "reason") orelse "",
+        .must_fix = must_fix.items,
+    } };
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -362,4 +400,40 @@ test "interpretVerify: passed must be a bool" {
     const good = try interpretVerify(arena, "{\"passed\":false,\"reason\":\"nope\"}");
     try testing.expect(!good.ok.passed);
     try testing.expectEqualStrings("nope", good.ok.reason);
+}
+
+test "interpretReview: only the exact verdict accept passes; revise carries reason and must_fix; anything else is rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ok = try interpretReview(arena, "{\"verdict\":\"accept\",\"reason\":\"sourced\",\"must_fix\":[]}");
+    try testing.expect(ok.ok.accept);
+    try testing.expectEqualStrings("sourced", ok.ok.reason);
+
+    const rev = try interpretReview(arena, "```json\n{\"verdict\":\"revise\",\"reason\":\"thin\",\"must_fix\":[\"cite the 2024 paper\",\"drop the blog\"]}\n```");
+    try testing.expect(!rev.ok.accept);
+    try testing.expectEqualStrings("thin", rev.ok.reason);
+    try testing.expectEqual(@as(usize, 2), rev.ok.must_fix.len);
+    try testing.expectEqualStrings("drop the blog", rev.ok.must_fix[1]);
+
+    // must_fix may be absent on a revise, never malformed.
+    const bare = try interpretReview(arena, "{\"verdict\":\"revise\",\"reason\":\"no\"}");
+    try testing.expectEqual(@as(usize, 0), bare.ok.must_fix.len);
+
+    const cases = [_]struct { text: []const u8, why: []const u8 }{
+        .{ .text = "looks good to me", .why = "reviewer output is not JSON" },
+        .{ .text = "[]", .why = "reviewer output is not an object" },
+        .{ .text = "{\"reason\":\"x\"}", .why = "reviewer output lacks verdict" },
+        .{ .text = "{\"verdict\":\"Accept\"}", .why = "reviewer verdict must be accept or revise" },
+        .{ .text = "{\"verdict\":\"accepted\"}", .why = "reviewer verdict must be accept or revise" },
+        .{ .text = "{\"verdict\":true}", .why = "reviewer verdict must be accept or revise" },
+        .{ .text = "{\"verdict\":\"revise\",\"must_fix\":\"all of it\"}", .why = "reviewer must_fix must be a list of strings" },
+        .{ .text = "{\"verdict\":\"revise\",\"must_fix\":[1]}", .why = "reviewer must_fix must be a list of strings" },
+    };
+    for (cases) |c| {
+        const out = try interpretReview(arena, c.text);
+        try testing.expectEqualStrings(c.why, out.reject.reason);
+        try testing.expectEqualStrings(c.text, out.reject.raw);
+    }
 }

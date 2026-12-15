@@ -356,11 +356,14 @@ pub const RecallStrategy = struct {
         // The substrate base stays the prompt spine; ranked excerpts append
         // under it within the remaining budget.
         const base = try substrate_mod.assembleContent(arena, step, budget, diag);
+        // A reviewer judges the work, not the executor's account of it: no
+        // recalled excerpts, which carry executor replies.
+        if (context.kindOf(step) == .reviewer) return base;
         const base_tokens = context.estTokens(base.content);
         if (base_tokens >= budget.max_tokens) return base; // seam wrapper refuses
 
         const m = step.mission;
-        const query = if (pipeline.kindOf(step.role) == .executor and m.task_index < m.tasks.len)
+        const query = if (context.kindOf(step) == .executor and m.task_index < m.tasks.len)
             try std.fmt.allocPrint(arena, "{s} {s}", .{ m.objective, m.tasks[m.task_index].desc })
         else
             m.objective;

@@ -920,7 +920,7 @@ fn timedOutCapture(gpa: std.mem.Allocator, out: *std.ArrayList(u8), errs: *std.A
 }
 
 /// POSIX single-quoting: wrap in ', embedded ' becomes '\''.
-fn shQuote(gpa: std.mem.Allocator, s: []const u8) OpsError![]u8 {
+pub fn shQuote(gpa: std.mem.Allocator, s: []const u8) OpsError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     out.append(gpa, '\'') catch return error.OutOfMemory;

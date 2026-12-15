@@ -377,6 +377,10 @@ lets its exit code decide.
 ## Loop steps
 
 Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
+Built so far: L1 (parse and boot refusals) and L2 (top-level task loops run,
+8.2.0). Pass loops refuse the start until L3 (`<path>: pass loops are not run
+by this build`), and a mission with loops refuses to resume until L4
+(`loop_resume`).
 Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
 and travels byte for byte as before.
 
@@ -484,8 +488,9 @@ does not re-run the research (see "Rework and loops").
 - **Cap** (`max_iterations` failed iterations on one task): `.escalate`
   ends the mission `failed` (`escalated`, detail names the loop and task);
   `.replan` sends the cursor to the nearest `planner` before the loop with
-  the last feedback (refused at boot when there is none); `.proceed` marks
-  the task `capped` and moves on.
+  the last feedback (refused at boot when there is none), after marking the
+  given-up task `capped` so the new plan follows it and task indexes (and
+  `{task}` paths) only grow; `.proceed` marks the task `capped` and moves on.
 - No unfinished task left: the cursor leaves the loop at `end`.
 - Inside a command gate the env carries `ZYGOS_LOOP_ID`,
   `ZYGOS_LOOP_ITERATION` and `ZYGOS_TASK_INDEX` (1-based).
@@ -602,9 +607,53 @@ table and rebuilds kinds from them on load. Context assembly and the
 reviewer's tool set key off `step.kind`, never `kindOf(step.role)`. A
 reviewer's `step.tools` is false; its read-only tool set is granted by kind.
 
-Until the loop driver lands, the CLI and the worker refuse any loop
-(`<path>: loop steps are not run by this build`) rather than run its body
-once as a straight line.
+Until the pass loop driver lands (L3), the CLI and the worker refuse a pass
+loop (`<path>: pass loops are not run by this build`, naming the top-level
+entry that holds it) rather than run its body once as a straight line. Until
+loop state persists (L4), a resume request whose steps carry a loop is
+refused before the state file is read (`{"refused":true,"reason":"loop_resume"}`):
+the iteration count and the cursor inside a body are in memory only.
+
+### Driver details (L2)
+
+- **Gate env.** A command gate inside a task loop sends an `env` object on its
+  check request (`ZYGOS_LOOP_ID`, `ZYGOS_LOOP_ITERATION`, `ZYGOS_TASK_INDEX`);
+  the tools worker exports each value, shell-quoted, ahead of the command. A
+  name that is not a shell identifier or a value that is not a string is a
+  malformed request. The configured command and its pin are unchanged, and a
+  check outside a loop sends the request it always sent.
+- **Artifact gate.** The driver reads the expanded path through the tools
+  worker's raw `read_file` (`zygos::tools::read_file`), which resolves it in
+  the workspace. A missing file, an error reply, a malformed reply or an
+  unreachable worker fails the gate. An artifact gate is not a role turn.
+  The read counts in the tools worker's `lines_read` (the bench's source-line
+  record); loop configs are not bench configs.
+- **Reviewer.** Its tools are the mission's own `read_file`, `grep` and `glob`
+  entries, filtered from the start request's tool list (none when the mission
+  offers none); a tool that is not offered is never routed. Its content is the
+  objective, the current task, the task's artifact paths (listed, not
+  inlined) and the latest output of each command gate before it in the body.
+  Each reply is kept as `step-<id>-<n>.md`.
+- **Executor input in a loop.** An executor inside a task loop reads the
+  step outputs written before the loop plus its feedback; it does not read
+  gate outputs of earlier iterations or tasks. Each attempt is appended to
+  `EXEC.md` as `## Task <n>: <task> (loop <id>, iteration <k>)` and counts as
+  an executor run. A step after a loop reads `LOOP.md` and `EXEC.md`, and no
+  gate or reviewer output from inside a task loop (each judged one attempt).
+- **Strategies.** Context assembly keys off the step's pinned kind. Under
+  `recall` a reviewer gets the substrate content only, with no recalled
+  excerpts (they carry executor replies); under `thread` it gets the
+  decision journal and no task thread. A capped task shows as `[capped]` in a
+  later executor's plan.
+- **`LOOP.md`.** One line per finished task: `- <loop> task <n>: passed on
+  iteration <k>: <task>`, or `capped after <k> iterations` with what followed
+  (`mission escalated`, `not done` plus the last feedback, `replanned`). A
+  fresh start clears it with the other pipeline artifacts.
+- **Cap details.** `.escalate` ends the mission `failed`/`escalated` with
+  `loop <id> gave up on task <n> after <k> iterations; last: <feedback>`.
+  `.replan` gives the planner that text plus the full last feedback. Failed
+  iterations never count toward `fail_threshold`; executor step-budget
+  retries inside a body keep their own `exec_fail_count` rule.
 
 ### Test contract (RED first)
 

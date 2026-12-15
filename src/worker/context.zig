@@ -11,6 +11,7 @@
 //! a silently oversized prompt.
 
 const std = @import("std");
+const pipeline = @import("mission/pipeline.zig");
 
 pub const Error = error{ OutOfMemory, Failed, BudgetExceeded };
 
@@ -29,6 +30,8 @@ pub const TokenBudget = struct {
 pub const TaskView = struct {
     desc: []const u8,
     done: bool = false,
+    /// A task loop gave up on it: finished, not done.
+    capped: bool = false,
     result: []const u8 = "",
 };
 
@@ -52,10 +55,21 @@ pub const Substrate = struct {
     }
 };
 
+/// The step's kind: `kind` when the driver set it, else from the id.
+pub fn kindOf(step: StepRef) pipeline.Kind {
+    return step.kind orelse pipeline.kindOf(step.role);
+}
+
 /// The pipeline step whose context is being assembled.
 pub const StepRef = struct {
-    /// Step id. Its kind is `pipeline.kindOf(role)`: any other id is custom.
+    /// Step id. Without `kind` its kind is `pipeline.kindOf(role)`.
     role: []const u8,
+    /// The step's pinned kind. Loop kinds (`reviewer`) depend on position, so
+    /// the driver always sets it; null only in callers that predate loops.
+    kind: ?pipeline.Kind = null,
+    /// Workspace files the step should read itself (a reviewer's per-task
+    /// artifact paths); listed in the content, not inlined.
+    files: []const []const u8 = &.{},
     /// Position in the pinned pipeline, so repeated ids stay distinguishable.
     step_index: usize = 0,
     /// Artifact names appended after the kind's listed input, oldest first;
