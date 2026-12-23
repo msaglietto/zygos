@@ -153,12 +153,6 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
                 eprint("mission: invalid .steps in {s}: {s}\n", .{ zon_path, reason });
                 return 2;
             }
-            // Pass loops need the dry gate (issue #59, L3); refuse here,
-            // before any worker starts, as the worker would.
-            if (zygos.mission.pipeline.unrunLoop(gpa, p.loops) catch return oom()) |at| {
-                eprint("mission: invalid .steps in {s}: {s}: pass loops are not run by this build\n", .{ zon_path, at });
-                return 2;
-            }
             loops = p.loops;
             break :blk p.steps;
         },

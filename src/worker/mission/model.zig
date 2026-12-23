@@ -64,6 +64,14 @@ pub const Mission = struct {
     /// Failed iterations of the current task in its task loop; the next
     /// iteration is `loop_fails + 1`. In-memory only, like `loops`.
     loop_fails: usize = 0,
+    /// Finished passes of the pass loop at the cursor, and how many of the
+    /// latest were dry in a row. Pass loops never nest, so one pair serves;
+    /// both reset when a loop is left. In-memory only, like `loops`.
+    passes: usize = 0,
+    dry_streak: usize = 0,
+    /// The planner of the pass at the cursor returned no tasks: no executor
+    /// runs until the next pass. In-memory only.
+    plan_empty: bool = false,
     /// Cursor into `pipeline` while `running`; the list length at `gating`
     /// and `done`.
     step_index: usize = 0,
@@ -152,6 +160,9 @@ pub fn cloneToArena(arena: std.mem.Allocator, m: *const Mission) error{OutOfMemo
         .pipeline = m.pipeline,
         .loops = m.loops,
         .loop_fails = m.loop_fails,
+        .passes = m.passes,
+        .dry_streak = m.dry_streak,
+        .plan_empty = m.plan_empty,
         .step_index = m.step_index,
         .step_runs = .{ .items = runs },
         .mission_versions = m.mission_versions,
@@ -195,6 +206,9 @@ test "cloneToArena copies every persisted field and detaches ownership" {
         .pipeline = &pipeline.default_pipeline,
         .loops = &loops,
         .loop_fails = 2,
+        .passes = 3,
+        .dry_streak = 1,
+        .plan_empty = true,
         .step_index = 2,
         .step_runs = .{ .items = &runs_src },
         .mission_versions = 6,
@@ -209,6 +223,9 @@ test "cloneToArena copies every persisted field and detaches ownership" {
     try testing.expect(c.tasks[1].capped and !c.tasks[1].done);
     try testing.expectEqual(@as(usize, 1), c.loops.len);
     try testing.expectEqual(@as(usize, 2), c.loop_fails);
+    try testing.expectEqual(@as(usize, 3), c.passes);
+    try testing.expectEqual(@as(usize, 1), c.dry_streak);
+    try testing.expect(c.plan_empty);
     // In-memory-only fields do not travel with the snapshot.
     try testing.expectEqualStrings("", c.tasks[0].result);
     try testing.expectEqualStrings("", c.steer);

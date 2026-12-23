@@ -166,15 +166,15 @@ pub fn interpretDefine(arena: std.mem.Allocator, text: []const u8) error{OutOfMe
     return .{ .ok = .{ .objective = objective, .acceptance = acceptance } };
 }
 
-pub fn interpretPlan(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!PlanOut {
+pub fn interpretPlan(arena: std.mem.Allocator, text: []const u8, allow_empty: bool) error{OutOfMemory}!PlanOut {
     const parsed = json.parseFromSliceLeaky(json.Value, arena, unwrapFence(text), .{}) catch
         return .{ .reject = reject(text, "planner output is not JSON") };
     if (parsed != .object)
         return .{ .reject = reject(text, "planner output is not an object") };
     const tasks_val = parsed.object.get("tasks") orelse
         return .{ .reject = reject(text, "planner output lacks tasks") };
-    if (tasks_val != .array or tasks_val.array.items.len == 0 or tasks_val.array.items.len > 32)
-        return .{ .reject = reject(text, "planner tasks must be 1..32 entries") };
+    if (tasks_val != .array or tasks_val.array.items.len > 32 or (tasks_val.array.items.len == 0 and !allow_empty))
+        return .{ .reject = reject(text, if (allow_empty) "planner tasks must be 0..32 entries" else "planner tasks must be 1..32 entries") };
 
     const tasks = try arena.alloc([]const u8, tasks_val.array.items.len);
     for (tasks_val.array.items, 0..) |tv, i| {
@@ -386,9 +386,18 @@ test "interpretPlan: rejects an empty task list and keeps the raw text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const out = try interpretPlan(arena, "{\"tasks\":[]}");
+    const out = try interpretPlan(arena, "{\"tasks\":[]}", false);
     try testing.expectEqualStrings("planner tasks must be 1..32 entries", out.reject.reason);
     try testing.expectEqualStrings("{\"tasks\":[]}", out.reject.raw);
+}
+
+test "interpretPlan: a pass loop's planner may return no tasks, and nothing else loosens" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(usize, 0), (try interpretPlan(arena, "{\"tasks\":[]}", true)).ok.len);
+    try testing.expectEqualStrings("planner output lacks tasks", (try interpretPlan(arena, "{}", true)).reject.reason);
+    try testing.expectEqualStrings("planner tasks must be 0..32 entries", (try interpretPlan(arena, "{\"tasks\":\"none\"}", true)).reject.reason);
 }
 
 test "interpretVerify: passed must be a bool" {

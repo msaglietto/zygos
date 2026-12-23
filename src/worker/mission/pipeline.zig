@@ -321,9 +321,15 @@ const Validator = struct {
             if (passLoopLeft(loops, i, target)) {
                 return try self.fail(try stepPath(self.arena, loops, i), "rework target outside its pass loop", .{});
             }
+            // Neither holds the loop, but it lies between them: going back
+            // runs every pass again, going forward skips them all.
+            if (passLoopBetween(loops, target, i)) {
+                return try self.fail(try stepPath(self.arena, loops, i), "rework target across a pass loop", .{});
+            }
         }
         if (gateReworkTarget(steps)) |target| {
             if (inLoopOf(loops, target, .pass)) return try std.fmt.allocPrint(self.arena, "steps: last executor inside a pass loop", .{});
+            if (passLoopBetween(loops, target, steps.len)) return try std.fmt.allocPrint(self.arena, "steps: last executor before a pass loop", .{});
         }
         return null;
     }
@@ -410,6 +416,14 @@ fn passLoopLeft(loops: []const Loop, target: usize, from: usize) bool {
         const holds_target = l.start <= target and target < l.end;
         const holds_from = l.start <= from and from < l.end;
         if (holds_target and !holds_from) return true;
+    }
+    return false;
+}
+
+/// True when a whole pass loop lies between steps `a` and `b`.
+fn passLoopBetween(loops: []const Loop, a: usize, b: usize) bool {
+    for (loops) |l| {
+        if (l.over == .pass and @min(a, b) < l.start and l.end <= @max(a, b)) return true;
     }
     return false;
 }
@@ -1205,14 +1219,17 @@ pub fn arriveAtExecutor(
     step_index: usize,
     runs: StepRuns,
 ) error{OutOfMemory}!Arrival {
+    const writer = writerLoop(loops, steps, step_index);
     if (tasks.len == 0) {
-        const seeded = try arena.dupe(Task, &.{.{ .desc = objective }});
+        // Only a pass loop whose planner never asked anything gets a writer here.
+        const first: Task = if (writer) |li| try integrationTask(arena, objective, steps, loops[li], 0) else .{ .desc = objective };
+        const seeded = try arena.dupe(Task, &.{first});
         return .{ .entry = .seeded, .tasks = seeded, .task_index = 0, .plan_md = try planText(arena, seeded) };
     }
     if (firstUnfinished(tasks)) |i| {
         return .{ .entry = .run_unfinished, .tasks = try arena.dupe(Task, tasks), .task_index = i, .plan_md = null };
     }
-    const task = if (writerLoop(loops, steps, step_index)) |li|
+    const task = if (writer) |li|
         try integrationTask(arena, objective, steps, loops[li], tasks.len)
     else
         try artifactsTask(arena, try fixSources(arena, steps, step_index, runs));
@@ -1224,11 +1241,13 @@ pub fn arriveAtExecutor(
     };
 }
 
-/// The loop holding the previous executor of an executor outside every loop.
+/// The outermost loop holding the previous executor of an executor outside
+/// every loop: a pass loop may hold several task loops, and the writer
+/// integrates the files of them all.
 fn writerLoop(loops: []const Loop, steps: []const Step, step_index: usize) ?usize {
     if (loopOf(loops, step_index) != null) return null;
     const prev = lastExecutorBefore(steps, step_index) orelse return null;
-    return loopOf(loops, prev);
+    return passLoopOf(loops, prev) orelse loopOf(loops, prev);
 }
 
 /// The innermost loop whose body holds step `i`.
@@ -1336,16 +1355,93 @@ pub fn replanTarget(steps: []const Step, loops: []const Loop, li: usize) ?usize 
     return null;
 }
 
-/// The path of the top-level entry holding the first pass loop, which this
-/// build does not run yet (issue #59, L3); null when every loop is a task loop.
-pub fn unrunLoop(arena: std.mem.Allocator, loops: []const Loop) error{OutOfMemory}!?[]const u8 {
-    for (loops) |l| {
-        if (l.over != .pass) continue;
-        const inner = try stepPath(arena, loops, l.start);
-        return inner[0 .. std.mem.indexOfScalar(u8, inner, '.') orelse inner.len];
+// -- pass loops ------------------------------------------------------------------
+
+/// The pass loop whose body holds step `i`, nested task loops included.
+pub fn passLoopOf(loops: []const Loop, i: usize) ?usize {
+    for (loops, 0..) |l, li| {
+        if (l.over == .pass and i >= l.start and i < l.end) return li;
     }
     return null;
 }
+
+/// The pass loop whose pass a forward move from step `from` to `to` ends.
+/// Keyed on leaving the body, never on arriving at `end`: a later rework
+/// lands there too and must not run the dry gate again.
+pub fn passEnded(loops: []const Loop, from: usize, to: usize) ?usize {
+    const li = passLoopOf(loops, from) orelse return null;
+    return if (to >= loops[li].end) li else null;
+}
+
+pub const LedgerScan = union(enum) {
+    /// The keys not in the seen set, once each, in ledger order.
+    new: []const []const u8,
+    /// Why the ledger cannot be trusted; the pass is not dry.
+    bad: []const u8,
+};
+
+/// Every ledger row's `key` that `seen` (the text of `seen.txt`) lacks. A
+/// non-blank line that is not a JSON object, or has no non-blank string
+/// under `key`, fails the whole scan. An unreadable seen line is skipped: its
+/// key then counts as new, which only delays the dry exit.
+pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8, seen: []const u8) error{OutOfMemory}!LedgerScan {
+    var known: std.StringHashMapUnmanaged(void) = .empty;
+    var seen_it = std.mem.splitScalar(u8, seen, '\n');
+    while (seen_it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (v == .string) try known.put(arena, v.string, {});
+    }
+    var new: std.ArrayList([]const u8) = .empty;
+    var line_no: usize = 0;
+    var it = std.mem.splitScalar(u8, ledger, '\n');
+    while (it.next()) |line| {
+        line_no += 1;
+        if (std.mem.trim(u8, line, ws).len == 0) continue;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.json.Value.null,
+        };
+        if (v != .object) return .{ .bad = try std.fmt.allocPrint(arena, "line {d} is not a JSON object", .{line_no}) };
+        const id: []const u8 = if (v.object.get(key)) |k| (if (k == .string) k.string else "") else "";
+        if (std.mem.trim(u8, id, ws).len == 0) {
+            return .{ .bad = try std.fmt.allocPrint(arena, "line {d} has no `{s}` string", .{ line_no, key }) };
+        }
+        if ((try known.getOrPut(arena, id)).found_existing) continue;
+        try new.append(arena, id);
+    }
+    return .{ .new = new.items };
+}
+
+/// `keys` as `seen.txt` lines: one JSON string per line, so a key with a
+/// newline stays one key.
+pub fn seenLines(arena: std.mem.Allocator, keys: []const []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (keys) |k| try out.print(arena, "{f}\n", .{std.json.fmt(k, .{})});
+    return out.items;
+}
+
+pub const PassNext = struct {
+    dry_streak: usize,
+    then: enum { again, dry, capped },
+};
+
+/// What follows pass number `passes`, which found `new` keys (null: the dry
+/// gate failed, so the pass is not dry). The dry exit wins over the cap.
+pub fn afterPass(loop: Loop, passes: usize, dry_streak: usize, new: ?usize) PassNext {
+    const streak = if (new == 0) dry_streak + 1 else 0;
+    // Validation requires `until` on a pass loop; without it only the cap ends it.
+    if (loop.until) |d| if (streak >= d.rounds) return .{ .dry_streak = streak, .then = .dry };
+    return .{ .dry_streak = streak, .then = if (passes >= loop.max_iterations) .capped else .again };
+}
+
+/// Appended to the prompt of a planner inside a pass loop, the only planner
+/// whose task list may be empty.
+pub const pass_planner_note = "You run once per pass of a loop. PLAN.md and LOOP.md, when shown, list the tasks of earlier passes: " ++
+    "never plan one of them again. Plan only new work, and return no tasks ({\"tasks\": []}) when nothing new is left.";
 
 /// `{task}` replaced by `n`, the 1-based task index. Caller owns the result.
 pub fn expandTask(gpa: std.mem.Allocator, path: []const u8, n: usize) error{OutOfMemory}![]u8 {
@@ -1559,7 +1655,9 @@ pub fn appendMissing(arena: std.mem.Allocator, names: []const []const u8, more: 
 /// last, so clipping spares them longest. Inside a task loop the executor
 /// reads only what was written before the loop (its gate failures ride the
 /// feedback) and the reviewer reads this iteration's gate outputs; a step
-/// after a loop also reads `LOOP.md`.
+/// after a loop also reads `LOOP.md`, and so does every other step of a pass
+/// loop body, whose planner reads `PLAN.md` too: it must know what earlier
+/// passes asked. A name whose file does not exist yet is skipped on read.
 pub fn inputArtifacts(
     arena: std.mem.Allocator,
     steps: []const Step,
@@ -1576,6 +1674,10 @@ pub fn inputArtifacts(
     var base: std.ArrayList([]const u8) = .empty;
     for (all) |name| {
         if (!(try loopAttemptOutput(arena, steps, loops, runs, name))) try base.append(arena, name);
+    }
+    if (passLoopOf(loops, step_index) != null) {
+        const plan: []const []const u8 = if (steps[step_index].kind == .planner) &.{fixedArtifact(.planner).?} else &.{};
+        return appendMissing(arena, try appendMissing(arena, plan, base.items), &.{loop_artifact});
     }
     for (loops) |l| {
         if (l.end <= step_index) return appendMissing(arena, base.items, &.{loop_artifact});
@@ -3370,16 +3472,115 @@ test "inside a task loop the executor reads no gate output of earlier iterations
     try expectNames(&.{ "step-scoper-1.md", "step-answer-check-1.md", "step-answer-check-2.md", "step-answer-check-3.md" }, try inputArtifacts(arena, flat, &.{}, 3, runs, null));
 }
 
-test "unrunLoop names the top-level entry of the first pass loop; task loops run" {
+// -- pass loop rules (L3) --------------------------------------------------------
+
+const pass_dry: Dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 };
+
+fn roundsLoop(steps: []const Entry) LoopEntry {
+    return .{ .id = "rounds", .over = .pass, .until = pass_dry, .max_iterations = 4, .on_cap = .proceed, .steps = steps };
+}
+
+test "pass rules: only a forward move out of the body ends a pass" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const p = try researchLoopPipeline(arena);
-    try testing.expectEqual(@as(?[]const u8, null), try unrunLoop(arena, p.loops));
-
-    const dry: Dry = .{ .ledger = "l.jsonl", .key = "id", .rounds = 2 };
     const inner = taskLoop(&good_body);
-    const rounds: LoopEntry = .{ .id = "rounds", .over = .pass, .until = dry, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ .{ .id = "planner" }, .{ .loop = &inner } } };
-    const nested = try expectPipeline(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .loop = &rounds }, .{ .id = "executor" } });
-    try testing.expectEqualStrings("steps[1]", (try unrunLoop(arena, nested.loops)).?);
+    const rounds = roundsLoop(&.{ .{ .id = "planner" }, .{ .loop = &inner } });
+    // 0 scoper, 1 planner, [2..5) task loop, 5 writer, 6 check.
+    const p = try expectPipeline(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .loop = &rounds }, .{ .id = "executor" }, .{ .id = "brief-check", .command = "true" } });
+    const li = passLoopOf(p.loops, 1).?;
+    try testing.expectEqual(Over.pass, p.loops[li].over);
+    try testing.expectEqual(@as(?usize, li), passLoopOf(p.loops, 4));
+    try testing.expectEqual(@as(?usize, null), passLoopOf(p.loops, 0));
+    try testing.expectEqual(@as(?usize, null), passLoopOf(p.loops, 5));
+
+    // Leaving the inner task loop at the pass's end, or its last step.
+    try testing.expectEqual(@as(?usize, li), passEnded(p.loops, 2, 5));
+    try testing.expectEqual(@as(?usize, li), passEnded(p.loops, 4, 5));
+    // Inside the body, into it, and the writer's own moves end no pass.
+    try testing.expectEqual(@as(?usize, null), passEnded(p.loops, 1, 2));
+    try testing.expectEqual(@as(?usize, null), passEnded(p.loops, 0, 1));
+    try testing.expectEqual(@as(?usize, null), passEnded(p.loops, 5, 6));
+    try testing.expectEqual(@as(?usize, null), passEnded(p.loops, 6, 7));
+}
+
+test "pass rules: the ledger scan returns each unseen key once and fails closed on a bad row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const first = try scanLedger(arena, "{\"id\":\"a\"}\n\n{\"id\":\"b\",\"x\":1}\n{\"id\":\"a\"}\r\n", "id", "");
+    try expectNames(&.{ "a", "b" }, first.new);
+    // The seen file round-trips, a key with a newline included.
+    const seen = try seenLines(arena, &.{ "a", "two\nlines" });
+    try testing.expectEqualStrings("\"a\"\n\"two\\nlines\"\n", seen);
+    const second = try scanLedger(arena, "{\"id\":\"two\\nlines\"}\n{\"id\":\"lines\"}\n{\"id\":\"a\"}", "id", seen);
+    try expectNames(&.{"lines"}, second.new);
+    try testing.expectEqual(@as(usize, 0), (try scanLedger(arena, "", "id", seen)).new.len);
+
+    const bad = [_]struct { row: []const u8, why: []const u8 }{
+        .{ .row = "not json", .why = "line 2 is not a JSON object" },
+        .{ .row = "[1]", .why = "line 2 is not a JSON object" },
+        .{ .row = "{\"name\":\"x\"}", .why = "line 2 has no `id` string" },
+        .{ .row = "{\"id\":7}", .why = "line 2 has no `id` string" },
+        .{ .row = "{\"id\":\" \"}", .why = "line 2 has no `id` string" },
+    };
+    for (bad) |b| {
+        const out = try scanLedger(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"new\"}}\n{s}\n", .{b.row}), "id", "");
+        try testing.expectEqualStrings(b.why, out.bad);
+    }
+}
+
+test "pass rules: consecutive dry passes leave, a new key or a failed gate resets the streak, dry wins over the cap" {
+    var loop: Loop = .{ .id = "rounds", .over = .pass, .start = 0, .end = 2, .parent = null, .until = pass_dry, .max_iterations = 4, .on_cap = .proceed };
+    // 5, 2, 0, 0 new keys.
+    try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .again }, afterPass(loop, 1, 0, 5));
+    try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .again }, afterPass(loop, 2, 0, 2));
+    try testing.expectEqual(PassNext{ .dry_streak = 1, .then = .again }, afterPass(loop, 3, 0, 0));
+    try testing.expectEqual(PassNext{ .dry_streak = 2, .then = .dry }, afterPass(loop, 4, 1, 0));
+    // New keys and a failed gate both reset.
+    try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .again }, afterPass(loop, 3, 1, 1));
+    try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .again }, afterPass(loop, 3, 1, null));
+    // At the cap without the rounds.
+    try testing.expectEqual(PassNext{ .dry_streak = 1, .then = .capped }, afterPass(loop, 4, 0, 0));
+    try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .capped }, afterPass(loop, 4, 1, null));
+    loop.until.?.rounds = 1;
+    try testing.expectEqual(PassNext{ .dry_streak = 1, .then = .dry }, afterPass(loop, 1, 0, 0));
+}
+
+test "pass rules: a pass loop's planner reads the plan and the roll-up; the writer integrates every task loop in the pass" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, .{ .id = "notes", .artifact = .{ .path = "notes/q{task}.md", .pred = .exists } } } };
+    const cite: LoopEntry = .{ .id = "cite", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, .{ .id = "cites", .artifact = .{ .path = "cites/q{task}.md", .pred = .exists } } } };
+    const rounds = roundsLoop(&.{ .{ .id = "planner" }, .{ .loop = &answer }, .{ .id = "critic", .definition_path = "c.md" }, .{ .loop = &cite } });
+    // 0 planner, 1-2 answer, 3 critic, 4-5 cite, 6 writer.
+    const p = try expectPipeline(arena, &.{ .{ .loop = &rounds }, .{ .id = "executor" } });
+    const runs = try runsOf(arena, &.{.{ .id = "critic", .count = 1 }});
+    try expectNames(&.{ "PLAN.md", "step-critic-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 0, runs, null));
+
+    const tasks = [_]Task{.{ .desc = "q one", .done = true }};
+    const desc = (try arriveAtExecutor(arena, "Map the field", &tasks, p.steps, p.loops, 6, .{})).tasks[1].desc;
+    try testing.expect(std.mem.indexOf(u8, desc, "notes/q1.md") != null);
+    try testing.expect(std.mem.indexOf(u8, desc, "cites/q1.md") != null);
+    // No question was ever asked: the writer still integrates, it does not
+    // take the raw objective as its task.
+    const none = try arriveAtExecutor(arena, "Map the field", &.{}, p.steps, p.loops, 6, .{});
+    try testing.expectEqual(@as(usize, 1), none.tasks.len);
+    try testing.expect(std.mem.startsWith(u8, none.tasks[0].desc, "Integrate the loop results: Map the field\n"));
+}
+
+test "loops: a rework never crosses a pass loop: it would run every pass again, or skip them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const critique = roundsLoop(&.{.{ .id = "critic", .definition_path = "c.md" }});
+    const ex: Entry = .{ .id = "executor" };
+    const loop: Entry = .{ .loop = &critique };
+    try expectRefusal(&.{ ex, loop, .{ .id = "verifier" }, ex }, "steps[2]: rework target across a pass loop");
+    try expectRefusal(&.{ ex, loop, .{ .id = "c", .command = "true" }, ex }, "steps[2]: rework target across a pass loop");
+    try expectRefusal(&.{ .{ .id = "verifier" }, loop, ex }, "steps[0]: rework target across a pass loop");
+    try expectRefusal(&.{ ex, loop }, "steps: last executor before a pass loop");
+    _ = try expectOk(arena, &.{ ex, .{ .id = "verifier" }, loop, ex, .{ .id = "verifier" } });
 }

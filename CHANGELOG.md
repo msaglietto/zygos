@@ -6,6 +6,17 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.3.0] - 2026-12-22
+
+### Added
+
+- Pass loops in `.steps` (issue #59). A `.{ .loop = .{ .id, .over = .pass, .until = .{ .dry = .{ .ledger, .key, .rounds } }, .max_iterations, .on_cap, .steps = .{ ... } } }` entry repeats its body until it stops finding anything new. After each pass the driver reads the ledger (JSONL in the workspace) and counts the `.key` values it has not seen before, which it keeps in `<planning>/loops/<id>/seen.txt`; a key stays seen after its row is deleted, and rows already in the ledger when the mission starts never count as new. `.rounds` passes in a row with no new key end the loop. A missing ledger is empty. A row that is not a JSON object with a non-blank string under `.key`, or a ledger that cannot be read, is never dry: it resets the count and its text goes to the next pass's planner. After `.max_iterations` passes `.on_cap` applies: `.proceed` goes on to the next step, `.escalate` ends the mission `failed` (`escalated`), and `.replan` returns to the planner before the loop and starts again from pass 1. A pass loop may hold task loops. Its planner sees `PLAN.md` and `LOOP.md` from earlier passes and may return `{"tasks":[]}`, which gives a pass with no executor turn; every other planner still needs 1 to 32 tasks. `LOOP.md` gets one line per pass and one when the loop ends. The `executor` after the loop gets one integration task listing the files of every task loop inside it.
+
+### Changed
+
+- A pipeline with loops is refused at boot when a pass loop lies between a check or verifier and its rework target (`<path>: rework target across a pass loop`), or after the last executor (`steps: last executor before a pass loop`). Pass loops did not run before this version, so no running pipeline is affected.
+- A failed artifact gate on a file that does not exist says `is missing` instead of `is missing or unreadable (NotFound)`.
+
 ## [8.2.0] - 2026-12-15
 
 ### Added

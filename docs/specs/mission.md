@@ -377,9 +377,8 @@ lets its exit code decide.
 ## Loop steps
 
 Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
-Built so far: L1 (parse and boot refusals) and L2 (top-level task loops run,
-8.2.0). Pass loops refuse the start until L3 (`<path>: pass loops are not run
-by this build`), and a mission with loops refuses to resume until L4
+Built so far: L1 (parse and boot refusals), L2 (task loops run, 8.2.0) and L3
+(pass loops run, 8.3.0). A mission with loops refuses to resume until L4
 (`loop_resume`).
 Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
 and travels byte for byte as before.
@@ -534,8 +533,12 @@ into a pass loop:
 - The reverse: a check in a pass loop body whose rework target sits before
   that loop refuses (`rework target outside its pass loop`); the rework would
   leave the loop and re-enter it at its start with a stale iteration count.
+- A check or a verifier with a whole pass loop between it and its rework
+  target refuses (`rework target across a pass loop`): going back would run
+  every pass again, and going forward would skip them (L3).
 - The last executor of the list (the gate-denial target) must not sit in a
-  pass loop (`steps: last executor inside a pass loop`).
+  pass loop (`steps: last executor inside a pass loop`), nor before one
+  (`steps: last executor before a pass loop`).
 - So a research pipeline puts its writer as an `executor` occurrence after
   the pass loop.
 - A target inside a task loop that is outside every pass loop is allowed.
@@ -595,7 +598,9 @@ into a pass loop:
 | a check (outside task loops) or verifier whose rework target is in a pass loop that does not hold it | `<path>: rework target inside a pass loop` |
 | a check in a pass loop body whose rework target sits before that loop | `<path>: rework target outside its pass loop` |
 | an artifact path with a brace other than `{task}` | `<path>: bad artifact` |
+| a check (outside task loops) or verifier with a whole pass loop between it and its rework target | `<path>: rework target across a pass loop` |
 | the last executor of the list inside a pass loop | `steps: last executor inside a pass loop` |
+| a pass loop after the last executor of the list | `steps: last executor before a pass loop` |
 | a reviewer whose route's first rung is the same provider and model as the executor's in that loop (CLI, against `.routes`) | `<path>: reviewer shares the executor's model` |
 
 ### Kinds after load (L2, L4)
@@ -607,12 +612,9 @@ table and rebuilds kinds from them on load. Context assembly and the
 reviewer's tool set key off `step.kind`, never `kindOf(step.role)`. A
 reviewer's `step.tools` is false; its read-only tool set is granted by kind.
 
-Until the pass loop driver lands (L3), the CLI and the worker refuse a pass
-loop (`<path>: pass loops are not run by this build`, naming the top-level
-entry that holds it) rather than run its body once as a straight line. Until
-loop state persists (L4), a resume request whose steps carry a loop is
+Until loop state persists (L4), a resume request whose steps carry a loop is
 refused before the state file is read (`{"refused":true,"reason":"loop_resume"}`):
-the iteration count and the cursor inside a body are in memory only.
+the iteration and pass counts and the cursor inside a body are in memory only.
 
 ### Driver details (L2)
 
@@ -654,6 +656,53 @@ the iteration count and the cursor inside a body are in memory only.
   `.replan` gives the planner that text plus the full last feedback. Failed
   iterations never count toward `fail_threshold`; executor step-budget
   retries inside a body keep their own `exec_fail_count` rule.
+
+### Driver details (L3)
+
+- **When a pass ends.** The dry gate runs on every forward move out of the
+  body (the last step, or a nested task loop that ends there). It is keyed on
+  leaving the body, not on arriving at `end`: the writer sits at `end`, so its
+  reworks run no gate. Rework and replan inside the body end no pass.
+- **Ledger read.** Through the tools worker's raw `read_file`, like an
+  artifact gate. Only its `NotFound` reply is a missing ledger; an unreachable
+  worker, any other error (a ledger over the 4 MiB read cap included) or a
+  malformed reply fails the gate. Known limit: `read_file` reports every
+  failed open as `NotFound`, so a ledger the process may not open reads as
+  missing. A blank key string fails like a missing one.
+- **Seen set.** One JSON string per line, so a key with a newline stays one
+  key. A failed gate records nothing. The set outlives a `.replan` re-entry.
+- **Baseline.** A fresh start replaces the file with the keys already in the
+  ledger, so rows from an earlier mission never count as new (decided
+  2026-12-22). A ledger that fails the check at that point gives no baseline:
+  `LOOP.md` records `- <loop> start: ledger check failed: <why>; its rows will
+  count as new`, which only delays the dry exit.
+- **Order.** The dry exit is checked before the cap, so a dry exit on the last
+  allowed pass leaves as dry. A failed gate resets the streak.
+- **Cap.** `.escalate` ends the mission `failed`/`escalated` with `loop <id>
+  not dry after <n> passes; last pass: <outcome>`. `.replan` gives the planner
+  before the loop that text and enters the loop again from pass 1 with an
+  empty streak; it repeats until dry, the budget or `max_role_turns`.
+  A `.replan` goes to the nearest planner in scope even when an earlier pass
+  loop lies between; that loop then runs again.
+- **Empty plan.** After `{"tasks":[]}` no executor runs in that pass: a task
+  loop is left at its start and an executor directly in the body is skipped.
+  A later step may still add a fix task, which runs.
+- **What the planner knows.** Its prompt ends with a note that it runs once per
+  pass, must not plan an earlier task again and may return no tasks. Its input
+  gains `PLAN.md` first and `LOOP.md` last. Every other step of the body
+  outside a task loop reads `LOOP.md` too.
+- **Writer.** After a pass loop the integration task lists the files of every
+  task loop in the pass, and is used even when no question was ever asked.
+- **Checks in the body.** A check directly in a pass loop body keeps the
+  command step rules: a failure reworks and counts toward `fail_threshold`,
+  and that count is not reset between passes (only a verifier resets it).
+- **`LOOP.md`.** One line per pass, `- <loop> pass <n>: <k> new`, `dry (<i> of
+  <rounds>)` or `ledger check failed: <why>`, and one at the end: `- loop <id>
+  dry after <n> passes` or `- loop <id> capped after <n> passes, not dry`,
+  followed by `, replanned` or `, mission escalated` when that is what came next.
+- **For L4.** `seen.txt` is written before `mission.json`. A kill between the
+  two would, on resume, run the last body step again and find its keys already
+  seen, which reads as dry. L4 must make that pass count its own keys.
 
 ### Test contract (RED first)
 
