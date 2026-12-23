@@ -345,14 +345,6 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
         "{{\"refused\":true,\"reason\":\"invalid_steps\",\"detail\":{f}}}",
         .{json.fmt(reason, .{})},
     );
-    // Loop state (iteration, task, capped) is not persisted until L4; a
-    // resume would restart every loop's count. Refuse before reading state.
-    if (p.resume_flag and p.loops.len > 0) return std.fmt.allocPrint(
-        arena,
-        "{{\"refused\":true,\"reason\":\"loop_resume\",\"detail\":{f}}}",
-        .{json.fmt("a mission with loop steps does not resume in this build", .{})},
-    );
-
     // A structurally malformed policy record is refused, not dropped: the
     // trace must never claim a policy the start did not carry.
     if (p.policy_refusal) |reason| return std.fmt.allocPrint(
@@ -429,7 +421,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
         if (!std.mem.eql(u8, loaded.mission_id, p.mission_id)) return error.MalformedRequest;
         // The pin check comes first, terminal states included: a resume under
         // a different pipeline is refused with nothing run or persisted.
-        if (!pipeline.samePipeline(loaded.pipeline, p.steps)) return std.fmt.allocPrint(
+        if (!pipeline.samePipeline(loaded.pipeline, p.steps) or !pipeline.sameLoops(loaded.loops, p.loops)) return std.fmt.allocPrint(
             arena,
             "{{\"refused\":true,\"reason\":\"pipeline_changed\",\"detail\":{f}}}",
             .{json.fmt(pipeline.pipeline_changed_detail, .{})},
@@ -438,6 +430,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
         // The request's steps carry the pinned definition text the store
         // does not keep; `loaded` is freed on return, so detach first.
         m.pipeline = p.steps;
+        m.loops = p.loops;
         // Resuming a terminal mission is idempotent: report, run nothing.
         if (m.state == .done or m.state == .failed) return replyTerminal(arena, &m);
         // A running cursor outside the pipeline is a different pipeline's
@@ -446,6 +439,11 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
             m.step_index = m.pipeline.len;
         } else if (m.step_index >= m.pipeline.len) {
             return error.Failed;
+        } else if (pipeline.taskLoopOf(m.loops, m.step_index)) |li| {
+            // Past the loop's start (which picks the task itself) the body
+            // works on the task at the cursor: it must be an unfinished one.
+            if (m.step_index > m.loops[li].start and
+                (m.task_index >= m.tasks.len or m.tasks[m.task_index].done or m.tasks[m.task_index].capped)) return error.Failed;
         }
     } else {
         m = .{
@@ -490,7 +488,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
             };
             // The baseline: rows an earlier mission left in the ledger are
             // seen already, so only what this mission adds counts as new.
-            switch (try dryGate(self, arena, cfg, loop)) {
+            switch (try dryGate(self, arena, cfg, loop, 0)) {
                 .new => {},
                 .failed => |why| try loopLine(self, cfg, try std.fmt.allocPrint(arena, "- {s} start: ledger check failed: {s}; its rows will count as new\n", .{ loop.id, why })),
             }
@@ -1580,9 +1578,12 @@ fn loopStore(arena: std.mem.Allocator, cfg: RunConfig, loop: pipeline.Loop) erro
     return store_mod.Store.init(try std.fmt.allocPrint(arena, "{s}/loops/{s}", .{ cfg.store.root, loop.id }));
 }
 
-/// The dry gate over the loop's ledger: how many keys this pass added, each
+/// The dry gate over the loop's ledger: how many keys `pass` added, each
 /// recorded as seen, or why the ledger cannot be trusted (nothing recorded).
-fn dryGate(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, loop: pipeline.Loop) MissionError!union(enum) { new: usize, failed: []const u8 } {
+/// Pass 0 is the baseline taken at the start. The seen file is written before
+/// `mission.json`; running the same pass again after a kill between the two
+/// gives the same count.
+fn dryGate(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, loop: pipeline.Loop, pass: usize) MissionError!union(enum) { new: usize, failed: []const u8 } {
     // Validation requires `until` on a pass loop; without it nothing is dry.
     const dry = loop.until orelse return .{ .failed = "the loop names no ledger" };
     // The ledger is read whole every pass; the mission's arena never frees.
@@ -1601,14 +1602,14 @@ fn dryGate(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
         error.NotFound => "",
         else => return error.Failed,
     };
-    switch (try pipeline.scanLedger(scratch, ledger, dry.key, seen)) {
+    switch (try pipeline.scanLedger(scratch, ledger, dry.key, seen, pass)) {
         .bad => |why| return .{ .failed = try std.fmt.allocPrint(arena, "{s} {s}", .{ dry.ledger, why }) },
-        .new => |keys| {
-            if (keys.len > 0) store.appendArtifact(self.gpa, seen_artifact, try pipeline.seenLines(scratch, keys)) catch |err| switch (err) {
+        .ok => |found| {
+            if (found.record.len > 0) store.appendArtifact(self.gpa, seen_artifact, try pipeline.seenLines(scratch, pass, found.record)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Failed,
             };
-            return .{ .new = keys.len };
+            return .{ .new = found.new.len };
         },
     }
 }
@@ -1617,7 +1618,8 @@ fn dryGate(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
 /// cursor goes. Null when the cap escalated (the mission already failed).
 fn endPass(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, m: *Mission, li: usize) MissionError!?usize {
     const loop = m.loops[li];
-    const gate_out = try dryGate(self, arena, cfg, loop);
+    m.pass_total += 1;
+    const gate_out = try dryGate(self, arena, cfg, loop, m.pass_total);
     m.passes += 1;
     const n = m.passes;
     const next = pipeline.afterPass(loop, n, m.dry_streak, switch (gate_out) {
@@ -5613,22 +5615,6 @@ test "task loop: an artifact gate is not a role turn" {
     try expectTerminal(tr.res.ok, "done", "completed");
 }
 
-test "a mission with loops refuses to resume until loop state persists" {
-    var h = try Harness.init(testing.allocator, &.{exec_ok});
-    defer h.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "true")});
-    const req = try h.startReq(testing.allocator, try loopReq(arena, "", 2, "escalate", body, "", ",\"resume\":true"));
-    defer testing.allocator.free(req);
-    const res = try h.caller.call("zygos::missions::start", req);
-    defer res.deinit(testing.allocator);
-    try expectHas(res.ok, "\"refused\":true");
-    try expectHas(res.ok, "\"reason\":\"loop_resume\"");
-    try testing.expectEqual(@as(usize, 0), h.provider.callCount());
-}
-
 test "task loop: a step after the loop reads EXEC.md and LOOP.md, not the gate output of every attempt" {
     var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, roleText("critique") });
     defer h.deinit();
@@ -5727,7 +5713,7 @@ test "pass loop: 5, 2, 0 and 0 new keys stop after two dry passes; an empty plan
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "done", "completed");
     try expectSeq(&.{ "planner", "executor", "planner", "executor", "executor", "planner", "planner", "executor", "verifier", "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
-    try testing.expectEqualStrings("\"c1\"\n\"c2\"\n\"c3\"\n\"c4\"\n\"c5\"\n\"c6\"\n\"c7\"\n", try seenText(h, arena));
+    try testing.expectEqualStrings("1 \"c1\"\n1 \"c2\"\n1 \"c3\"\n1 \"c4\"\n1 \"c5\"\n2 \"c6\"\n2 \"c7\"\n", try seenText(h, arena));
 
     const log_text = try h.store().readArtifact(testing.allocator, "LOOP.md");
     defer testing.allocator.free(log_text);
@@ -5769,7 +5755,7 @@ test "pass loop: a key seen before stays seen, so a rejected row found again doe
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "done", "completed");
     try expectArtifactHas(h, "LOOP.md", "- loop rounds dry after 3 passes\n");
-    try testing.expectEqualStrings("\"c1\"\n", try seenText(h, arena));
+    try testing.expectEqualStrings("1 \"c1\"\n", try seenText(h, arena));
 }
 
 test "pass loop: a malformed ledger row is never dry; its line reaches the next planner and the cap records it" {
@@ -5887,7 +5873,7 @@ test "pass loop: a fresh start ignores rows already in the ledger and drops an e
     // The ledger holds c1 from an earlier run, whose seen set also had c2.
     _ = try rootShell(h, arena, "mkdir -p memory && echo '{\"id\":\"c1\"}' > memory/claims.jsonl");
     const old = store_mod.Store.init(try std.fmt.allocPrint(arena, "{s}/loops/rounds", .{h.root}));
-    try old.writeArtifact(testing.allocator, "seen.txt", "\"c1\"\n\"c2\"\n");
+    try old.writeArtifact(testing.allocator, "seen.txt", "0 \"c1\"\n1 \"c2\"\n");
     // This mission finds c2: new to it, while c1 is not.
     const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "echo '{\"id\":\"c2\"}' >> memory/claims.jsonl")});
     var tr = try runTraced(h, try passReq(arena, "", 1, 3, "escalate", body, ",{\"id\":\"executor\"}", ""));
@@ -5895,7 +5881,7 @@ test "pass loop: a fresh start ignores rows already in the ledger and drops an e
     try expectTerminal(tr.res.ok, "done", "completed");
     try expectArtifactHas(h, "LOOP.md", "- rounds pass 1: 1 new\n");
     try expectArtifactHas(h, "LOOP.md", "- loop rounds dry after 2 passes\n");
-    try testing.expectEqualStrings("\"c1\"\n\"c2\"\n", try seenText(h, arena));
+    try testing.expectEqualStrings("0 \"c1\"\n1 \"c2\"\n", try seenText(h, arena));
 }
 
 test "pass loop: a ledger that is broken at the start is noted and never counts as an empty baseline" {
@@ -5951,5 +5937,234 @@ test "pass loop: under every context strategy a later pass's planner sees what w
         try expectHas(planner, "- [x] polish the gizmo");
         try expectHas(planner, "- rounds pass 1: 1 new");
         try expectHas(h.provider.requests.items[3], "Integrate the loop results");
+    }
+}
+
+// -- resume with loops (docs/specs/mission.md "Loop steps", L4) ----------------
+
+/// Leave the root as a killed mission would: `extra`'s own pipeline and loops,
+/// with the cursor and progress of `at`. Returns the resume request's fields.
+fn saveMid(h: *Harness, arena: std.mem.Allocator, extra: []const u8, at: Mission) ![]const u8 {
+    const req = try h.startReq(testing.allocator, extra);
+    defer testing.allocator.free(req);
+    const p = try start_mod.parse(arena, try arena.dupe(u8, req));
+    try testing.expectEqual(@as(?[]const u8, null), p.steps_refusal);
+    var m = at;
+    m.mission_id = p.mission_id;
+    m.objective = p.objective.?;
+    m.pipeline = p.steps;
+    m.loops = p.loops;
+    try h.store().save(testing.allocator, &m);
+    try h.store().writeArtifact(testing.allocator, "MISSION.md", "# Mission\n\nseed: gizmo\n");
+    return std.fmt.allocPrint(arena, "{s},\"resume\":true", .{extra});
+}
+
+test "resume in a task loop keeps the iteration: a third failure hits the cap of three" {
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "echo \"it $ZYGOS_LOOP_ITERATION\"; exit 1")});
+    var tasks = [_]model.Task{.{ .desc = "q one" }};
+    // Killed at the gate (step 1) of iteration 2.
+    const extra = try saveMid(h, arena, try loopReq(arena, "", 3, "escalate", body, "", ""), .{ .mission_id = "", .tasks = &tasks, .step_index = 1, .loop_fails = 1 });
+    var tr = try runTraced(h, extra);
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try expectHas(tr.res.ok, "loop answer gave up on task 1 after 3 iterations");
+    try expectArtifactHas(h, "step-answer-check-1.md", "it 2");
+    // Only iteration 3 ran an executor.
+    try testing.expectEqual(@as(usize, 1), h.provider.callCount());
+}
+
+test "resume in a pass loop keeps the pass count, the dry streak and an empty plan" {
+    var h = try Harness.init(testing.allocator, &.{exec_ok});
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "true")});
+    // Killed after pass 3's planner returned no tasks, with one dry pass.
+    const extra = try saveMid(h, arena, try passReq(arena, "", 2, 6, "escalate", body, ",{\"id\":\"executor\"}", ""), .{ .mission_id = "", .step_index = 1, .passes = 2, .dry_streak = 1, .pass_total = 2, .plan_empty = true });
+    var tr = try runTraced(h, extra);
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectArtifactHas(h, "LOOP.md", "- rounds pass 3: dry (2 of 2)\n");
+    // No executor ran in the pass, only the writer after it.
+    try expectSeq(&.{"executor"}, try traceField(arena, tr.trace, "role_start", "role"));
+    try expectHas(h.provider.requests.items[0], "Integrate the loop results");
+}
+
+test "resume after a kill inside the dry gate: the pass runs its last step again and its keys still count as new" {
+    var h = try Harness.init(testing.allocator, &.{ roleText("gaps"), plan_none, roleText("no gaps"), exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = try rootShell(h, arena, "mkdir -p memory && echo '{\"id\":\"c1\"}' > memory/claims.jsonl");
+    const body = "{\"id\":\"planner\"},{\"id\":\"critic\",\"system\":\"Find gaps.\"}";
+    const extra = try saveMid(h, arena, try passReq(arena, "", 1, 6, "escalate", body, ",{\"id\":\"executor\"}", ""), .{ .mission_id = "", .step_index = 1 });
+    // seen.txt was written, mission.json was not.
+    const dir = store_mod.Store.init(try std.fmt.allocPrint(arena, "{s}/loops/rounds", .{h.root}));
+    try dir.writeArtifact(testing.allocator, "seen.txt", "1 \"c1\"\n");
+    var tr = try runTraced(h, extra);
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectArtifactHas(h, "LOOP.md", "- rounds pass 1: 1 new\n");
+    try expectArtifactHas(h, "LOOP.md", "- loop rounds dry after 2 passes\n");
+    try testing.expectEqualStrings("1 \"c1\"\n", try seenText(h, arena));
+}
+
+test "resume with a changed loop shape, or a state file from before loop state, is refused with nothing run" {
+    var h = try Harness.init(testing.allocator, &.{});
+    defer h.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = "{\"id\":\"planner\"},{\"id\":\"critic\",\"system\":\"Find gaps.\"}";
+    const after = ",{\"id\":\"executor\"}";
+    const saved = try passReq(arena, "", 2, 6, "escalate", body, after, "");
+    _ = try saveMid(h, arena, saved, .{ .mission_id = "", .step_index = 1 });
+    for ([_][]const u8{
+        try passReq(arena, "", 1, 6, "escalate", body, after, ",\"resume\":true"),
+        try passReq(arena, "", 2, 7, "escalate", body, after, ",\"resume\":true"),
+        try passReq(arena, "", 2, 6, "proceed", body, after, ",\"resume\":true"),
+    }) |extra| {
+        const req = try h.startReq(testing.allocator, extra);
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try expectRefusedChanged(res.ok);
+    }
+    // 8.2.0 and 8.3.0 wrote no loop table.
+    const text = try h.store().readArtifact(arena, "mission.json");
+    const cut = std.mem.indexOf(u8, text, ",\"loops\":").?;
+    try h.store().writeArtifact(testing.allocator, "mission.json", try std.fmt.allocPrint(arena, "{s}}}", .{text[0..cut]}));
+    const req = try h.startReq(testing.allocator, try std.fmt.allocPrint(arena, "{s},\"resume\":true", .{saved}));
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try expectRefusedChanged(res.ok);
+    try testing.expectEqual(@as(usize, 0), h.provider.callCount());
+}
+
+test "a mission with loops that parked at the gate resumes there and completes without another turn" {
+    var h = try Harness.init(testing.allocator, &.{ plan_none, exec_ok });
+    defer h.deinit();
+    const gate_fake = try FakeGate.start(testing.allocator, &h.actor, &h.registry, &.{ "{\"approved\":false,\"resolved\":false,\"reason\":\"timeout\"}", "{\"approved\":true}" });
+    defer gate_fake.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "true")});
+    const base = try passReq(arena, "", 1, 3, "escalate", body, ",{\"id\":\"executor\"}", "");
+    const extra = try std.mem.replaceOwned(u8, arena, base, "zygos::approvals::request", "test::gate::request");
+    {
+        const req = try h.startReq(testing.allocator, extra);
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try expectHas(res.ok, "gating");
+    }
+    const req = try h.startReq(testing.allocator, try std.fmt.allocPrint(arena, "{s},\"resume\":true", .{extra}));
+    defer testing.allocator.free(req);
+    const res = try h.caller.call("zygos::missions::start", req);
+    defer res.deinit(testing.allocator);
+    try expectTerminal(res.ok, "done", "completed");
+    try testing.expectEqual(@as(usize, 2), h.provider.callCount());
+}
+
+test "a loop mission paused at any of its turns and resumed ends exactly like one that never stopped" {
+    const script = [_][]const u8{
+        plan1,             exec_ok,     plan2,               exec_ok,     exec_ok, plan_none, plan_none,
+        roleText("draft"), verify_fail, roleText("draft 2"), verify_pass,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "mkdir -p memory; case $ZYGOS_TASK_INDEX in 1) set -- 1 2 3 4 5;; 2) set -- 6 7 1;; *) set --;; esac; " ++
+        "for i in \"$@\"; do echo \"{\\\"id\\\":\\\"c$i\\\"}\" >> memory/claims.jsonl; done")});
+    const extra = try passReq(arena, "", 2, 4, "escalate", body, ",{\"id\":\"executor\"},{\"id\":\"verifier\"}", "");
+
+    var want: [3][]const u8 = undefined;
+    // Run 0 is never paused; run k is paused during turn k.
+    for (0..script.len + 1) |k| {
+        var h = try Harness.init(testing.allocator, &script);
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        const ctl_worker = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "test-control");
+        defer ctl_worker.stop();
+        const req = try h.startReq(testing.allocator, extra);
+        defer testing.allocator.free(req);
+        if (k == 0) {
+            const res = try h.caller.call("zygos::missions::start", req);
+            defer res.deinit(testing.allocator);
+            try expectTerminal(res.ok, "done", "completed");
+        } else {
+            h.provider.park_at = k - 1;
+            var ctx: StartCtx = .{ .h = h, .req = req };
+            const t = try std.Thread.spawn(.{}, StartCtx.run, .{&ctx});
+            h.provider.entered.wait();
+            const pres = try ctl_worker.call("zygos::missions::pause", "{\"mission_id\":\"m-1\"}");
+            defer pres.deinit(testing.allocator);
+            h.provider.release.set();
+            t.join();
+            defer ctx.res.deinit(testing.allocator);
+            try expectHas(ctx.res.ok, "\"paused\":true");
+
+            const rreq = try h.startReq(testing.allocator, try std.fmt.allocPrint(arena, "{s},\"resume\":true", .{extra}));
+            defer testing.allocator.free(rreq);
+            const res = try h.caller.call("zygos::missions::start", rreq);
+            defer res.deinit(testing.allocator);
+            try expectTerminal(res.ok, "done", "completed");
+        }
+        try testing.expectEqual(script.len, h.provider.callCount());
+        const got = [3][]const u8{
+            try arena.dupe(u8, try h.store().readArtifact(arena, "LOOP.md")),
+            try arena.dupe(u8, try h.store().readArtifact(arena, "PLAN.md")),
+            try seenText(h, arena),
+        };
+        if (k == 0) want = got else for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+    }
+}
+
+test "resume inside a task loop with no unfinished task at the cursor fails closed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var none = [_]model.Task{};
+    var done = [_]model.Task{.{ .desc = "q one", .done = true }};
+    var capped = [_]model.Task{.{ .desc = "q one", .capped = true }};
+    for ([_][]model.Task{ &none, &done, &capped }) |tasks| {
+        var h = try Harness.init(testing.allocator, &.{exec_ok});
+        defer h.deinit();
+        const shell = try startShell(h);
+        defer shell.stop();
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "true")});
+        const extra = try saveMid(h, arena, try loopReq(arena, "", 3, "escalate", body, "", ""), .{ .mission_id = "", .tasks = tasks, .step_index = 1 });
+        const req = try h.startReq(testing.allocator, extra);
+        defer testing.allocator.free(req);
+        const res = try h.caller.call("zygos::missions::start", req);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(@as(usize, 0), h.provider.callCount());
     }
 }

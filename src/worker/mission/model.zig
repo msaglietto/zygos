@@ -59,18 +59,22 @@ pub const Mission = struct {
     /// stored mission does not carry it yet); `step_index` indexes into it.
     pipeline: []const pipeline.Step = &.{},
     /// The loop table beside `pipeline` (empty without loops). Shared, like
-    /// the pipeline; not persisted yet (a mission with loops does not resume).
+    /// the pipeline. It and the progress below persist only when it is not
+    /// empty.
     loops: []const pipeline.Loop = &.{},
     /// Failed iterations of the current task in its task loop; the next
-    /// iteration is `loop_fails + 1`. In-memory only, like `loops`.
+    /// iteration is `loop_fails + 1`.
     loop_fails: usize = 0,
     /// Finished passes of the pass loop at the cursor, and how many of the
     /// latest were dry in a row. Pass loops never nest, so one pair serves;
-    /// both reset when a loop is left. In-memory only, like `loops`.
+    /// both reset when a loop is left.
     passes: usize = 0,
     dry_streak: usize = 0,
+    /// Passes finished over the whole mission, never reset: the stamp on each
+    /// `seen.txt` line, which tells a pass's own keys from earlier ones.
+    pass_total: usize = 0,
     /// The planner of the pass at the cursor returned no tasks: no executor
-    /// runs until the next pass. In-memory only.
+    /// runs until the next pass.
     plan_empty: bool = false,
     /// Cursor into `pipeline` while `running`; the list length at `gating`
     /// and `done`.
@@ -81,14 +85,23 @@ pub const Mission = struct {
     plan_versions: usize = 0,
 
     /// Only for gpa-owned missions (mission_store.load), whose `pipeline`
-    /// is a deep copy: ids and hashes are freed with the list.
+    /// and `loops` are deep copies, freed with everything they own.
     pub fn deinit(self: *Mission, gpa: std.mem.Allocator) void {
         for (self.pipeline) |st| {
             gpa.free(st.id);
             if (st.definition_sha256) |h| gpa.free(h);
             if (st.command_sha256) |h| gpa.free(h);
+            if (st.artifact) |a| gpa.free(a.path);
         }
         gpa.free(self.pipeline);
+        for (self.loops) |l| {
+            gpa.free(l.id);
+            if (l.until) |d| {
+                gpa.free(d.ledger);
+                gpa.free(d.key);
+            }
+        }
+        gpa.free(self.loops);
         for (self.step_runs.items) |r| gpa.free(r.id);
         gpa.free(self.step_runs.items);
         gpa.free(self.mission_id);
@@ -162,6 +175,7 @@ pub fn cloneToArena(arena: std.mem.Allocator, m: *const Mission) error{OutOfMemo
         .loop_fails = m.loop_fails,
         .passes = m.passes,
         .dry_streak = m.dry_streak,
+        .pass_total = m.pass_total,
         .plan_empty = m.plan_empty,
         .step_index = m.step_index,
         .step_runs = .{ .items = runs },
@@ -208,6 +222,7 @@ test "cloneToArena copies every persisted field and detaches ownership" {
         .loop_fails = 2,
         .passes = 3,
         .dry_streak = 1,
+        .pass_total = 9,
         .plan_empty = true,
         .step_index = 2,
         .step_runs = .{ .items = &runs_src },
@@ -225,6 +240,7 @@ test "cloneToArena copies every persisted field and detaches ownership" {
     try testing.expectEqual(@as(usize, 2), c.loop_fails);
     try testing.expectEqual(@as(usize, 3), c.passes);
     try testing.expectEqual(@as(usize, 1), c.dry_streak);
+    try testing.expectEqual(@as(usize, 9), c.pass_total);
     try testing.expect(c.plan_empty);
     // In-memory-only fields do not travel with the snapshot.
     try testing.expectEqualStrings("", c.tasks[0].result);

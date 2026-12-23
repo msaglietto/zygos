@@ -377,9 +377,9 @@ lets its exit code decide.
 ## Loop steps
 
 Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
-Built so far: L1 (parse and boot refusals), L2 (task loops run, 8.2.0) and L3
-(pass loops run, 8.3.0). A mission with loops refuses to resume until L4
-(`loop_resume`).
+Built so far: L1 (parse and boot refusals), L2 (task loops run, 8.2.0), L3
+(pass loops run, 8.3.0) and L4 (loop progress persists and resumes, 8.4.0).
+The trace events, `loops/<id>.jsonl` and the views are L5.
 Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
 and travels byte for byte as before.
 
@@ -560,8 +560,9 @@ into a pass loop:
 
 ### Persistence, resume, consumers
 
-- `mission.json` gains `loops`: per loop `{id, iteration, dry_streak,
-  task_index, capped}`. Each iteration appends a JSON line to
+- `mission.json` gains `loops` (the pinned table) and `loop_state` (where the
+  mission is in it); see "Driver details (L4)". Each iteration appends a JSON
+  line to
   `<planning>/loops/<id>.jsonl` (iteration, task, step, gate exit, verdict,
   new keys, tokens); `LOOP.md` is the readable roll-up later steps read.
 - The loop table (ids, over, spans, until, caps, on_cap) and each artifact
@@ -611,10 +612,6 @@ custom step. So the store persists the `artifact` field and the `loops`
 table and rebuilds kinds from them on load. Context assembly and the
 reviewer's tool set key off `step.kind`, never `kindOf(step.role)`. A
 reviewer's `step.tools` is false; its read-only tool set is granted by kind.
-
-Until loop state persists (L4), a resume request whose steps carry a loop is
-refused before the state file is read (`{"refused":true,"reason":"loop_resume"}`):
-the iteration and pass counts and the cursor inside a body are in memory only.
 
 ### Driver details (L2)
 
@@ -669,8 +666,8 @@ the iteration and pass counts and the cursor inside a body are in memory only.
   malformed reply fails the gate. Known limit: `read_file` reports every
   failed open as `NotFound`, so a ledger the process may not open reads as
   missing. A blank key string fails like a missing one.
-- **Seen set.** One JSON string per line, so a key with a newline stays one
-  key. A failed gate records nothing. The set outlives a `.replan` re-entry.
+- **Seen set.** One key per line as a JSON string, so a key with a newline
+  stays one key (L4 adds a stamp). A failed gate records nothing. The set outlives a `.replan` re-entry.
 - **Baseline.** A fresh start replaces the file with the keys already in the
   ledger, so rows from an earlier mission never count as new (decided
   2026-12-22). A ledger that fails the check at that point gives no baseline:
@@ -700,9 +697,31 @@ the iteration and pass counts and the cursor inside a body are in memory only.
   <rounds>)` or `ledger check failed: <why>`, and one at the end: `- loop <id>
   dry after <n> passes` or `- loop <id> capped after <n> passes, not dry`,
   followed by `, replanned` or `, mission escalated` when that is what came next.
-- **For L4.** `seen.txt` is written before `mission.json`. A kill between the
-  two would, on resume, run the last body step again and find its keys already
-  seen, which reads as dry. L4 must make that pass count its own keys.
+
+### Driver details (L4)
+
+- **State file.** With loops, `mission.json` ends with
+  `"loops":[{"id","over","start","end","parent"?,"until"?:{"ledger","key","rounds"},"max_iterations","on_cap"}]`
+  and `"loop_state":{"loop_fails","passes","dry_streak","pass_total","plan_empty"}`,
+  and an artifact step's pin carries `"artifact":{"path","pred"}`. One progress
+  record serves every loop: a task loop holds no loop, pass loops do not nest,
+  and a loop's counts reset when it is left. `task_index` and each task's
+  `capped` stay where they were. Without loops the file keeps its bytes.
+- **Load.** A badly typed or out-of-range loop entry, a table without its
+  `loop_state`, or an unknown predicate is `Corrupt`; none of them reads as
+  zero progress. `artifact` and `reviewer` kinds are rebuilt from the pins and
+  the table.
+- **Resume.** A table or pin that differs from the request's refuses
+  (`pipeline_changed`), and so does a loop mission saved by 8.2.0 or 8.3.0,
+  which wrote no table. Otherwise the step at the cursor runs again in the same
+  iteration, pass and streak, at `gating` too.
+  A cursor past a task loop's start whose `task_index` names no unfinished
+  task fails the resume; nothing runs.
+- **Seen stamps.** Each `seen.txt` line is `<pass> <key as a JSON string>`, the
+  pass counted over the whole mission (`pass_total`, 0 for the baseline). The
+  file is written before `mission.json`; a kill between the two runs the
+  pass's last step again, and keys stamped with that same pass still count as
+  new. `LOOP.md` and `EXEC.md` may then hold a line or section twice.
 
 ### Test contract (RED first)
 
@@ -743,7 +762,8 @@ libc-backed (std.Io stays out of worker modules per Z-02), no bus code.
 `Mission` gains these persisted fields:
 
 - `pipeline`: the pinned list `[{"id","definition_sha256","tools"}]`, plus
-  `"command_sha256"` on a command step;
+  `"command_sha256"` on a command step and `"artifact"` on an artifact gate;
+- `loops` and `loop_state`, only with loops ("Driver details (L4)");
 - `step_index`;
 - `step_runs`, an id → count map;
 - `mission_versions` and `plan_versions`, the counters behind

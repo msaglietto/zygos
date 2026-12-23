@@ -6,6 +6,12 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.4.0] - 2026-12-23
+
+### Added
+
+- A mission with loops resumes (issue #59). `mission.json` now saves the loop table and the progress in it (iteration, pass count, dry count), so `zygos mission resume` and a start request with `"resume":true` continue in the same iteration and pass, also at the approval gate. The `loop_resume` refusal is gone. A resume whose loops differ from the saved ones is refused with `pipeline_changed`, and so is a loop mission saved by 8.2.0 or 8.3.0, which did not save its loops. Loop state that cannot be read makes the file corrupt instead of restarting the count. Each line of `<planning>/loops/<id>/seen.txt` starts with the number of the pass that found the key, so a process killed at the end of a pass does not count that pass as dry when it resumes. A mission without loops writes the same `mission.json` as before.
+
 ## [8.3.0] - 2026-12-22
 
 ### Added

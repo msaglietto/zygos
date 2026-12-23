@@ -36,7 +36,7 @@ While `running`, the mission state names the step at its cursor, for example `ru
 
 A failed verification sends the mission back to the executor step. So does an explicit denial of the completion gate. Three failed verifications in a row, or three explicit gate denials, stops the run. A timeout on the gate leaves the mission parked in `gating`. A missing gate, an unreachable gate, or a malformed gate reply can never mark the mission done.
 
-`.steps` in `zygos.zon` replaces the four default steps with your own list: extra model steps, `.command` checks, task loops that run each task until its checks pass and a `reviewer` accepts, and pass loops that repeat their steps until passes stop adding new ledger entries (a mission with loops does not resume yet). See [mission](docs/specs/mission.md), "Pipeline config" and "Loop steps".
+`.steps` in `zygos.zon` replaces the four default steps with your own list: extra model steps, `.command` checks, task loops that run each task until its checks pass and a `reviewer` accepts, and pass loops that repeat their steps until passes stop adding new ledger entries. See [mission](docs/specs/mission.md), "Pipeline config" and "Loop steps".
 
 By default each role is prompted from the files in `.planning/`. `zygos.zon` can select the `recall` or `thread` strategy; an unknown strategy refuses to boot. See [context](docs/specs/context.md).
 

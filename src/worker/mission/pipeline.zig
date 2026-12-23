@@ -1374,28 +1374,39 @@ pub fn passEnded(loops: []const Loop, from: usize, to: usize) ?usize {
 }
 
 pub const LedgerScan = union(enum) {
-    /// The keys not in the seen set, once each, in ledger order.
-    new: []const []const u8,
+    ok: struct {
+        /// The keys no earlier pass saw, once each, in ledger order.
+        new: []const []const u8,
+        /// Those of `new` the seen file does not hold yet.
+        record: []const []const u8,
+    },
     /// Why the ledger cannot be trusted; the pass is not dry.
     bad: []const u8,
 };
 
-/// Every ledger row's `key` that `seen` (the text of `seen.txt`) lacks. A
-/// non-blank line that is not a JSON object, or has no non-blank string
-/// under `key`, fails the whole scan. An unreadable seen line is skipped: its
-/// key then counts as new, which only delays the dry exit.
-pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8, seen: []const u8) error{OutOfMemory}!LedgerScan {
-    var known: std.StringHashMapUnmanaged(void) = .empty;
+/// The keys pass number `pass` added: every ledger row's `key` that no
+/// earlier pass put in `seen` (the text of `seen.txt`). A key stamped with
+/// `pass` itself was recorded by this same pass before a kill, so it still
+/// counts. A non-blank line that is not a JSON object, or has no non-blank
+/// string under `key`, fails the whole scan. An unreadable seen line is
+/// skipped: its key then counts as new, which only delays the dry exit.
+pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8, seen: []const u8, pass: usize) error{OutOfMemory}!LedgerScan {
+    // Key → true when an earlier pass (or an earlier row here) had it.
+    var known: std.StringHashMapUnmanaged(bool) = .empty;
     var seen_it = std.mem.splitScalar(u8, seen, '\n');
     while (seen_it.next()) |line| {
-        if (line.len == 0) continue;
-        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+        const space = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const stamp = std.fmt.parseInt(usize, line[0..space], 10) catch continue;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line[space + 1 ..], .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
-        if (v == .string) try known.put(arena, v.string, {});
+        if (v != .string) continue;
+        const slot = try known.getOrPut(arena, v.string);
+        slot.value_ptr.* = stamp < pass or (slot.found_existing and slot.value_ptr.*);
     }
     var new: std.ArrayList([]const u8) = .empty;
+    var record: std.ArrayList([]const u8) = .empty;
     var line_no: usize = 0;
     var it = std.mem.splitScalar(u8, ledger, '\n');
     while (it.next()) |line| {
@@ -1410,17 +1421,20 @@ pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8,
         if (std.mem.trim(u8, id, ws).len == 0) {
             return .{ .bad = try std.fmt.allocPrint(arena, "line {d} has no `{s}` string", .{ line_no, key }) };
         }
-        if ((try known.getOrPut(arena, id)).found_existing) continue;
+        const slot = try known.getOrPut(arena, id);
+        if (slot.found_existing and slot.value_ptr.*) continue;
+        if (!slot.found_existing) try record.append(arena, id);
+        slot.value_ptr.* = true;
         try new.append(arena, id);
     }
-    return .{ .new = new.items };
+    return .{ .ok = .{ .new = new.items, .record = record.items } };
 }
 
-/// `keys` as `seen.txt` lines: one JSON string per line, so a key with a
-/// newline stays one key.
-pub fn seenLines(arena: std.mem.Allocator, keys: []const []const u8) error{OutOfMemory}![]const u8 {
+/// `keys` as `seen.txt` lines, `<pass> <JSON string>`: a key with a newline
+/// stays one key, and the stamp says which pass found it.
+pub fn seenLines(arena: std.mem.Allocator, pass: usize, keys: []const []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (keys) |k| try out.print(arena, "{f}\n", .{std.json.fmt(k, .{})});
+    for (keys) |k| try out.print(arena, "{d} {f}\n", .{ pass, std.json.fmt(k, .{}) });
     return out.items;
 }
 
@@ -3509,14 +3523,17 @@ test "pass rules: the ledger scan returns each unseen key once and fails closed 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first = try scanLedger(arena, "{\"id\":\"a\"}\n\n{\"id\":\"b\",\"x\":1}\n{\"id\":\"a\"}\r\n", "id", "");
-    try expectNames(&.{ "a", "b" }, first.new);
+    const first = try scanLedger(arena, "{\"id\":\"a\"}\n\n{\"id\":\"b\",\"x\":1}\n{\"id\":\"a\"}\r\n", "id", "", 1);
+    try expectNames(&.{ "a", "b" }, first.ok.new);
+    try expectNames(&.{ "a", "b" }, first.ok.record);
     // The seen file round-trips, a key with a newline included.
-    const seen = try seenLines(arena, &.{ "a", "two\nlines" });
-    try testing.expectEqualStrings("\"a\"\n\"two\\nlines\"\n", seen);
-    const second = try scanLedger(arena, "{\"id\":\"two\\nlines\"}\n{\"id\":\"lines\"}\n{\"id\":\"a\"}", "id", seen);
-    try expectNames(&.{"lines"}, second.new);
-    try testing.expectEqual(@as(usize, 0), (try scanLedger(arena, "", "id", seen)).new.len);
+    const seen = try seenLines(arena, 1, &.{ "a", "two\nlines" });
+    try testing.expectEqualStrings("1 \"a\"\n1 \"two\\nlines\"\n", seen);
+    const second = try scanLedger(arena, "{\"id\":\"two\\nlines\"}\n{\"id\":\"lines\"}\n{\"id\":\"a\"}", "id", seen, 2);
+    try expectNames(&.{"lines"}, second.ok.new);
+    try testing.expectEqual(@as(usize, 0), (try scanLedger(arena, "", "id", seen, 2)).ok.new.len);
+    // A line that does not read is no key: its row counts as new.
+    try expectNames(&.{"a"}, (try scanLedger(arena, "{\"id\":\"a\"}", "id", "\"a\"\nx \"a\"\n1 a\n", 2)).ok.new);
 
     const bad = [_]struct { row: []const u8, why: []const u8 }{
         .{ .row = "not json", .why = "line 2 is not a JSON object" },
@@ -3526,9 +3543,22 @@ test "pass rules: the ledger scan returns each unseen key once and fails closed 
         .{ .row = "{\"id\":\" \"}", .why = "line 2 has no `id` string" },
     };
     for (bad) |b| {
-        const out = try scanLedger(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"new\"}}\n{s}\n", .{b.row}), "id", "");
+        const out = try scanLedger(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"new\"}}\n{s}\n", .{b.row}), "id", "", 1);
         try testing.expectEqualStrings(b.why, out.bad);
     }
+}
+
+test "pass rules: a pass run again after a kill still counts the keys it had already recorded" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Pass 2 recorded b, then the process died before mission.json said so.
+    const seen = "1 \"a\"\n2 \"b\"\n";
+    const again = try scanLedger(arena, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "id", seen, 2);
+    try expectNames(&.{ "b", "c" }, again.ok.new);
+    try expectNames(&.{"c"}, again.ok.record);
+    // The next pass sees all three as old.
+    try expectNames(&.{"c"}, (try scanLedger(arena, "{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "id", seen, 3)).ok.new);
 }
 
 test "pass rules: consecutive dry passes leave, a new key or a failed gate resets the streak, dry wins over the cap" {
