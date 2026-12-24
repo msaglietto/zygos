@@ -143,7 +143,7 @@ pub fn readFile(gpa: std.mem.Allocator, ws: Workspace, rel_path: []const u8) Ops
     defer gpa.free(abs_z);
 
     const fd = c.open(abs_z, .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return error.NotFound; // M1: read-open failures map to NotFound
+    if (fd < 0) return failedOpen();
     defer _ = c.close(fd);
 
     var buf: std.ArrayList(u8) = .empty;
@@ -1832,6 +1832,21 @@ test "write then read round-trips; parent dirs auto-created" {
     const got = try readFile(testing.allocator, ws, "deep/nested/dir/f.txt");
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("round trip!", got);
+}
+
+test "readFile: a file that exists but may not be opened is not NotFound" {
+    var t = try TestWs.init();
+    defer t.deinit();
+    const ws = try t.workspace();
+    try writeFile(testing.allocator, ws, "locked.txt", "x");
+    const abs = try ws.resolve(testing.allocator, "locked.txt");
+    defer testing.allocator.free(abs);
+    const abs_z = try testing.allocator.dupeZ(u8, abs);
+    defer testing.allocator.free(abs_z);
+    _ = c.chmod(abs_z, 0);
+    if (c.getuid() == 0) return error.SkipZigTest; // root opens anything
+    try testing.expectError(error.AccessDenied, readFile(testing.allocator, ws, "locked.txt"));
+    try testing.expectError(error.NotFound, readFile(testing.allocator, ws, "locked.txt/below"));
 }
 
 test "read missing file is NotFound" {

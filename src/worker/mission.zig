@@ -464,6 +464,12 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
     // not interpreted (the policy worker enforces). Absent ⇒ no event.
     if (p.policy) |pol| try trace_mod.emit(arena, cfg.trace_path, out_mod.policyEvent(pol));
 
+    // A planner killed between writing its plan and saving it runs again: it
+    // must not read the lost plan as work already asked. The tasks decide.
+    if (p.resume_flag and m.loops.len > 0) {
+        if (m.tasks.len > 0) try putArtifact(self, cfg, plan_artifact, try pipeline.planText(arena, m.tasks)) else try removeStale(self, cfg, plan_artifact);
+    }
+
     // Preserve intake criteria independently of model-authored MISSION.md.
     // Resume uses the original artifact, never a replacement request brief.
     // A fresh start owns BRIEF.md: roles treat it as authoritative, so a
@@ -477,9 +483,11 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
         // A fresh start owns the pipeline artifacts too: EXEC.md is
         // append-only and MISSION.md/PLAN.md are archived on a rewrite, so a
         // leftover from an earlier mission in a reused root must not leak in.
-        for ([_][]const u8{ exec_artifact, mission_artifact, plan_artifact, pipeline.loop_artifact }) |name| {
+        for ([_][]const u8{ exec_artifact, mission_artifact, plan_artifact }) |name| {
             try removeStale(self, cfg, name);
         }
+        // Only a mission with loops owns LOOP.md.
+        if (m.loops.len > 0) try removeStale(self, cfg, pipeline.loop_artifact);
         for (m.loops) |loop| {
             (try loopLogs(arena, cfg)).removeArtifact(self.gpa, try loopLogName(arena, loop)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -511,8 +519,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
     while (m.state != .done and m.state != .failed) {
         const prev_state = m.state;
         const prev_index = m.step_index;
-        // A check runs no role turn: exempt from the budget, and a steer taken
-        // here waits for the next role turn.
+        // A check runs no role turn: exempt from the budget.
         const at_check = m.state == .running and m.step_index < m.pipeline.len and
             (m.pipeline[m.step_index].kind == .check or m.pipeline[m.step_index].kind == .artifact);
         // Step boundary: abort wins, then the role-turn budget (the gate
@@ -540,7 +547,7 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                     .text = try trace_mod.clip(arena, m.steer),
                 } });
             }
-            const keep_steer = at_check;
+            const turns_before = m.role_turns_used;
             switch (m.state) {
                 .running => try runStep(self, arena, cfg, &m),
                 .gating => if (try gate(self, arena, cfg, &m)) {
@@ -552,7 +559,10 @@ fn runMission(self: *MissionOrchestrator, arena: std.mem.Allocator, request_json
                 },
                 .done, .failed => unreachable,
             }
-            if (!keep_steer) m.steer = "";
+            // A step that ran no role turn (a check, an artifact gate, a loop
+            // or executor with nothing to run, a denied completion) leaves it
+            // for the next one.
+            if (m.role_turns_used > turns_before) m.steer = "";
         }
         try self.persist(cfg.store, ctl, &m);
         if (m.state != prev_state or m.step_index != prev_index) {
@@ -1081,12 +1091,19 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 );
                 m.state = try Fsm.apply(m.state, .escalate);
             } else {
-                m.feedback = switch (why) {
+                const note = switch (why) {
                     .steps => "the previous attempt ran out of steps (max_steps); " ++
                         "finish this task with fewer, more decisive tool calls and then stop",
                     .repeat => "the previous attempt repeated the same tool call 6 times with the same result; " ++
                         "try a different approach",
                 };
+                // In a task loop the feedback is all the executor knows of the
+                // failed gate or the revision, so the note joins it.
+                if (pipeline.taskLoopOf(m.loops, m.step_index) == null or m.feedback.len == 0) {
+                    m.feedback = note;
+                } else if (!std.mem.endsWith(u8, m.feedback, note)) {
+                    m.feedback = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ m.feedback, note });
+                }
                 // state stays .running at this cursor — the loop re-runs this task.
             }
         },
@@ -1103,6 +1120,7 @@ fn stepExecutor(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
                 return bodyStepPassed(self, arena, cfg, m, li);
             }
             m.tasks[m.task_index].done = true;
+            if (m.loops.len > 0) try putArtifact(self, cfg, plan_artifact, try pipeline.planText(arena, m.tasks));
             try trace_mod.emit(arena, cfg.trace_path, .{ .task_done = .{
                 .index = @intCast(m.task_index + 1),
                 .total = @intCast(m.tasks.len),
@@ -1407,11 +1425,16 @@ fn moveTo(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, 
 }
 
 /// At a task loop's start: seed the objective as the only task when nothing
-/// was planned (an empty plan is a plan), run the first unfinished task, or leave the loop when every
-/// task is finished. True when the cursor left the loop.
+/// was planned (an empty plan is a plan) and run the first unfinished task. A
+/// loop reached with every task finished gets one (`arriveAtExecutor`), so its
+/// gates always judge something; only after an empty plan does the cursor
+/// leave the loop at once. True when it left.
 fn enterTaskLoop(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig, m: *Mission, li: usize) MissionError!bool {
-    if (m.tasks.len == 0 and !m.plan_empty) {
-        m.tasks = try arena.dupe(model.Task, &.{.{ .desc = m.objective }});
+    if (pipeline.firstUnfinished(m.tasks) == null and !m.plan_empty) {
+        m.tasks = if (m.tasks.len > 0 and m.passes > 0 and pipeline.opensPass(m.pipeline, m.loops, m.step_index))
+            try std.mem.concat(arena, model.Task, &.{ m.tasks, &.{try pipeline.againTask(arena, m.objective)} })
+        else
+            (try pipeline.arriveAtExecutor(arena, m.objective, m.tasks, m.pipeline, m.loops, m.step_index, m.step_runs)).tasks;
         try putArtifact(self, cfg, plan_artifact, try pipeline.planText(arena, m.tasks));
     }
     if (pipeline.firstUnfinished(m.tasks)) |i| {
@@ -1527,6 +1550,7 @@ fn iterationFailed(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: Ru
             // task indexes only grow and `{task}` never names an earlier
             // task's file.
             m.tasks[t].capped = true;
+            try putArtifact(self, cfg, plan_artifact, try pipeline.planText(arena, m.tasks));
             m.loop_fails = 0;
             m.feedback = try std.fmt.allocPrint(arena, "loop {s} gave up on task {d} ({s}) after {d} iterations. Plan the remaining work again. The last feedback was:\n{s}", .{
                 loop.id, t + 1, label, k, feedback,
@@ -1579,7 +1603,8 @@ fn stepReviewer(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
     const content = (try assembleContent(arena, cfg, m)) orelse return;
     switch (try runRole(self, arena, cfg, m, step, content)) {
         .failed => |reason| try failRole(m, reason),
-        .exhausted => try failExhausted(arena, m, step),
+        // No verdict is no acceptance; the loop's cap bounds the retries.
+        .exhausted => return iterationFailed(self, arena, cfg, m, li, .revise, "The reviewer stopped before a verdict, so this attempt is not accepted. Do the task again."),
         .ok => |text| {
             const n = try m.step_runs.bump(arena, step.id);
             try putArtifact(self, cfg, try pipeline.stepArtifactName(arena, step.id, n), text);
@@ -1614,8 +1639,13 @@ fn stepArtifact(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
     const a = step.artifact orelse
         return failRole(m, try std.fmt.allocPrint(arena, "{s} step has no artifact", .{step.id}));
     const path = try pipeline.expandTask(arena, a.path, m.task_index + 1);
-    const why: ?[]const u8 = switch (try readWorkspace(self, arena, path)) {
-        .content => |text| try pipeline.predFails(arena, a.pred, text),
+    // The mission's arena never frees, and the file may be large.
+    var scratch_state = std.heap.ArenaAllocator.init(self.gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const why: ?[]const u8 = switch (try readWorkspace(self, scratch, path)) {
+        .content => |text| try pipeline.predFails(scratch, a.pred, text),
+        .not_text => |reason| if (a.pred == .exists) null else reason,
         .missing => "is missing",
         .failed => |reason| reason,
     };
@@ -1629,6 +1659,9 @@ fn stepArtifact(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunCo
 
 const WorkspaceRead = union(enum) {
     content: []const u8,
+    /// The file is there, but its text cannot be had (binary, or over the read
+    /// cap): why, as in `failed`.
+    not_text: []const u8,
     missing,
     /// Why the file could not be read, as a predicate (`is unreadable (...)`).
     failed: []const u8,
@@ -1655,8 +1688,11 @@ fn readWorkspace(self: *MissionOrchestrator, arena: std.mem.Allocator, path: []c
             };
             if (v != .object) return .{ .failed = "is unreadable (malformed reply)" };
             if (strField(v.object, "content")) |text| return .{ .content = text };
+            // Bytes that are not UTF-8 arrive as a list of numbers.
+            if (v.object.get("content")) |bytes| if (bytes == .array) return .{ .not_text = "is unreadable (not UTF-8 text)" };
             const code = strField(v.object, "error") orelse "malformed reply";
             if (std.mem.eql(u8, code, "NotFound")) return .missing;
+            if (std.mem.eql(u8, code, "TooLarge")) return .{ .not_text = "is unreadable (TooLarge)" };
             return .{ .failed = try std.fmt.allocPrint(arena, "is unreadable ({s})", .{code}) };
         },
     }
@@ -1687,7 +1723,7 @@ fn dryGate(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
     const ledger = switch (try readWorkspace(self, scratch, dry.ledger)) {
         .content => |text| text,
         .missing => "",
-        .failed => |why| return .{ .failed = try std.fmt.allocPrint(arena, "{s} {s}", .{ dry.ledger, why }) },
+        .not_text, .failed => |why| return .{ .failed = try std.fmt.allocPrint(arena, "{s} {s}", .{ dry.ledger, why }) },
     };
     const store = try loopStore(scratch, cfg, loop);
     const seen = store.readArtifact(scratch, seen_artifact) catch |err| switch (err) {
@@ -1744,7 +1780,6 @@ fn endPass(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
     });
     if (next.then != .again) try loopEnded(arena, cfg, m, loop, if (next.then == .dry) "dry" else "cap", n);
 
-    m.plan_empty = false;
     m.feedback = "";
     const passes = if (n == 1) "pass" else "passes";
     if (next.then == .again) {
@@ -1756,7 +1791,9 @@ fn endPass(self: *MissionOrchestrator, arena: std.mem.Allocator, cfg: RunConfig,
         return loop.start;
     }
     // The loop is left: a later replan enters it again from pass 1. The seen
-    // set stays, so only keys found after this count as new.
+    // set stays, so only keys found after this count as new. An empty plan
+    // holds until here: a planner may be the last step of the body.
+    m.plan_empty = false;
     m.passes = 0;
     m.dry_streak = 0;
     if (next.then == .dry) {
@@ -5401,6 +5438,10 @@ test "compressionSection text: recalled bytes are printed and counted against th
 // -- task loops (docs/specs/mission.md "Loop steps", L2) -----------------------
 
 const review_accept = roleText("{\"verdict\":\"accept\",\"reason\":\"sourced\",\"must_fix\":[]}");
+/// Asks for another tool round: with `role_max_steps` 1 the turn stops there.
+const wants_tool =
+    \\{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"noop","input":{}}]}
+;
 const review_revise = roleText("{\"verdict\":\"revise\",\"reason\":\"thin\",\"must_fix\":[\"cite the 2024 paper\"]}");
 
 /// A top-level task loop `answer` around `body`; `before` ends with a comma
@@ -5640,6 +5681,8 @@ test "task loop cap replan: the planner before the loop plans again with the las
     try expectTerminal(tr.res.ok, "done", "completed");
     try expectSeq(&.{ "planner", "executor", "planner", "executor", "verifier" }, try traceField(arena, tr.trace, "role_start", "role"));
     try expectHas(h.provider.requests.items[2], "dead end on this question");
+    // The planner replaces a plan that already shows the task as given up.
+    try expectArtifactHas(h, "PLAN-1.md", "- [~] ");
 
     var m = try h.store().load(testing.allocator);
     defer m.deinit(testing.allocator);
@@ -5745,6 +5788,130 @@ test "task loop: an artifact gate is not a role turn" {
     var tr = try runTraced(h, try loopReq(arena, "", 1, "escalate", body, "", ",\"max_role_turns\":1"));
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "done", "completed");
+}
+
+test "task loop: a loop reached with every task finished runs one arrival task through its own gate" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const polish =
+        \\,{"loop":{"id":"polish","over":"task","max_iterations":1,"on_cap":"escalate","steps":[{"id":"executor"},{"id":"polish-check","command":"exit 1"}]}}
+    ;
+    // Two loops in a row: the second one's gate decides too.
+    {
+        var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok });
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "true")});
+        var tr = try runTraced(h, try loopReq(arena, "", 1, "escalate", body, polish, ""));
+        defer tr.deinit();
+        try expectTerminal(tr.res.ok, "failed", "escalated");
+        try expectHas(tr.res.ok, "loop polish gave up on task 2 after 1 iteration");
+        try expectHas(h.provider.requests.items[1], "Integrate the loop results");
+        try expectHas(h.provider.requests.items[1], "answer task 1: passed on iteration 1");
+    }
+    // A writer in its own loop after a pass loop that asked nothing.
+    {
+        var h = try Harness.init(testing.allocator, &.{ plan_none, exec_ok });
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "true")});
+        var tr = try runTraced(h, try passReq(arena, "", 1, 2, "escalate", body, polish, ""));
+        defer tr.deinit();
+        try expectTerminal(tr.res.ok, "failed", "escalated");
+        try expectHas(h.provider.requests.items[1], "Integrate the loop results");
+    }
+}
+
+test "task loop: an executor that runs out of steps keeps the failed gate's output for its retry" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, wants_tool, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    // Fails and prints on its first run only.
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "test -e again || { touch again; echo GAP-MARKER; exit 1; }")});
+    var tr = try runTraced(h, try loopReq(arena, "", 3, "escalate", body, "", ",\"role_max_steps\":1"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectHas(h.provider.requests.items[1], "GAP-MARKER");
+    try expectHas(h.provider.requests.items[2], "GAP-MARKER");
+    try expectHas(h.provider.requests.items[2], "ran out of steps");
+}
+
+test "task loop: a reviewer that runs out of steps is a revise, not the end of the mission" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, wants_tool, exec_ok, review_accept });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s},{{\"id\":\"reviewer\"}}", .{try gateEntry(arena, "answer-check", "true")});
+    var tr = try runTraced(h, try loopReq(arena, "", 2, "escalate", body, "", ",\"role_max_steps\":1"));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectHas(h.provider.requests.items[2], "The reviewer stopped before a verdict");
+    try expectHas(try loopEvents(arena, tr.trace), "\"iteration\":1,\"task\":1,\"outcome\":\"revise\"");
+}
+
+test "task loop artifact gate: exists passes on a file that is not text; a predicate on lines does not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { pred: []const u8, make: []const u8, state: []const u8 }{
+        .{ .pred = "\"exists\"", .make = "printf '\\211PNG\\377\\n' > q1.png", .state = "done" },
+        .{ .pred = "\"exists\"", .make = "head -c 5000000 /dev/zero > q1.png", .state = "done" },
+        .{ .pred = "\"exists\"", .make = "mkdir q1.png", .state = "failed" },
+        .{ .pred = "\"exists\"", .make = "true", .state = "failed" },
+        .{ .pred = "{\"min_lines\":1}", .make = "printf '\\211PNG\\377\\n' > q1.png", .state = "failed" },
+    }) |c| {
+        var h = try Harness.init(testing.allocator, &.{exec_ok});
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        _ = try rootShell(h, arena, c.make);
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{{\"id\":\"file\",\"artifact\":{{\"path\":\"q{{task}}.png\",\"pred\":{s}}}}}", .{c.pred});
+        var tr = try runTraced(h, try loopReq(arena, "", 1, "escalate", body, "", ""));
+        defer tr.deinit();
+        try expectTerminal(tr.res.ok, c.state, if (std.mem.eql(u8, c.state, "done")) "completed" else "escalated");
+    }
+}
+
+test "a fresh start clears LOOP.md only for a mission with loops" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |loops| {
+        var h = try Harness.init(testing.allocator, &.{exec_ok});
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        try h.store().writeArtifact(testing.allocator, "LOOP.md", "operator notes\n");
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"executor\"}},{s}", .{try gateEntry(arena, "answer-check", "true")});
+        const req = if (loops) try loopReq(arena, "", 1, "escalate", body, "", "") else seed_and_gate ++ ",\"steps\":[{\"id\":\"executor\"}]";
+        var tr = try runTraced(h, req);
+        defer tr.deinit();
+        try expectTerminal(tr.res.ok, "done", "completed");
+        const text = try h.store().readArtifact(arena, "LOOP.md");
+        try testing.expectEqual(!loops, std.mem.startsWith(u8, text, "operator notes"));
+    }
 }
 
 test "task loop: a step after the loop reads EXEC.md and LOOP.md, not the gate output of every attempt" {
@@ -6047,6 +6214,160 @@ test "pass loop: a ledger that cannot be read is never dry" {
     defer tr.deinit();
     try expectTerminal(tr.res.ok, "failed", "escalated");
     try expectHas(tr.res.ok, "memory/claims.jsonl is unreadable");
+}
+
+test "pass loop: a ledger that exists but may not be opened is never dry" {
+    var h = try Harness.init(testing.allocator, &.{ plan1, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "mkdir -p memory; echo '{\"id\":\"c1\"}' > memory/claims.jsonl; chmod 000 memory/claims.jsonl")});
+    var tr = try runTraced(h, try passReq(arena, "", 1, 1, "escalate", body, ",{\"id\":\"executor\"}", ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "failed", "escalated");
+    try expectHas(tr.res.ok, "memory/claims.jsonl is unreadable (AccessDenied)");
+}
+
+test "pass loop: a planner at the end of the body that finds nothing left ends the next pass's work too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, plan_none, plan_none, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    const body = try std.fmt.allocPrint(arena, "{s},{{\"id\":\"planner\"}}", .{try answerLoop(arena, "true")});
+    var tr = try runTraced(h, try passReq(arena, "", 2, 4, "escalate", body, ",{\"id\":\"executor\"}", ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectSeq(&.{ "executor", "planner", "planner", "executor" }, try traceField(arena, tr.trace, "role_start", "role"));
+    try expectHas(h.provider.requests.items[3], "Integrate the loop results");
+}
+
+test "pass loop: a repeated pass without a planner works from its critic, not from a loop before the pass" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok, roleText("CRITIC-FOUND-GAP"), exec_ok, roleText("none left"), exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    const body = try std.fmt.allocPrint(arena, "{s},{{\"id\":\"critic\",\"system\":\"Find gaps.\"}}", .{try answerLoop(arena, "true")});
+    const before =
+        \\{"loop":{"id":"draft","over":"task","max_iterations":1,"on_cap":"escalate","steps":[{"id":"executor"},{"id":"draft-check","command":"true"}]}},
+    ;
+    var tr = try runTraced(h, try passReq(arena, before, 2, 4, "escalate", body, ",{\"id\":\"executor\"}", ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectHas(h.provider.requests.items[1], "Integrate the loop results");
+    try expectHas(h.provider.requests.items[3], "CRITIC-FOUND-GAP");
+}
+
+test "resume of a loop mission rewrites PLAN.md: a planner killed after writing it does not see its own lost plan" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |planned| {
+        var h = try Harness.init(testing.allocator, &.{ plan_none, exec_ok });
+        defer h.deinit();
+        const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+        defer approvals.stop();
+        const shell = try startShell(h);
+        defer shell.stop();
+        const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "true")});
+        var tasks = [_]model.Task{.{ .desc = "q one", .done = true }};
+        const extra = try saveMid(h, arena, try passReq(arena, "", 1, 6, "escalate", body, ",{\"id\":\"executor\"}", ""), .{ .mission_id = "", .tasks = if (planned) &tasks else &.{} });
+        try h.store().writeArtifact(testing.allocator, "PLAN.md", "- [ ] LOST-PLAN\n");
+        var tr = try runTraced(h, extra);
+        defer tr.deinit();
+        try expectTerminal(tr.res.ok, "done", "completed");
+        try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[0], "LOST-PLAN") == null);
+        try testing.expectEqual(planned, std.mem.indexOf(u8, h.provider.requests.items[0], "- [x] q one") != null);
+        // The writer's own task is ticked off when it is done.
+        try expectArtifactHas(h, "PLAN.md", "- [x] Integrate the loop results");
+    }
+}
+
+test "a steer taken before a denied completion rides the rework" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, exec_ok });
+    defer h.deinit();
+    const gate_worker = try FakeGate.start(testing.allocator, &h.actor, &h.registry, &.{ "{\"approved\":false,\"resolved\":true,\"reason\":\"needs polish\"}", "{\"approved\":true}" });
+    defer gate_worker.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    h.provider.park_at = 0; // park the executor turn
+    const ctl_worker = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "test-control");
+    defer ctl_worker.stop();
+    var ctx: StartCtx = .{ .h = h, .req = try h.startReq(arena, ",\"objective\":\"seed: gizmo\",\"gate_function\":\"test::gate::request\",\"steps\":[{\"id\":\"executor\"},{\"id\":\"last-check\",\"command\":\"true\"}]") };
+    const t = try std.Thread.spawn(.{}, StartCtx.run, .{&ctx});
+    h.provider.entered.wait();
+    const sres = try ctl_worker.call("zygos::missions::steer", "{\"mission_id\":\"m-1\",\"text\":\"mind the docs\"}");
+    defer sres.deinit(testing.allocator);
+    h.provider.release.set();
+    t.join();
+    defer ctx.res.deinit(testing.allocator);
+    try expectTerminal(ctx.res.ok, "done", "completed");
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try expectHas(h.provider.requests.items[1], "mind the docs");
+}
+
+test "pass loop: a pass without a planner hands the critic's findings to the next pass" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h = try Harness.init(testing.allocator, &.{ exec_ok, roleText("CRITIC-FOUND-GAP"), exec_ok, roleText("none left"), exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    const body = try std.fmt.allocPrint(arena, "{s},{{\"id\":\"critic\",\"system\":\"Find gaps.\"}}", .{try answerLoop(arena, "true")});
+    var tr = try runTraced(h, try passReq(arena, "", 2, 4, "escalate", body, ",{\"id\":\"executor\"}", ""));
+    defer tr.deinit();
+    try expectTerminal(tr.res.ok, "done", "completed");
+    try expectHas(h.provider.requests.items[2], "CRITIC-FOUND-GAP");
+    try testing.expect(std.mem.indexOf(u8, h.provider.requests.items[2], "Address the findings") == null);
+}
+
+test "pass loop: a steer taken where the empty plan runs nothing waits for the writer" {
+    var h = try Harness.init(testing.allocator, &.{ plan_none, exec_ok });
+    defer h.deinit();
+    const approvals = try approval_mod.ApprovalWorker.start(testing.allocator, &h.actor, &h.registry, .auto_approve);
+    defer approvals.stop();
+    const shell = try startShell(h);
+    defer shell.stop();
+    h.provider.park_at = 0; // park the planner turn
+    const ctl_worker = try inproc.Worker.spawn(testing.allocator, &h.actor, &h.registry, "test-control");
+    defer ctl_worker.stop();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"planner\"}},{s}", .{try answerLoop(arena, "true")});
+    var ctx: StartCtx = .{ .h = h, .req = try h.startReq(arena, try passReq(arena, "", 1, 1, "escalate", body, ",{\"id\":\"executor\"}", "")) };
+    const t = try std.Thread.spawn(.{}, StartCtx.run, .{&ctx});
+    h.provider.entered.wait();
+    const sres = try ctl_worker.call("zygos::missions::steer", "{\"mission_id\":\"m-1\",\"text\":\"mind the docs\"}");
+    defer sres.deinit(testing.allocator);
+    h.provider.release.set();
+    t.join();
+    defer ctx.res.deinit(testing.allocator);
+    try expectTerminal(ctx.res.ok, "done", "completed");
+    h.provider.mutex.lock();
+    defer h.provider.mutex.unlock();
+    try expectHas(h.provider.requests.items[1], "mind the docs");
 }
 
 test "pass loop: a fresh start ignores rows already in the ledger and drops an earlier mission's seen set" {

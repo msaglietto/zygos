@@ -99,9 +99,10 @@ fn loopsLabel(arena: std.mem.Allocator, obj: json.ObjectMap, idx: usize) ?[]cons
 }
 
 /// Counts from a file: a value past u32 is damage, and `+ 1` stays safe.
-fn countOf(v: ?json.Value) ?u32 {
+fn countOf(v: ?json.Value) ?u64 {
     const val = v orelse return null;
-    return if (val == .integer) std.math.cast(u32, val.integer) else null;
+    if (val != .integer) return null;
+    return std.math.cast(u32, val.integer) orelse null;
 }
 
 /// The AG-UI thread id for a trace whose events live in `dir_path`:
@@ -289,6 +290,12 @@ test "dashboardLine: a running mission in loops shows the pass, the dry count an
         const text = try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\",\"step_index\":{d},{s}}}", .{ c.state, c.step, head });
         try testing.expectEqualStrings(c.want, dashboardLine(arena, "/r/mission.json", text).?);
     }
+    // Counts at the top of u32 still print.
+    const huge = dashboardLine(arena, "/r/mission.json",
+        \\{"mission_id":"m","state":"running","stop":"none","step_index":0,"task_index":4294967295,"pipeline":[{"id":"executor"},{"id":"c"}],
+        \\ "loops":[{"id":"x","over":"task","start":0,"end":2,"max_iterations":1,"on_cap":"proceed"}],"loop_state":{"loop_fails":4294967295}}
+    ).?;
+    try testing.expect(std.mem.indexOf(u8, huge, "x task 4294967296, iteration 4294967296/1") != null);
     // A damaged table shows the cursor alone.
     const odd = dashboardLine(arena, "/r/mission.json",
         \\{"mission_id":"m","state":"running","stop":"none","step_index":0,"pipeline":[{"id":"planner"}],"loops":[4,{"id":"x"}],"loop_state":7}

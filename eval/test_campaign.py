@@ -686,6 +686,17 @@ class LoopContract(unittest.TestCase):
             default = write_arm_dir(Path(d), "c", '.{ .default = .{ .{ .model = "m" } } }\n', {}) / "zygos.zon"
             self.assertEqual(campaign.read_loops(default), [])
 
+    def test_a_string_reads_every_escape_the_binary_reads(self):
+        def string(text):
+            return campaign._StepsParser(campaign._zon_tokens(text), "zon").value(0)[0]
+        self.assertEqual(string(r'"a\nb\tc\rd\\e\"f\'g\x41\u{e9}\xc3\xa9"'), "a\nb\tc\rd\\e\"f'gA\u00e9\u00e9")
+        for bad in (r'"\q"', r'"\x4"', r'"\u{}"', r'"\u{110000}"', r'"\xff"'):
+            with self.assertRaises(campaign.CampaignError, msg=bad):
+                string(bad)
+        with tempfile.TemporaryDirectory() as d:
+            zon = write_arm_dir(Path(d), "a", LOOP_ZON.replace('"./checks/brief.sh"', r'"printf a\nprintf b"'), LOOP_FILES) / "zygos.zon"
+            self.assertEqual(len(campaign.read_pipeline(zon)), len(LOOP_STEPS))
+
     def test_a_loop_that_cannot_be_read_refuses(self):
         bad = {
             "unknown loop key": (".max_iterations = 3", ".max_iterations = 3, .color = 1"),

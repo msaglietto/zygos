@@ -6,6 +6,21 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.5.1] - 2026-12-24
+
+### Fixed
+
+- A task loop reached with every task finished (after another task loop, or a writer in its own loop after a pass loop) was skipped, gates included, and the mission could end `done`. It now runs one task through its own gates: integrating the loop before it, or the objective again (issue #59). An `executor` after a task loop in the same pass, or after a pass loop without an executor, gets the integration task too.
+- A task loop whose work can change after it was judged is refused at boot: an executor or a step with tools after the last gate (`<path>: loop can change the work after its last gate`) or after the last reviewer. So is a gate named `reviewer` in a task loop (`gate on a role id`), and an id used both in a task loop and outside every task loop (`id "<id>" is also used in a task loop`), whose outer output was kept from later steps.
+- A ledger that exists but cannot be opened is no longer dry. `zygos::tools::read_file` says `NotFound` only for a path that does not exist, and `AccessDenied` or `OpenFailed` otherwise.
+- A pass run again after a kill counts the keys it had recorded even when the repeated step dropped their rows, so it is not dry.
+- An executor that runs out of steps inside a task loop keeps the failed gate's output or the revision for its retry. A reviewer that runs out of steps is a `revise` and no longer ends the mission; a reviewer reply whose `reason` is not a string is a `revise` too.
+- An `.exists` artifact gate passes on a file that is not UTF-8 text or is over the 4 MiB read cap.
+- Two command gates with the same id in one task loop: the reviewer reads the output of each, not the second one twice. An executor in a later task loop no longer reads the gate output of every attempt in an earlier one.
+- An operator steer taken where a loop or an executor has nothing to run waits for the next role turn instead of being dropped. So does one taken before a completion that is denied, with or without loops: the rework gets it.
+- `PLAN.md` shows a task given up under `.on_cap = .replan` as `- [~]` when the planner reads it, ticks off an `executor` outside task loops in a mission with loops, and is written again from the saved tasks on resume. A fresh start of a mission without loops leaves a `LOOP.md` alone. `zygos mission dashboard` no longer fails on a count of 4294967295.
+- `eval/campaign.py` reads every string escape a zon file may hold, such as `\n` in a `.command`.
+
 ## [8.5.0] - 2026-12-24
 
 ### Added

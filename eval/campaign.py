@@ -101,6 +101,11 @@ _ZON_TOKEN = re.compile(
 )
 
 
+_ZON_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"\\": b"\\", b"'": b"'", b'"': b'"'}
+# The last branch matches any other backslash, with no group set.
+_ZON_ESCAPE = re.compile(rb"""\\(?:([nrt\\'"])|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|)""")
+
+
 def default_pipeline() -> list[dict]:
     """The pipeline a zygos.zon without `.steps` runs: built-in prompts, tools on the executor."""
     return [{"id": i, "definition": None, "definition_sha256": None, "tools": i == "executor"} for i in DEFAULT_STEP_IDS]
@@ -147,10 +152,7 @@ class _StepsParser:
             self.fail("ends inside a value")
         kind, text = self.tokens[at]
         if kind == "string":
-            body = text[1:-1]
-            if "\\" in body:
-                body = re.sub(r"\\(.)", lambda m: m.group(1) if m.group(1) in '\\"' else self.fail("has an unsupported string escape"), body)
-            return body, at + 1
+            return self.string(text[1:-1]), at + 1
         if kind == "word" and text in ("true", "false"):
             return text == "true", at + 1
         if kind == "number":
@@ -163,6 +165,23 @@ class _StepsParser:
         if self.peek(at, "punct", ".") and self.peek(at + 1, "word"):
             return _Literal(self.tokens[at + 1][1]), at + 2
         self.fail(f"has an unreadable value near {text!r}")
+
+    def string(self, body: str) -> str:
+        """The string escapes zon has. `\\xNN` is a byte, so decode at the end."""
+        def escape(m) -> bytes:
+            simple, byte, point = m.groups()
+            if simple:
+                return _ZON_ESCAPES[simple]
+            if byte:
+                return bytes([int(byte, 16)])
+            try:
+                return chr(int(point, 16)).encode()
+            except (TypeError, ValueError, OverflowError):
+                self.fail("has an unsupported string escape")
+        try:
+            return _ZON_ESCAPE.sub(escape, body.encode()).decode()
+        except UnicodeDecodeError:
+            self.fail("has a string that is not UTF-8")
 
     def struct(self, at: int):
         at += 2  # `.{`

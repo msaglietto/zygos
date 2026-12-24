@@ -84,8 +84,8 @@ pub const Mission = struct {
     /// Passes finished over the whole mission, never reset: the stamp on each
     /// `seen.txt` line, which tells a pass's own keys from earlier ones.
     pass_total: usize = 0,
-    /// The planner of the pass at the cursor returned no tasks: no executor
-    /// runs until the next pass.
+    /// The pass loop's planner returned no tasks: no executor of the body runs
+    /// until it plans again or the loop is left.
     plan_empty: bool = false,
     /// What the unfinished iteration of the task loop, and the unfinished
     /// pass of the pass loop, have cost so far. For the loop logs only.

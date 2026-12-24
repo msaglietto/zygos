@@ -492,7 +492,14 @@ does not re-run the research (see "Rework and loops").
   the last feedback (refused at boot when there is none), after marking the
   given-up task `capped` so the new plan follows it and task indexes (and
   `{task}` paths) only grow; `.proceed` marks the task `capped` and moves on.
-- No unfinished task left: the cursor leaves the loop at `end`.
+- No unfinished task left: the cursor leaves the loop at `end`. A task loop
+  *reached* with every task finished (after another task loop, or as the
+  writer's own loop after a pass loop) gets one task, so its gates always
+  judge something: the integration task after a loop, else (and for the first
+  loop of a repeated pass that has no planner) the objective again, with every
+  output written outside task loops and `LOOP.md`. Only
+  after an empty plan is it left at once, until the pass loop ends or its
+  planner plans again.
 - Inside a command gate the env carries `ZYGOS_LOOP_ID`,
   `ZYGOS_LOOP_ITERATION` and `ZYGOS_TASK_INDEX` (1-based).
 
@@ -592,7 +599,10 @@ into a pass loop:
 | `.until` malformed (path shape, blank key, rounds < 1) | `<path>: bad until` |
 | a task loop with no `check` or `artifact` step directly in its body | `<path>: loop has no stop hook` |
 | a task loop with no `executor` directly in its body | `<path>: task loop has no executor` |
-| a reviewer before the first gate after the executor in a task loop | `<path>: reviewer before gate` |
+| a reviewer in a task loop with no gate since the last executor or step with tools | `<path>: reviewer before gate` |
+| an executor or a step with tools after the last gate of a task loop, or after its last reviewer | `<path>: loop can change the work after its last gate` / `... last reviewer` |
+| a `.command` or `.artifact` with the id `reviewer` in a task loop | `<path>: gate on a role id` |
+| an id, other than a built-in role's, used both in a task loop and outside every task loop | `<path>: id "<id>" is also used in a task loop` |
 | `.tools` on a reviewer | `<path>: reviewer tools are fixed` |
 | a loop in a task loop, or a pass loop in a pass loop | `<path>: loop nesting` |
 | a `verifier` in any loop, or a `planner` / `product-owner` in a task loop | `<path>: <kind> inside a loop` |
@@ -640,8 +650,15 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
   step outputs written before the loop plus its feedback; it does not read
   gate outputs of earlier iterations or tasks. Each attempt is appended to
   `EXEC.md` as `## Task <n>: <task> (loop <id>, iteration <k>)` and counts as
-  an executor run. A step after a loop reads `LOOP.md` and `EXEC.md`, and no
-  gate or reviewer output from inside a task loop (each judged one attempt).
+  an executor run. A step after a loop reads `LOOP.md`, and no gate or
+  reviewer output from inside a task loop (each judged one attempt). A custom
+  step also reads `EXEC.md`; an executor after a loop, in a later task loop
+  too, gets the files its task lists instead.
+- **Runs out of steps.** An executor that stops on its step budget inside a
+  body keeps the feedback it had (the gate output or the revision) and gets
+  the note after it. A reviewer that stops before a verdict is a `revise`.
+- **Artifact read.** `.exists` holds for a file the process can read, binary
+  or over the read cap; `.min_lines` and `.min_rows` need its text.
 - **Strategies.** Context assembly keys off the step's pinned kind. Under
   `recall` a reviewer gets the substrate content only, with no recalled
   excerpts (they carry executor replies); under `thread` it gets the
@@ -666,9 +683,9 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
 - **Ledger read.** Through the tools worker's raw `read_file`, like an
   artifact gate. Only its `NotFound` reply is a missing ledger; an unreachable
   worker, any other error (a ledger over the 4 MiB read cap included) or a
-  malformed reply fails the gate. Known limit: `read_file` reports every
-  failed open as `NotFound`, so a ledger the process may not open reads as
-  missing. A blank key string fails like a missing one.
+  malformed reply fails the gate. `read_file` says `NotFound` only when the
+  path does not exist, so a ledger the process may not open fails too. A blank
+  key string fails like a missing one.
 - **Seen set.** One key per line as a JSON string, so a key with a newline
   stays one key (L4 adds a stamp). A failed gate records nothing. The set outlives a `.replan` re-entry.
 - **Baseline.** A fresh start replaces the file with the keys already in the
@@ -720,11 +737,13 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
   iteration, pass and streak, at `gating` too.
   A cursor past a task loop's start whose `task_index` names no unfinished
   task fails the resume; nothing runs.
+  `PLAN.md` is written again from the saved tasks, so a planner killed after
+  writing its plan does not read it as work already asked.
 - **Seen stamps.** Each `seen.txt` line is `<pass> <key as a JSON string>`, the
   pass counted over the whole mission (`pass_total`, 0 for the baseline). The
   file is written before `mission.json`; a kill between the two runs the
   pass's last step again, and keys stamped with that same pass still count as
-  new. `LOOP.md` and `EXEC.md` may then hold a line or section twice.
+  new, also when the step that ran again dropped their rows. `LOOP.md` and `EXEC.md` may then hold a line or section twice.
 
 ### Driver details (L5)
 

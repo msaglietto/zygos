@@ -241,6 +241,8 @@ pub fn interpretReview(arena: std.mem.Allocator, text: []const u8) error{OutOfMe
         false
     else
         return .{ .reject = bad_verdict };
+    if (parsed.object.get("reason")) |r| if (r != .string)
+        return .{ .reject = reject(text, "reviewer reason must be a string") };
     var must_fix: std.ArrayList([]const u8) = .empty;
     if (parsed.object.get("must_fix")) |list| {
         const bad_list = reject(text, "reviewer must_fix must be a list of strings");
@@ -457,6 +459,7 @@ test "interpretReview: only the exact verdict accept passes; revise carries reas
         .{ .text = "{\"verdict\":\"accepted\"}", .why = "reviewer verdict must be accept or revise" },
         .{ .text = "{\"verdict\":true}", .why = "reviewer verdict must be accept or revise" },
         .{ .text = "{\"verdict\":\"revise\",\"must_fix\":\"all of it\"}", .why = "reviewer must_fix must be a list of strings" },
+        .{ .text = "{\"verdict\":\"accept\",\"reason\":42}", .why = "reviewer reason must be a string" },
         .{ .text = "{\"verdict\":\"revise\",\"must_fix\":[1]}", .why = "reviewer must_fix must be a list of strings" },
     };
     for (cases) |c| {

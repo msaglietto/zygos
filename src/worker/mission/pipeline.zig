@@ -171,6 +171,7 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
     if (try v.walk(entries, null, null, null)) |reason| return .{ .refused = reason };
     if (!v.has_executor) return refuse(arena, "steps: no executor", .{});
     if (try v.reworkStaysOut()) |reason| return .{ .refused = reason };
+    if (try v.idsStayApart()) |reason| return .{ .refused = reason };
     return .{ .ok = .{
         .steps = try v.steps.toOwnedSlice(arena),
         .loops = if (v.loops.items.len == 0) &.{} else try v.loops.toOwnedSlice(arena),
@@ -181,7 +182,16 @@ pub fn validate(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMem
 const Body = struct {
     executor: bool = false,
     gate: bool = false,
-    gate_after_executor: bool = false,
+    reviewer: bool = false,
+    /// A gate, and a reviewer, since the last step that can change the work.
+    gated: bool = false,
+    reviewed: bool = false,
+
+    /// An executor, or a step with tools, changes what was judged before it.
+    fn worked(self: *Body) void {
+        self.gated = false;
+        self.reviewed = false;
+    }
 };
 
 const Validator = struct {
@@ -234,6 +244,9 @@ const Validator = struct {
             if (std.mem.eql(u8, id, r)) return try self.fail(path, "reserved id", .{});
         }
         const in_task_loop = self.inTaskLoop(loop);
+        if (in_task_loop and std.mem.eql(u8, id, "reviewer") and (e.command != null or e.artifact != null)) {
+            return try self.fail(path, "gate on a role id", .{});
+        }
         if (e.artifact) |a| {
             if (!in_task_loop) return try self.fail(path, "artifact outside a task loop", .{});
             const step = artifactStep(e, id, a) orelse return try self.fail(path, "bad artifact", .{});
@@ -264,9 +277,12 @@ const Validator = struct {
         };
         if (kind == .reviewer) {
             if (e.tools != null) return try self.fail(path, "reviewer tools are fixed", .{});
-            if (!body.?.gate_after_executor) return try self.fail(path, "reviewer before gate", .{});
+            if (!body.?.gated) return try self.fail(path, "reviewer before gate", .{});
+            body.?.reviewer = true;
+            body.?.reviewed = true;
         }
         const tools = e.tools orelse (kind == .executor);
+        if (in_task_loop and (tools or kind == .executor)) body.?.worked();
         if (kind == .verifier and tools) {
             return try self.fail(path, "verifier cannot have tools", .{});
         }
@@ -334,6 +350,22 @@ const Validator = struct {
         return null;
     }
 
+    /// Outputs are named by step id, and those written inside a task loop are
+    /// kept from later steps (each judged one attempt). An id used on both
+    /// sides would take the outer step's output with them.
+    fn idsStayApart(self: *Validator) error{OutOfMemory}!?[]const u8 {
+        const steps = self.steps.items;
+        const loops = self.loops.items;
+        for (steps, 0..) |outer, i| {
+            if (fixedArtifact(outer.kind) != null or inLoopOf(loops, i, .task)) continue;
+            for (steps, 0..) |inner, j| {
+                if (!std.mem.eql(u8, outer.id, inner.id) or !inLoopOf(loops, j, .task)) continue;
+                return try self.fail(try stepPath(self.arena, loops, i), "id \"{s}\" is also used in a task loop", .{outer.id});
+            }
+        }
+        return null;
+    }
+
     fn loopEntry(self: *Validator, le: *const LoopEntry, path: []const u8, parent: ?usize) error{OutOfMemory}!?[]const u8 {
         if (le.unknown_key) |k| return try self.fail(path, "unknown key \"{s}\"", .{k});
         if (le.bad) |what| return try self.fail(path, "{s}", .{what});
@@ -387,6 +419,10 @@ const Validator = struct {
         if (over == .task) {
             if (!body.gate) return try self.fail(path, "loop has no stop hook", .{});
             if (!body.executor) return try self.fail(path, "task loop has no executor", .{});
+            // The task passes when the body ends: nothing may change the work
+            // after it was judged.
+            if (!body.gated) return try self.fail(path, "loop can change the work after its last gate", .{});
+            if (body.reviewer and !body.reviewed) return try self.fail(path, "loop can change the work after its last reviewer", .{});
         }
         return null;
     }
@@ -431,7 +467,7 @@ fn passLoopBetween(loops: []const Loop, a: usize, b: usize) bool {
 fn markGate(body: ?*Body) void {
     const b = body orelse return;
     b.gate = true;
-    if (b.executor) b.gate_after_executor = true;
+    b.gated = b.executor;
 }
 
 /// The first key set next to `.loop`, by its config name.
@@ -947,12 +983,16 @@ pub fn planText(arena: std.mem.Allocator, tasks: []const Task) error{OutOfMemory
     return md.items;
 }
 
+/// One line for the plan and the roll-up. A planned task is its own label.
 pub fn taskLabel(arena: std.mem.Allocator, desc: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.startsWith(u8, desc, again_header)) {
+        return std.fmt.allocPrint(arena, "again: {s}", .{firstLine(desc[again_header.len..])});
+    }
+    if (std.mem.startsWith(u8, desc, integration_header)) return firstLine(desc);
     const fix = (try parseFixTask(arena, desc)) orelse return desc;
     switch (fix) {
         .feedback => |fb| {
-            const first = if (std.mem.indexOfScalar(u8, fb, '\n')) |nl| fb[0..nl] else fb;
-            return std.fmt.allocPrint(arena, "fix: {s}", .{first});
+            return std.fmt.allocPrint(arena, "fix: {s}", .{firstLine(fb)});
         },
         .artifacts => |names| {
             var out: std.ArrayList(u8) = .empty;
@@ -964,6 +1004,10 @@ pub fn taskLabel(arena: std.mem.Allocator, desc: []const u8) error{OutOfMemory}!
             return out.items;
         },
     }
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    return text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
 }
 
 // -- artifact names and run counters ---------------------------------------
@@ -1229,10 +1273,18 @@ pub fn arriveAtExecutor(
     if (firstUnfinished(tasks)) |i| {
         return .{ .entry = .run_unfinished, .tasks = try arena.dupe(Task, tasks), .task_index = i, .plan_md = null };
     }
-    const task = if (writer) |li|
+    const task: Task = if (writer) |li|
         try integrationTask(arena, objective, steps, loops[li], tasks.len)
-    else
-        try artifactsTask(arena, try fixSources(arena, steps, step_index, runs));
+    else if (taskLoopOf(loops, step_index) != null)
+        try againTask(arena, objective)
+    else blk: {
+        // Name no output `inputArtifacts` keeps back.
+        var sources: std.ArrayList([]const u8) = .empty;
+        for (try fixSources(arena, steps, step_index, runs)) |name| {
+            if (!(try loopAttemptOutput(arena, steps, loops, runs, name))) try sources.append(arena, name);
+        }
+        break :blk try artifactsTask(arena, sources.items);
+    };
     return .{
         .entry = .fix_appended,
         .tasks = try appendTask(arena, tasks, task),
@@ -1241,13 +1293,35 @@ pub fn arriveAtExecutor(
     };
 }
 
-/// The outermost loop holding the previous executor of an executor outside
-/// every loop: a pass loop may hold several task loops, and the writer
-/// integrates the files of them all.
+/// The task of a task loop reached with every task finished and no loop to
+/// integrate (a pass without a planner, or a loop after a plain executor). It
+/// reads every output written outside task loops, and LOOP.md.
+const again_header = "Work on the objective again. The outputs of earlier steps and LOOP.md, when shown below, " ++
+    "say what is done and what is still missing; do what is missing.\n\nObjective: ";
+
+pub fn againTask(arena: std.mem.Allocator, objective: []const u8) error{OutOfMemory}!Task {
+    return .{ .desc = try std.fmt.allocPrint(arena, "{s}{s}", .{ again_header, objective }) };
+}
+
+/// True when step `i` is reached before any executor of its pass loop's body:
+/// from pass 2 on, what it follows is the pass before, not a loop before that.
+pub fn opensPass(steps: []const Step, loops: []const Loop, i: usize) bool {
+    const li = passLoopOf(loops, i) orelse return false;
+    const prev = lastExecutorBefore(steps, i) orelse return true;
+    return prev < loops[li].start;
+}
+
+/// The outermost loop that holds the previous executor and not this step: a
+/// pass loop may hold several task loops, and the writer integrates the files
+/// of them all. A pass loop since then may hold no executor at all.
 fn writerLoop(loops: []const Loop, steps: []const Step, step_index: usize) ?usize {
-    if (loopOf(loops, step_index) != null) return null;
-    const prev = lastExecutorBefore(steps, step_index) orelse return null;
-    return passLoopOf(loops, prev) orelse loopOf(loops, prev);
+    const prev = lastExecutorBefore(steps, step_index);
+    var after: ?usize = null;
+    for (loops, 0..) |l, li| {
+        if (l.end > step_index) continue;
+        if (prev == null or prev.? < l.start) after = li else if (prev.? < l.end) return li;
+    }
+    return after;
 }
 
 /// The innermost loop whose body holds step `i`.
@@ -1260,14 +1334,15 @@ fn loopOf(loops: []const Loop, i: usize) ?usize {
 }
 
 pub const loop_artifact = "LOOP.md";
+const integration_header = "Integrate the loop results: ";
 
 fn integrationTask(arena: std.mem.Allocator, objective: []const u8, steps: []const Step, loop: Loop, task_count: usize) error{OutOfMemory}!Task {
     var desc: std.ArrayList(u8) = .empty;
-    try desc.print(arena, "Integrate the loop results: {s}\n\nThe loop's roll-up is {s} (below).", .{ objective, loop_artifact });
+    try desc.print(arena, integration_header ++ "{s}\n\nThe loop's roll-up is {s} (below).", .{ objective, loop_artifact });
     var listed = false;
     for (steps[loop.start..loop.end]) |s| {
         const a = s.artifact orelse continue;
-        if (!listed) try desc.appendSlice(arena, " Files the loop wrote, one per task (read them):");
+        if (!listed) try desc.appendSlice(arena, " Files the loop wrote, at most one per task (read those that exist):");
         listed = true;
         for (1..task_count + 1) |n| {
             try desc.appendSlice(arena, "\n- ");
@@ -1375,7 +1450,8 @@ pub fn passEnded(loops: []const Loop, from: usize, to: usize) ?usize {
 
 pub const LedgerScan = union(enum) {
     ok: struct {
-        /// The keys no earlier pass saw, once each, in ledger order.
+        /// The keys no earlier pass saw, once each: the ledger's in order,
+        /// then any this pass had recorded whose row is gone.
         new: []const []const u8,
         /// Those of `new` the seen file does not hold yet.
         record: []const []const u8,
@@ -1392,7 +1468,7 @@ pub const LedgerScan = union(enum) {
 /// skipped: its key then counts as new, which only delays the dry exit.
 pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8, seen: []const u8, pass: usize) error{OutOfMemory}!LedgerScan {
     // Key → true when an earlier pass (or an earlier row here) had it.
-    var known: std.StringHashMapUnmanaged(bool) = .empty;
+    var known: std.StringArrayHashMapUnmanaged(bool) = .empty;
     var seen_it = std.mem.splitScalar(u8, seen, '\n');
     while (seen_it.next()) |line| {
         const space = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
@@ -1426,6 +1502,11 @@ pub fn scanLedger(arena: std.mem.Allocator, ledger: []const u8, key: []const u8,
         if (!slot.found_existing) try record.append(arena, id);
         slot.value_ptr.* = true;
         try new.append(arena, id);
+    }
+    // Recorded by this pass before the kill, and the step that ran again no
+    // longer has the row: the pass found it all the same.
+    for (known.keys(), known.values()) |id, counted| {
+        if (!counted) try new.append(arena, id);
     }
     return .{ .ok = .{ .new = new.items, .record = record.items } };
 }
@@ -1671,7 +1752,8 @@ pub fn appendMissing(arena: std.mem.Allocator, names: []const []const u8, more: 
 /// each `step-*.md`; an executor fix task over artifacts reads its sources
 /// last, so clipping spares them longest. Inside a task loop the executor
 /// reads only what was written before the loop (its gate failures ride the
-/// feedback) and the reviewer reads this iteration's gate outputs; a step
+/// feedback; see `again_header` for the one task that reads more) and the
+/// reviewer reads this iteration's gate outputs; a step
 /// after a loop also reads `LOOP.md`, and so does every other step of a pass
 /// loop body, whose planner reads `PLAN.md` too: it must know what earlier
 /// passes asked. A name whose file does not exist yet is skipped on read.
@@ -1683,7 +1765,7 @@ pub fn inputArtifacts(
     runs: StepRuns,
     current_desc: ?[]const u8,
 ) error{OutOfMemory}![]const []const u8 {
-    if (taskLoopOf(loops, step_index)) |li| return loopBodyInput(arena, steps, loops[li], step_index, runs);
+    if (taskLoopOf(loops, step_index)) |li| return loopBodyInput(arena, steps, loops, loops[li], step_index, runs, current_desc);
     const all = try outsideLoopInput(arena, steps, step_index, runs, current_desc);
     if (loops.len == 0) return all;
     // A gate or reviewer output inside a task loop judged one attempt; the
@@ -1712,20 +1794,34 @@ fn loopAttemptOutput(arena: std.mem.Allocator, steps: []const Step, loops: []con
     return false;
 }
 
-fn loopBodyInput(arena: std.mem.Allocator, steps: []const Step, loop: Loop, step_index: usize, runs: StepRuns) error{OutOfMemory}![]const []const u8 {
+fn loopBodyInput(arena: std.mem.Allocator, steps: []const Step, loops: []const Loop, loop: Loop, step_index: usize, runs: StepRuns, current_desc: ?[]const u8) error{OutOfMemory}![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     if (steps[step_index].kind == .reviewer) {
-        for (steps[loop.start..step_index]) |s| {
+        const body = steps[loop.start..step_index];
+        for (body, 0..) |s, i| {
             if (s.kind != .check) continue;
+            // Every gate before the reviewer passed in this iteration, so the
+            // last runs of an id belong to its occurrences here, in order.
+            var later: usize = 0;
+            for (body[i + 1 ..]) |o| {
+                // An artifact gate writes no output and counts no run.
+                if (o.kind != .artifact and std.mem.eql(u8, o.id, s.id)) later += 1;
+            }
             const n = runs.get(s.id);
-            if (n > 0) try list.append(arena, try stepArtifactName(arena, s.id, n));
+            if (n > later) try list.append(arena, try stepArtifactName(arena, s.id, n - later));
         }
         return list.items;
     }
-    const before = steps[0..loop.start];
-    for (before, 0..) |s, i| {
-        if ((s.kind != .custom and s.kind != .check) or idSeenBefore(before, i, s.id)) continue;
+    // The again task also reads what later steps of an earlier pass wrote.
+    const again = std.mem.startsWith(u8, current_desc orelse "", again_header);
+    const read = if (again) steps else steps[0..loop.start];
+    for (read, 0..) |s, i| {
+        // An output from inside a task loop judged one attempt.
+        if ((s.kind != .custom and s.kind != .check) or inLoopOf(loops, i, .task) or idSeenBefore(read, i, s.id)) continue;
         try appendRuns(arena, &list, s, 1, runs.get(s.id));
+    }
+    for (loops) |l| {
+        if (again or l.end <= loop.start) return appendMissing(arena, list.items, &.{loop_artifact});
     }
     return list.items;
 }
@@ -3119,6 +3215,16 @@ test "loops: every boot refusal names the entry by its nested path" {
         .{ .loop = taskLoop(&.{gate}), .want = "steps[1]: task loop has no executor" },
         .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "reviewer" }, gate }), .want = "steps[1].steps[1]: reviewer before gate" },
         .{ .loop = taskLoop(&.{ gate, .{ .id = "executor" }, .{ .id = "reviewer" } }), .want = "steps[1].steps[2]: reviewer before gate" },
+        // The task passes when the body ends, so nothing may change the work
+        // after its last gate, or after the reviewer accepted it.
+        .{ .loop = taskLoop(&.{ gate, .{ .id = "executor" } }), .want = "steps[1]: loop can change the work after its last gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "executor" } }), .want = "steps[1]: loop can change the work after its last gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "executor", .tools = false } }), .want = "steps[1]: loop can change the work after its last gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "polish", .definition_path = "p.md", .tools = true } }), .want = "steps[1]: loop can change the work after its last gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "reviewer" }, .{ .id = "executor" }, gate }), .want = "steps[1]: loop can change the work after its last reviewer" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "executor" }, .{ .id = "reviewer" }, gate }), .want = "steps[1].steps[3]: reviewer before gate" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "reviewer", .command = "true" } }), .want = "steps[1].steps[1]: gate on a role id" },
+        .{ .loop = taskLoop(&.{ .{ .id = "executor" }, .{ .id = "reviewer", .artifact = .{ .path = "x.md", .pred = .exists } } }), .want = "steps[1].steps[1]: gate on a role id" },
         .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "reviewer", .tools = false } }), .want = "steps[1].steps[2]: reviewer tools are fixed" },
         .{ .loop = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "verifier" } }), .want = "steps[1].steps[2]: verifier inside a loop" },
         .{ .loop = taskLoop(&.{ .{ .id = "planner" }, .{ .id = "executor" }, gate }), .want = "steps[1].steps[0]: planner inside a loop" },
@@ -3140,6 +3246,30 @@ test "loops: every boot refusal names the entry by its nested path" {
         if (c.extra.id) |id| e.id = id;
         try expectRefusal(&.{ .{ .id = "executor" }, e }, c.want);
     }
+}
+
+test "loops: a body may work again after a gate when gate and reviewer follow; a step without tools changes nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const twice = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "reviewer" }, .{ .id = "executor" }, gate, .{ .id = "reviewer" } });
+    _ = try expectPipeline(arena, &.{.{ .loop = &twice }});
+    const notes = taskLoop(&.{ .{ .id = "executor" }, gate, .{ .id = "notes", .definition_path = "n.md" } });
+    _ = try expectPipeline(arena, &.{.{ .loop = &notes }});
+}
+
+test "loops: an id used in a task loop and outside every one refuses; executors and two task loops may share" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer = taskLoop(&good_body);
+    var polish = answer;
+    polish.id = "polish";
+    try expectRefusal(&.{ .{ .loop = &answer }, .{ .id = "executor" }, gate, .{ .id = "verifier" } }, "steps[2]: id \"check\" is also used in a task loop");
+    try expectRefusal(&.{ .{ .id = "executor" }, .{ .id = "reviewer", .definition_path = "r.md" }, .{ .loop = &answer } }, "steps[1]: id \"reviewer\" is also used in a task loop");
+    const rounds = roundsLoop(&.{ .{ .loop = &answer }, .{ .id = "executor" }, gate });
+    try expectRefusal(&.{ .{ .loop = &rounds }, .{ .id = "executor" } }, "steps[0].steps[2]: id \"check\" is also used in a task loop");
+    _ = try expectPipeline(arena, &.{ .{ .loop = &answer }, .{ .loop = &polish }, .{ .id = "executor" } });
 }
 
 test "loops: nesting is at most a task loop inside a pass loop" {
@@ -3484,6 +3614,19 @@ test "inside a task loop the executor reads no gate output of earlier iterations
     try expectNames(&.{"step-answer-check-3.md"}, try inputArtifacts(arena, p.steps, p.loops, 3, runs, "q one"));
     try expectNames(&.{ "step-scoper-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 4, runs, "Integrate the loop results: x"));
     try expectNames(&.{ "step-scoper-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 5, runs, null));
+    // Two gates sharing an id: the reviewer reads each one's own run.
+    const twins: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ body[0], body[1], body[1], body[2] } };
+    const t = try expectPipeline(arena, &.{.{ .loop = &twins }});
+    const twin_runs = try runsOf(arena, &.{.{ .id = "answer-check", .count = 4 }});
+    try expectNames(&.{ "step-answer-check-3.md", "step-answer-check-4.md" }, try inputArtifacts(arena, t.steps, t.loops, 3, twin_runs, "q one"));
+    // An artifact gate writes no output, so it takes no run of its id.
+    const mixed: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ body[0], body[1], .{ .id = "answer-check", .artifact = .{ .path = "q{task}.md", .pred = .exists } }, body[2] } };
+    const mx = try expectPipeline(arena, &.{.{ .loop = &mixed }});
+    try expectNames(&.{"step-answer-check-4.md"}, try inputArtifacts(arena, mx.steps, mx.loops, 3, twin_runs, "q one"));
+    // A custom step writes an output and counts a run under a shared id.
+    const noted: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed, .steps = &.{ body[0], body[1], .{ .id = "answer-check", .definition_path = "n.md" }, body[2] } };
+    const nt = try expectPipeline(arena, &.{.{ .loop = &noted }});
+    try expectNames(&.{"step-answer-check-3.md"}, try inputArtifacts(arena, nt.steps, nt.loops, 3, twin_runs, "q one"));
     // Without loops the input is unchanged.
     const flat = try expectOk(arena, &.{ .{ .id = "scoper", .definition_path = "s.md" }, .{ .id = "executor" }, .{ .id = "answer-check", .command = "true" }, .{ .id = "verifier" } });
     try expectNames(&.{ "step-scoper-1.md", "step-answer-check-1.md", "step-answer-check-2.md", "step-answer-check-3.md" }, try inputArtifacts(arena, flat, &.{}, 3, runs, null));
@@ -3560,6 +3703,10 @@ test "pass rules: a pass run again after a kill still counts the keys it had alr
     const again = try scanLedger(arena, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "id", seen, 2);
     try expectNames(&.{ "b", "c" }, again.ok.new);
     try expectNames(&.{"c"}, again.ok.record);
+    // The step that ran again dropped b's row: the pass still found b.
+    const dropped = try scanLedger(arena, "{\"id\":\"a\"}\n", "id", seen, 2);
+    try expectNames(&.{"b"}, dropped.ok.new);
+    try expectNames(&.{}, dropped.ok.record);
     // The next pass sees all three as old.
     try expectNames(&.{"c"}, (try scanLedger(arena, "{\"id\":\"b\"}\n{\"id\":\"c\"}\n", "id", seen, 3)).ok.new);
 }
@@ -3579,6 +3726,70 @@ test "pass rules: consecutive dry passes leave, a new key or a failed gate reset
     try testing.expectEqual(PassNext{ .dry_streak = 0, .then = .capped }, afterPass(loop, 4, 1, null));
     loop.until.?.rounds = 1;
     try testing.expectEqual(PassNext{ .dry_streak = 1, .then = .dry }, afterPass(loop, 1, 0, 0));
+}
+
+test "a task loop reached with every task finished gets the task a plain executor would get there" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer: LoopEntry = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &.{ .{ .id = "executor" }, .{ .id = "notes", .artifact = .{ .path = "notes/q{task}.md", .pred = .exists } } } };
+    const write: LoopEntry = .{ .id = "write", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &good_body };
+    const rounds = roundsLoop(&.{ .{ .id = "planner" }, .{ .loop = &answer } });
+    const tasks = [_]Task{.{ .desc = "q one", .done = true }};
+    // 0 planner, 1-2 answer, 3-5 write.
+    const outer = try expectPipeline(arena, &.{ .{ .loop = &rounds }, .{ .loop = &write } });
+    const after_pass = try arriveAtExecutor(arena, "Map the field", &tasks, outer.steps, outer.loops, 3, .{});
+    try testing.expect(std.mem.startsWith(u8, after_pass.tasks[1].desc, "Integrate the loop results: Map the field\n"));
+    try testing.expect(std.mem.indexOf(u8, after_pass.tasks[1].desc, "notes/q1.md") != null);
+    try expectNames(&.{"LOOP.md"}, try inputArtifacts(arena, outer.steps, outer.loops, 3, .{}, "Integrate the loop results: x"));
+    // The same inside one pass.
+    const both = roundsLoop(&.{ .{ .id = "planner" }, .{ .loop = &answer }, .{ .loop = &write } });
+    const inner = try expectPipeline(arena, &.{ .{ .loop = &both }, .{ .id = "executor" } });
+    const same_pass = try arriveAtExecutor(arena, "Map the field", &tasks, inner.steps, inner.loops, 3, .{});
+    try testing.expect(std.mem.startsWith(u8, same_pass.tasks[1].desc, "Integrate the loop results: Map the field\n"));
+    // No attempt's gate output reaches the later loop, not even its own.
+    const twice = try expectPipeline(arena, &.{ .{ .loop = &.{ .id = "first", .over = .task, .max_iterations = 2, .on_cap = .proceed, .steps = &good_body } }, .{ .loop = &write } });
+    const seen_runs = try runsOf(arena, &.{ .{ .id = "executor", .count = 3 }, .{ .id = "check", .count = 5 } });
+    try expectNames(&.{"LOOP.md"}, try inputArtifacts(arena, twice.steps, twice.loops, 3, seen_runs, "Integrate the loop results: x"));
+
+    // A plain executor in the same place inside the pass integrates too.
+    const direct = roundsLoop(&.{ .{ .id = "planner" }, .{ .loop = &answer }, .{ .id = "executor" } });
+    const d = try expectPipeline(arena, &.{ .{ .loop = &direct }, .{ .id = "executor" } });
+    const in_pass = try arriveAtExecutor(arena, "Map the field", &tasks, d.steps, d.loops, 3, .{});
+    try testing.expect(std.mem.startsWith(u8, in_pass.tasks[1].desc, "Integrate the loop results: Map the field\n"));
+    // So does the writer after a pass loop that holds no executor.
+    const reading = roundsLoop(&.{ .{ .id = "planner" }, .{ .id = "critic", .definition_path = "c.md" } });
+    const r = try expectPipeline(arena, &.{ .{ .loop = &reading }, .{ .id = "executor" } });
+    const seeded = try arriveAtExecutor(arena, "Map the field", &.{}, r.steps, r.loops, 2, .{});
+    try testing.expect(std.mem.startsWith(u8, seeded.tasks[0].desc, "Integrate the loop results: Map the field\n"));
+}
+
+test "a task loop reached again without a planner works on the objective and reads every output outside task loops" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answer = taskLoop(&good_body);
+    const rounds = roundsLoop(&.{ .{ .loop = &answer }, .{ .id = "critic", .definition_path = "c.md" } });
+    // [0..3) answer, 3 critic, 4 writer.
+    const p = try expectPipeline(arena, &.{ .{ .loop = &rounds }, .{ .id = "executor" } });
+    const runs = try runsOf(arena, &.{ .{ .id = "executor", .count = 1 }, .{ .id = "check", .count = 1 }, .{ .id = "critic", .count = 1 } });
+    const tasks = [_]Task{.{ .desc = "Map the field", .done = true }};
+    const arrival = try arriveAtExecutor(arena, "Map the field", &tasks, p.steps, p.loops, 0, runs);
+    const desc = arrival.tasks[1].desc;
+    try testing.expect(std.mem.indexOf(u8, desc, "Map the field") != null);
+    try testing.expectEqual(@as(?FixTask, null), try parseFixTask(arena, desc));
+    try expectNames(&.{ "step-critic-1.md", "LOOP.md" }, try inputArtifacts(arena, p.steps, p.loops, 0, runs, desc));
+    // In LOOP.md and PLAN.md both arrival tasks take one line.
+    try testing.expectEqualStrings("again: Map the field", try taskLabel(arena, desc));
+    const writer = (try arriveAtExecutor(arena, "Map\nthe field", &tasks, p.steps, p.loops, 4, runs)).tasks[1].desc;
+    try testing.expectEqualStrings("Integrate the loop results: Map", try taskLabel(arena, writer));
+    // A plain executor is never pointed at an output that is kept from it.
+    const lone = roundsLoop(&.{ .{ .id = "executor" }, .{ .loop = &answer } });
+    const lp = try expectPipeline(arena, &.{ .{ .loop = &lone }, .{ .id = "executor" } });
+    const first = (try arriveAtExecutor(arena, "Map the field", &tasks, lp.steps, lp.loops, 0, runs)).tasks[1].desc;
+    try expectNames(&.{"EXEC.md"}, (try parseFixTask(arena, first)).?.artifacts);
+    // Any other task in the loop reads only what came before it.
+    try expectNames(&.{}, try inputArtifacts(arena, p.steps, p.loops, 0, runs, "q one"));
 }
 
 test "pass rules: a pass loop's planner reads the plan and the roll-up; the writer integrates every task loop in the pass" {
