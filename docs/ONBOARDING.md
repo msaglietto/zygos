@@ -163,6 +163,7 @@ Unit tests live inside the modules. This layer is the exit harness.
 - `test/e2e/node-sdk/` runs the unmodified iii Node SDK against the Zig kernel.
 - `test/e2e/turn/`, `m2/`, `m3/`, `m8/` drive scripted turns and missions, including real bash and real git output through the filters.
 - `test/e2e/m45/` drives the mission CLI against a localhost SSE stub.
+- `test/e2e/loop/` drives a research-shaped mission with loops the same way, through a dry exit, the completion gate, and a kill and resume.
 - `test/e2e/timeouts/` hangs a silent provider and checks idle abort and invoke-timeout tiering.
 - `test/mutation/guards.sh` edits each filter, trim, and turn guard in place and requires the suite to fail.
 - `test/probe/filter/run.sh` measures bytes saved and enforces a ratio floor.

@@ -1,0 +1,40 @@
+// The research shape of docs/specs/mission.md, "Loop steps".
+.{
+    .default = .{
+        .{ .provider_function = "zygos::providers::stub-one", .model = "stub-model-a" },
+    },
+    .routes = .{
+        .{ .step_id = "reviewer", .attempts = .{
+            .{ .provider_function = "zygos::providers::stub-two", .model = "stub-model-b" },
+        } },
+    },
+    .steps = .{
+        .{ .id = "scoper", .definition = "agents/scoper.md", .tools = true },
+        .{ .loop = .{
+            .id = "rounds",
+            .over = .pass,
+            .until = .{ .dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 } },
+            .max_iterations = 6,
+            .on_cap = .proceed,
+            .steps = .{
+                .{ .id = "planner", .definition = "agents/questions.md" },
+                .{ .loop = .{
+                    .id = "answer",
+                    .over = .task,
+                    .max_iterations = 3,
+                    .on_cap = .proceed,
+                    .steps = .{
+                        .{ .id = "executor", .definition = "agents/researcher.md" },
+                        .{ .id = "answer-check", .command = "./checks/answer.sh" },
+                        .{ .id = "answer-file", .artifact = .{ .path = "notes/q{task}.md", .pred = .{ .min_lines = 3 } } },
+                        .{ .id = "reviewer", .definition = "agents/skeptic.md" },
+                    },
+                } },
+                .{ .id = "critic", .definition = "agents/gaps.md", .tools = true },
+            },
+        } },
+        .{ .id = "executor", .definition = "agents/writer.md" },
+        .{ .id = "brief-check", .command = "./checks/brief.sh" },
+        .{ .id = "verifier" },
+    },
+}

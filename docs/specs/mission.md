@@ -379,7 +379,8 @@ lets its exit code decide.
 Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
 Built so far: L1 (parse and boot refusals), L2 (task loops run, 8.2.0), L3
 (pass loops run, 8.3.0), L4 (loop progress persists and resumes, 8.4.0) and L5
-(trace events, `loops/<id>.jsonl` and the views, 8.5.0). L6 is the e2e.
+(trace events, `loops/<id>.jsonl` and the views, 8.5.0) and L6
+(`test/e2e/loop/run.sh`).
 Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
 and travels byte for byte as before; the one addition it sees is `usage` in
 the turn reply (docs/specs/turn.md), which its trace and files do not show.
@@ -776,7 +777,14 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
   and the same logs after a pause at any turn; TUI, AG-UI, dashboard, campaign
   identity; nothing new without loops.
 - **L6** `test/e2e/loop/run.sh`: the shape above reaches `gating` offline
-  against a localhost stub with at least 2 passes and a dry exit.
+  against a localhost stub with at least 2 passes and a dry exit. The stub
+  works out every reply from the request, so the run only gets through when
+  gate output, `must_fix` and `LOOP.md` reach the role that needs them. Four
+  passes: a gate failure, a revision, a claim found twice (dry) and an empty
+  plan (dry); a failed `brief-check` sends the writer back and not the
+  research. Then: resume with a changed loop refuses; resume with the gate
+  approved ends `done` without another role turn; a mission killed with
+  SIGKILL inside pass 2 resumes to the same loop logs, `LOOP.md` and work.
 
 ## Store (V2) — `src/worker/mission_store.zig`
 
