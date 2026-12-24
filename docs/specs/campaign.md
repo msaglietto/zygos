@@ -200,7 +200,9 @@ on the executor only). `eval/campaign.py` reads the block with a strict
 parser of its own and refuses the experiment when it cannot parse it, when a
 step names an unknown key or no `.id`, or when a `.definition` is absolute,
 holds a `..` component, resolves (after symlinks) outside the `.zon`'s
-directory, or is unreadable, empty, or over 64 KiB. It does not repeat the
+directory, or is unreadable, empty, or over 64 KiB. `.command`,
+`.timeout_ms` and `.artifact` steps and `.loop` entries are read too, with a
+refusal naming the nested path (`steps[1].steps[0]`). It does not repeat the
 binary's other boot checks (reserved ids, a missing executor, a verifier
 with tools); the mission refuses those at start and the job records the
 failure.
@@ -210,6 +212,15 @@ failure.
   the SHA-256 of the file's raw bytes, null for a built-in), in
   `report.json` and the report's arm table. Two arms with byte-identical
   `.zon` files and different definition bytes are different arms.
+- **Loops.** A config with `.loop` entries flattens to the same step list the
+  binary runs, and the arm also carries `loops`, the table the `pipeline` event
+  reports (`id`, `over`, `start`, `end`, `parent`, `until`, `max_iterations`,
+  `on_cap`), in `report.json`, `mission-run.json` and a `loops` row of the arm
+  table. Without loops none of them has the key. Inspection compares the
+  event's `loops` with the arm (`pipeline event's loops differ from the arm`).
+  Gate commands and artifact predicates are covered by `config_sha256` only.
+  The adapter uploads definition files, not the scripts a `.command` names:
+  those must be in the task's workspace.
 - **Single variable.** A differing pipeline (ids, order, definition hashes,
   tools) is part of the `config` axis, alongside the `.zon`'s own SHA-256:
   `variable: config` accepts it, `variable: build` refuses it as a second

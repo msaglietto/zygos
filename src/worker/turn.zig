@@ -582,6 +582,7 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
 
     var state: State = .provisioning;
     var steps: usize = 0;
+    var used: struct { input: u64 = 0, output: u64 = 0 } = .{}; // provider tokens over every step
     var attempt: usize = 0; // provider failures so far (U3 escalation ladder)
     var pace: pace_mod.Pace = .{};
     var cause: ?[]const u8 = null; // why a max_steps stop came: "repeat", else null
@@ -825,6 +826,8 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
                 // independent of budgeting: token totals are observability.
                 if (msg.object.get("usage")) |u| if (u == .object) {
                     if (budget_scope) |scope| try self.recordUsage(arena, scope, u.object);
+                    used.input +|= @intCast(@max(0, intField(u.object, "input_tokens")));
+                    used.output +|= @intCast(@max(0, intField(u.object, "output_tokens")));
                     try trace_mod.emit(arena, trace_path, .{ .usage = .{
                         .turn_id = turn_id orelse "",
                         .step = @intCast(steps),
@@ -1038,11 +1041,13 @@ fn runTurn(self: *TurnOrchestrator, arena: std.mem.Allocator, request_json: []co
     deltas.mutex.unlock();
     return try std.fmt.allocPrint(
         arena,
-        "{{\"stop\":{f},\"steps\":{d}{s},\"deltas\":{f},\"transcript\":[{s}]}}",
+        "{{\"stop\":{f},\"steps\":{d}{s},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}},\"deltas\":{f},\"transcript\":[{s}]}}",
         .{
             json.fmt(stop, .{}),
             steps,
             if (cause != null) ",\"cause\":\"repeat\"" else "",
+            used.input,
+            used.output,
             json.fmt(delta_text, .{}),
             try joinComma(arena, transcript.items),
         },
@@ -1737,6 +1742,21 @@ test "delta observer sees every delta in order with the turn id" {
     try testing.expectEqualStrings("hello ", cap.chunks.items[0]);
     try testing.expectEqualStrings("world", cap.chunks.items[1]);
     for (cap.turn_ids.items) |tid| try testing.expectEqualStrings("t-obs", tid);
+}
+
+test "the reply totals the usage of every step; zero when the provider sends none" {
+    {
+        var h = try Harness.init(testing.allocator, &.{ usage_tool_msg, usage_end_msg });
+        defer h.deinit();
+        const res = try h.runTurnCall(baseRequest(""));
+        defer res.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, res.ok, "\"usage\":{\"input_tokens\":17,\"output_tokens\":5}") != null);
+    }
+    var h = try Harness.init(testing.allocator, &.{end_turn_msg});
+    defer h.deinit();
+    const res = try h.runTurnCall(baseRequest(""));
+    defer res.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, res.ok, "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}") != null);
 }
 
 test "usage trace event is emitted per step even without a budget scope" {

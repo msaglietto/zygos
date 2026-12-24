@@ -22,6 +22,7 @@ const band = @import("band.zig");
 const steerinput = @import("steerinput.zig");
 const entries = @import("entries.zig");
 const tasks_mod = @import("tasks.zig");
+const loops_mod = @import("loops.zig");
 const previewLen = @import("fmt.zig").previewLen;
 const durFmt = @import("fmt.zig").durFmt;
 
@@ -68,6 +69,7 @@ pub const Model = struct {
     paused: bool = false,
     /// The executor's live task (task_start .. task_done window).
     current_task: ?tasks_mod.Current = null,
+    loops: loops_mod.Loops = .{},
 
     /// Completed history — flows into terminal scrollback, only grows.
     log: chatlog.ChatLog,
@@ -113,6 +115,7 @@ pub const Model = struct {
         if (self.approval) |a| self.gpa.free(a);
         self.steer_input.deinit(self.gpa);
         if (self.current_task) |t| self.gpa.free(t.desc);
+        self.loops.deinit(self.gpa);
         self.dirty.deinit();
         self.mutex.deinit();
         self.* = undefined;
@@ -337,6 +340,13 @@ pub const Model = struct {
             },
             .pipeline => |p| {
                 self.pipeline_len = @intCast(p.steps.len);
+                self.loops.clear(self.gpa);
+                for (p.loops) |l| try self.loops.declare(
+                    self.gpa,
+                    try scrub_mod.scrub(arena, l.id),
+                    l.max_iterations,
+                    if (l.until) |u| u.rounds else 0,
+                );
                 var line: std.ArrayList(u8) = .empty;
                 defer line.deinit(arena);
                 for (p.steps, 0..) |st, i| {
@@ -354,6 +364,13 @@ pub const Model = struct {
             // The approval band is driven by polling `pending`, not by the
             // audit pair; neither event changes TUI state.
             .approval_asked, .approval_decided => {},
+            .loop_iteration => |l| try self.log.appendFmt("{s}{s}{s}", .{
+                theme.dim, try self.loops.iteration(self.gpa, l), theme.reset,
+            }),
+            .loop_end => |l| {
+                try self.loops.ended(self.gpa, l.loop);
+                try self.log.appendFmt("{s}{s}{s}", .{ theme.dim, try loops_mod.endText(arena, l), theme.reset });
+            },
             .role_start => |r| {
                 try self.replaceOwned(&self.role, r.role);
                 self.role_turn = r.role_turn;
@@ -546,6 +563,7 @@ pub const Model = struct {
             .steer_input = self.steer_input.text(),
             .paused = self.paused,
             .current_task = self.current_task,
+            .loops = self.loops.rows.items,
             .tools = self.tools.items,
             .thinking = self.thinking.items,
             .thinking_started_ms = self.thinking_started_ms,
@@ -1258,4 +1276,74 @@ test "tool entry body falls back to raw args under the rail" {
         }
     }
     try testing.expect(raw_row);
+}
+
+test "loop progress: the band shows the last pass and iteration against their caps, and a finished loop leaves it" {
+    var m = Model.init(testing.allocator, 0);
+    defer m.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    m.onEvent(
+        \\{"ts":0,"event":"pipeline","steps":[{"id":"planner"},{"id":"executor"}],"loops":[{"id":"rounds","over":"pass","start":0,"end":2,"until":{"ledger":"l","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"},{"id":"answer","over":"task","start":1,"end":2,"parent":0,"max_iterations":3,"on_cap":"proceed"}]}
+    );
+    // Nothing finished yet: the band claims nothing about the loops.
+    try testing.expect(std.mem.indexOf(u8, try bandOf(&m, arena), "⟳") == null);
+    m.onEvent(
+        \\{"ts":1,"event":"loop_iteration","loop":"answer","iteration":1,"task":3,"outcome":"gate_failed"}
+    );
+    try expectIn(try bandOf(&m, arena), "⟳ answer · task 3, iteration 1/3: gate failed");
+    m.onEvent(
+        \\{"ts":2,"event":"loop_end","loop":"answer","task":3,"why":"passed","iterations":2}
+    );
+    m.onEvent(
+        \\{"ts":3,"event":"loop_iteration","loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0}
+    );
+    try expectIn(try bandOf(&m, arena), "⟳ rounds · pass 2/6: 3 new");
+    try testing.expect(std.mem.indexOf(u8, try bandOf(&m, arena), "answer") == null);
+    m.onEvent(
+        \\{"ts":4,"event":"loop_iteration","loop":"rounds","iteration":3,"outcome":"dry","new_keys":0,"dry_streak":1}
+    );
+    try expectIn(try bandOf(&m, arena), "⟳ rounds · pass 3/6: dry (1 of 2)");
+    m.onEvent(
+        \\{"ts":5,"event":"loop_iteration","loop":"rounds","iteration":4,"outcome":"gate_failed","dry_streak":0}
+    );
+    try expectIn(try bandOf(&m, arena), "⟳ rounds · pass 4/6: ledger check failed");
+    m.onEvent(
+        \\{"ts":6,"event":"loop_end","loop":"rounds","why":"cap","iterations":6}
+    );
+    try testing.expect(std.mem.indexOf(u8, try bandOf(&m, arena), "⟳") == null);
+    // The transcript keeps every line.
+    const view = try renderJoined(&m, arena);
+    for ([_][]const u8{
+        "⟳ answer · task 3, iteration 1/3: gate failed",
+        "⟳ answer · task 3 passed after 2 iterations",
+        "⟳ rounds · pass 2/6: 3 new",
+        "⟳ rounds · stopped at the cap after 6 passes",
+    }) |want| try expectIn(view, want);
+}
+
+test "loop progress without a pipeline event shows counts without a cap, and loop ids are scrubbed" {
+    var m = Model.init(testing.allocator, 0);
+    defer m.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    m.onEvent(
+        \\{"ts":1,"event":"loop_iteration","loop":"ro\u001b]52;c;eA==\u0007unds","iteration":3,"outcome":"dry","new_keys":0,"dry_streak":1}
+    );
+    const view = try renderJoined(&m, arena);
+    try expectIn(view, "⟳ rounds · pass 3: dry (1)");
+    try testing.expect(std.mem.indexOfScalar(u8, view, 0x07) == null);
+}
+
+fn expectIn(text: []const u8, want: []const u8) !void {
+    if (std.mem.indexOf(u8, text, want) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ want, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn bandOf(m: *Model, arena: std.mem.Allocator) ![]const u8 {
+    return std.mem.join(arena, "\n", (try m.render(arena, 80, 0)).bottom);
 }

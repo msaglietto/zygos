@@ -56,6 +56,10 @@ answers.
 - `partialjson.zig` — tolerant scanner extracting display fields from
   incomplete streamed JSON; never fails on truncation.
 - `tasks.zig` — live current-task band line keyed off task_start/task_done.
+- `loops.zig` — one band row per running loop, `⟳ rounds · pass 2/6: 3 new` or
+  `⟳ answer · task 3, iteration 1/3: gate failed`: the last finished iteration
+  from `loop_iteration`, against the cap from the `pipeline` event. `loop_end`
+  removes the row. The transcript keeps every line.
 - `logbridge.zig` — reroutes std.log into the model (dim footnotes) while
   the TUI owns the terminal; mutex-guarded install/clear.
 

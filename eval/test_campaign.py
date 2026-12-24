@@ -49,8 +49,9 @@ if os.environ.get("ZYGOS_MODE") == "mission":
     pipeline = control.get("pipelines", {}).get(name) or [
         {"id": i, "definition_sha256": None, "tools": i == "executor"}
         for i in ("product-owner", "planner", "executor", "verifier")]
+    loops = control.get("loops", {}).get(name)
     events = [
-        {"ts": 1, "event": "pipeline", "steps": pipeline},
+        {"ts": 1, "event": "pipeline", "steps": pipeline, **({"loops": loops} if loops else {})},
         *([{"ts": 1, "event": "policy", "source": "config", "rules": []}] if name in control.get("policy_events", []) else []),
         {"event": "mission", "from": "running", "to": "running", "step": "product-owner", "step_index": 0},
         {"event": "role_start", "role": "product-owner", "role_turn": 1},
@@ -627,6 +628,176 @@ class PipelineContract(unittest.TestCase):
             self.assertEqual(report["arms"]["baseline"]["mission_states"], {"failed": 1, "done": 1})
             self.assertEqual(report["arms"]["candidate"]["mission_states"], {"gating": 2})
             self.assertIn('{"done": 1, "failed": 1}', (out / "report.md").read_text())
+
+
+# The research shape of docs/specs/mission.md ("Loop steps"), with a limit on
+# one gate. LOOP_STEPS and LOOPS are what the binary's `pipeline` event says
+# for it (8.5.0, definition hashes aside).
+LOOP_ZON = """.{
+    .default = .{ .{ .model = "m" } },
+    .steps = .{
+        .{ .id = "scoper", .definition = "agents/scoper.md", .tools = true },
+        .{ .loop = .{
+            .id = "rounds", .over = .pass,
+            .until = .{ .dry = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 } },
+            .max_iterations = 6, .on_cap = .proceed,
+            .steps = .{
+                .{ .id = "planner", .definition = "agents/questions.md" },
+                .{ .loop = .{
+                    .id = "answer", .over = .task, .max_iterations = 3, .on_cap = .proceed,
+                    .steps = .{
+                        .{ .id = "executor", .definition = "agents/researcher.md" },
+                        .{ .id = "answer-check", .command = "./checks/answer.sh", .timeout_ms = 60_000 },
+                        .{ .id = "answer-file", .artifact = .{ .path = "notes/q{task}.md", .pred = .{ .min_lines = 5 } } },
+                        .{ .id = "reviewer", .definition = "agents/skeptic.md" },
+                    },
+                } },
+                .{ .id = "critic", .definition = "agents/gaps.md", .tools = true },
+            },
+        } },
+        .{ .id = "executor", .definition = "agents/integrate.md" },
+        .{ .id = "brief-check", .command = "./checks/brief.sh" },
+        .{ .id = "verifier" },
+    },
+}
+"""
+LOOP_FILES = {f"agents/{n}.md": n.encode() for n in ("scoper", "questions", "researcher", "skeptic", "gaps", "integrate")}
+LOOP_STEPS = [
+    ("scoper", "scoper", True), ("planner", "questions", False), ("executor", "researcher", True),
+    ("answer-check", None, False), ("answer-file", None, False), ("reviewer", "skeptic", False),
+    ("critic", "gaps", True), ("executor", "integrate", True), ("brief-check", None, False), ("verifier", None, False),
+]
+LOOPS = [
+    {"id": "rounds", "over": "pass", "start": 1, "end": 7,
+     "until": {"ledger": "memory/claims.jsonl", "key": "id", "rounds": 2}, "max_iterations": 6, "on_cap": "proceed"},
+    {"id": "answer", "over": "task", "start": 2, "end": 6, "parent": 0, "max_iterations": 3, "on_cap": "proceed"},
+]
+
+
+class LoopContract(unittest.TestCase):
+    def test_a_loop_config_reads_as_the_flat_pipeline_and_loop_table_the_binary_reports(self):
+        with tempfile.TemporaryDirectory() as d:
+            zon = write_arm_dir(Path(d), "a", LOOP_ZON, LOOP_FILES) / "zygos.zon"
+            self.assertEqual(campaign.pipeline_identity(campaign.read_pipeline(zon)), [
+                {"id": i, "definition_sha256": digest(f.encode()) if f else None, "tools": tools} for i, f, tools in LOOP_STEPS])
+            self.assertEqual(campaign.read_loops(zon), LOOPS)
+            plain = write_arm_dir(Path(d), "b", STEPS_ZON, {"agents/architect.md": b"x"}) / "zygos.zon"
+            self.assertEqual(campaign.read_loops(plain), [])
+            default = write_arm_dir(Path(d), "c", '.{ .default = .{ .{ .model = "m" } } }\n', {}) / "zygos.zon"
+            self.assertEqual(campaign.read_loops(default), [])
+
+    def test_a_string_reads_every_escape_the_binary_reads(self):
+        def string(text):
+            return campaign._StepsParser(campaign._zon_tokens(text), "zon").value(0)[0]
+        self.assertEqual(string(r'"a\nb\tc\rd\\e\"f\'g\x41\u{e9}\xc3\xa9"'), "a\nb\tc\rd\\e\"f'gA\u00e9\u00e9")
+        for bad in (r'"\q"', r'"\x4"', r'"\u{}"', r'"\u{110000}"', r'"\xff"'):
+            with self.assertRaises(campaign.CampaignError, msg=bad):
+                string(bad)
+        with tempfile.TemporaryDirectory() as d:
+            zon = write_arm_dir(Path(d), "a", LOOP_ZON.replace('"./checks/brief.sh"', r'"printf a\nprintf b"'), LOOP_FILES) / "zygos.zon"
+            self.assertEqual(len(campaign.read_pipeline(zon)), len(LOOP_STEPS))
+
+    def test_a_loop_that_cannot_be_read_refuses(self):
+        bad = {
+            "unknown loop key": (".max_iterations = 3", ".max_iterations = 3, .color = 1"),
+            "missing cap": (".max_iterations = 3, ", ""),
+            "cap not an integer": (".max_iterations = 3", ".max_iterations = 3.5"),
+            "over not a literal": (".over = .task", '.over = "task"'),
+            "over unknown": (".over = .task", ".over = .sweep"),
+            "on_cap unknown": (".max_iterations = 3, .on_cap = .proceed", ".max_iterations = 3, .on_cap = .stop"),
+            "until without dry": (".dry = .{", ".wet = .{"),
+            "until key missing": ('.key = "id", ', ""),
+            "key beside loop": ('.{ .loop = .{\n                    .id = "answer"', '.{ .id = "x", .loop = .{\n                    .id = "answer"'),
+            "unknown step key inside a body": ('.definition = "agents/skeptic.md"', '.definition = "agents/skeptic.md", .color = "red"'),
+            "definition missing inside a body": ("agents/researcher.md", "agents/nobody.md"),
+            "definition outside from inside a body": ("agents/researcher.md", "../researcher.md"),
+            "command not a string": ('.command = "./checks/brief.sh"', ".command = true"),
+            "literal where a string goes": ('.id = "critic"', ".id = .critic"),
+            "empty body": (LOOP_ZON[LOOP_ZON.index('.{ .id = "executor", .definition = "agents/researcher.md"'):LOOP_ZON.index("                    },\n                } },")], ""),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for index, (label, (old, new)) in enumerate(bad.items()):
+                self.assertEqual(LOOP_ZON.count(old), 1, label)
+                zon = write_arm_dir(Path(d), f"arm{index}", LOOP_ZON.replace(old, new), LOOP_FILES) / "zygos.zon"
+                with self.assertRaises(campaign.CampaignError, msg=label):
+                    campaign.read_pipeline(zon)
+
+    def test_a_refusal_inside_a_body_names_the_nested_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            zon = write_arm_dir(Path(d), "a", LOOP_ZON.replace("agents/researcher.md", "agents/nobody.md"), LOOP_FILES) / "zygos.zon"
+            with self.assertRaisesRegex(campaign.CampaignError, r"steps\[1\]\.steps\[1\]\.steps\[0\]: definition"):
+                campaign.read_pipeline(zon)
+
+    def run_with_loops(self, root: Path):
+        write_arm_dir(root, "a", LOOP_ZON, LOOP_FILES)
+        write_arm_dir(root, "b", LOOP_ZON.replace(".max_iterations = 6", ".max_iterations = 9"), LOOP_FILES)
+        fx = Fixture(root, variable="config", mode="mission")
+        arm = {"trim": "on", "build": {"git_sha": fx.sha_a, "binary_sha256": fx.bin_a}}
+        fx.write_experiment("config", 1, [dict(arm, name=n, config=f"{c}/zygos.zon") for n, c in (("baseline", "a"), ("candidate", "b"))])
+        exp = campaign.Experiment(fx.experiment)
+        fx.set_control()
+        control = json.loads(fx.control.read_text())
+        jobs = [(a, f"{a.name}-r1-{task}") for a in exp.arms for task in fx.tasks]
+        control["pipelines"] = {name: campaign.pipeline_identity(a.pipeline) for a, name in jobs}
+        control["loops"] = {name: a.loops for a, name in jobs}
+        fx.control.write_text(json.dumps(control))
+        result, out_jobs = fx.run()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return exp, fx, out_jobs
+
+    def report_of(self, fx, jobs: Path):
+        _, out = fx.report(jobs)
+        return json.loads((out / "report.json").read_text()), (out / "report.md").read_text()
+
+    def test_the_loop_table_is_part_of_the_arm_and_a_matching_event_is_not_a_problem(self):
+        with tempfile.TemporaryDirectory() as d:
+            exp, fx, jobs = self.run_with_loops(Path(d))
+            report, text = self.report_of(fx, jobs)
+            self.assertEqual(exp.baseline.identity()["loops"], LOOPS)
+            self.assertEqual([a["max_iterations"] for a in exp.candidate.identity()["loops"]], [9, 3])
+            self.assertEqual(report["arms"]["baseline"]["problems"], 0)
+            self.assertEqual(report["arms"]["candidate"]["problems"], 0)
+            self.assertIn("| loops | `rounds: pass over steps 2-7, max 6, dry 2; answer: task over steps 3-6, max 3` |"
+                          " `rounds: pass over steps 2-7, max 9, dry 2; answer: task over steps 3-6, max 3` |", text)
+
+    def test_a_loop_table_that_differs_from_the_arm_or_is_missing_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, fx, jobs = self.run_with_loops(Path(d))
+            for name in ("baseline", "candidate"):
+                path = jobs / f"{name}-r1-alpha" / "alpha__stub" / "agent" / "planning" / "events.jsonl"
+                lines = [json.loads(line) for line in path.read_text().splitlines()]
+                event = next(e for e in lines if e["event"] == "pipeline")
+                if name == "baseline":
+                    del event["loops"]
+                else:
+                    event["loops"] = LOOPS  # the baseline's cap ran
+                path.write_text("".join(json.dumps(e) + "\n" for e in lines))
+            report, _ = self.report_of(fx, jobs)
+            self.assertEqual(report["verdict"], "inconclusive")
+            for name in ("baseline", "candidate"):
+                problems = report["matched"][0][name]["problems"]
+                self.assertTrue(any("pipeline event's loops differ" in p for p in problems), problems)
+
+    def test_a_run_record_whose_loops_differ_from_the_arm_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as d:
+            exp, fx, jobs = self.run_with_loops(Path(d))
+            wrong = "uploaded pipeline in mission-run.json differs from the arm"
+            # The candidate's own table, the baseline's, and none.
+            for loops, expected in ((exp.candidate.loops, False), (LOOPS, True), (None, True)):
+                path = jobs / "candidate-r1-alpha" / "alpha__stub" / "agent" / "mission-run.json"
+                run = json.loads(path.read_text())
+                run["pipeline"] = campaign.pipeline_identity(exp.candidate.pipeline)
+                run.pop("loops", None)
+                if loops is not None:
+                    run["loops"] = loops
+                path.write_text(json.dumps(run))
+                report, _ = self.report_of(fx, jobs)
+                self.assertEqual(wrong in report["matched"][0]["candidate"]["problems"], expected, loops)
+
+    def test_an_arm_without_loops_has_no_loops_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d), variable="config", mode="mission")
+            self.assertNotIn("loops", campaign.Experiment(fx.experiment).baseline.identity())
 
 
 POLICY_ZON = (

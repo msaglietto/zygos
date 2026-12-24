@@ -115,7 +115,10 @@ const Projector = struct {
                         jstr(st.id), json.fmt(st.definition_sha256, .{}), st.tools,
                     });
                 }
-                try p.emit("CUSTOM", ts, ",\"name\":\"zygos.pipeline\",\"value\":{{\"steps\":[{s}]}}", .{steps.items}, .{});
+                try p.emit("CUSTOM", ts, ",\"name\":\"zygos.pipeline\",\"value\":{{\"steps\":[{s}]{s}}}", .{
+                    steps.items,
+                    if (pl.loops.len > 0) try std.fmt.allocPrint(a, ",\"loops\":{s}", .{try trace_event.loopsJson(a, pl.loops)}) else "",
+                }, .{});
             },
             .policy => |pol| {
                 var rules: std.ArrayList(u8) = .empty;
@@ -260,6 +263,8 @@ const Projector = struct {
                 );
                 p.turn_end = .{ .turn_id = te.turn_id, .stop = te.stop, .steps = te.steps, .err = err };
             },
+            .loop_iteration => |l| try p.emit("CUSTOM", ts, ",\"name\":\"zygos.loop_iteration\",\"value\":{{{s}}}", .{try trace_event.loopIterationFields(a, l)}, .{}),
+            .loop_end => |l| try p.emit("CUSTOM", ts, ",\"name\":\"zygos.loop_end\",\"value\":{{{s}}}", .{try trace_event.loopEndFields(a, l)}, .{}),
             .steer => |st| {
                 p.steers += 1;
                 const id = try std.fmt.allocPrint(a, "steer-{d}", .{p.steers});
@@ -2551,4 +2556,23 @@ test "html: the payload replaces the placeholder and cannot close its script tag
         \\{"type":"CUSTOM","value":"\u003c/script>\u003c!--"}
         \\
     , page[body_start..body_end]);
+}
+
+test "agui projects the loop table and loop events as zygos custom events" {
+    try expectProjection("m1",
+        \\{"ts":1,"event":"pipeline","steps":[{"id":"planner","definition_sha256":null,"tools":false}],"loops":[{"id":"rounds","over":"pass","start":0,"end":4,"until":{"ledger":"l","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"}]}
+        \\{"ts":2,"event":"loop_iteration","loop":"answer","iteration":1,"task":3,"outcome":"revise"}
+        \\{"ts":3,"event":"loop_iteration","loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0}
+        \\{"ts":4,"event":"loop_end","loop":"answer","task":3,"why":"passed","iterations":2}
+        \\{"ts":5,"event":"loop_end","loop":"rounds","why":"dry","iterations":4}
+        \\
+    ,
+        \\{"type":"RUN_STARTED","timestamp":1,"threadId":"m1","runId":"m1:1","protocolVersion":"1.0"}
+        \\{"type":"CUSTOM","timestamp":1,"name":"zygos.pipeline","value":{"steps":[{"id":"planner","definition_sha256":null,"tools":false}],"loops":[{"id":"rounds","over":"pass","start":0,"end":4,"until":{"ledger":"l","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"}]}}
+        \\{"type":"CUSTOM","timestamp":2,"name":"zygos.loop_iteration","value":{"loop":"answer","iteration":1,"task":3,"outcome":"revise"}}
+        \\{"type":"CUSTOM","timestamp":3,"name":"zygos.loop_iteration","value":{"loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0}}
+        \\{"type":"CUSTOM","timestamp":4,"name":"zygos.loop_end","value":{"loop":"answer","task":3,"why":"passed","iterations":2}}
+        \\{"type":"CUSTOM","timestamp":5,"name":"zygos.loop_end","value":{"loop":"rounds","why":"dry","iterations":4}}
+        \\
+    );
 }

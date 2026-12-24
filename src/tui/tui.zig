@@ -15,6 +15,7 @@ pub const chatlog = @import("chatlog.zig");
 pub const band = @import("band.zig");
 pub const entries = @import("entries.zig");
 pub const tasks = @import("tasks.zig");
+pub const loops = @import("loops.zig");
 pub const frame = @import("frame.zig");
 pub const markdown = @import("markdown.zig");
 pub const highlight = @import("highlight.zig");

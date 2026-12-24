@@ -116,6 +116,9 @@ note above — see Amendments.
 Amended 2026-11-30 (operator decision 2026-11-30, **ratified by Mauricio 2026-11-30**): V3,
 V4, V5 and the tools note above — see Amendments.
 
+Amended 2026-12-14 (issue #59, **ratified by Mauricio 2026-12-14**): V1, V3, V4, V5 — loop
+steps; see Amendments.
+
 ## Success criteria — milestone M4 (Tessera absorbed)
 
 M3 ratified and closed 2026-07-07 (all V1–V6 green; see README). M4 criteria
@@ -184,6 +187,9 @@ the first real research mission blows context or budget, compaction jumps
 the queue as M4.7. The search engine choice (Brave/Tavily/etc.) is operator
 config; any SDK/library for it would trip the `new_dependency` human gate.
 `zig build test` never touches the network or the real research vault.
+
+Y5 runs on a loop pipeline (2026-12-14 amendment, issue #59): the July single-pass briefs
+are retired.
 
 Later milestones (M5 thick) get their own criteria tables when M4.6 closes;
 do not start them early.
@@ -305,3 +311,22 @@ Append-only. Human-written.
     and never self-approves. Writing the old seed as `.policy` restores allow-all. `zygos task`
     (ADR-001 allowlist) is unaffected. Verified by `zig build test` (seed test + an
     absent-config mission driver test where `git reset --hard` asks and `ls` dispatches).
+- 2026-12-14 (drafted by an agent for issue #59, **ratified by Mauricio 2026-12-14**):
+  loop steps (Z-15 per-task loops + loop-until-dry pass loops). Contract: `docs/specs/mission.md`,
+  "Loop steps". Extends, not contradicts:
+  - **V1** — A `.steps` entry may be a loop (`.over = .task | .pass`) over a body of steps.
+    No new FSM states or events: re-entering a loop body is a cursor move computed by the pure
+    pipeline module, like rework. Nesting: at most a task loop inside a pass loop.
+  - **V3** — New known kind `reviewer`: read-only tools (`read_file`, `grep`, `glob`), reply
+    `{"verdict":"accept"|"revise","reason","must_fix":[]}` parsed fail-closed, never handed the
+    executor transcript, refused at boot when routed to the executor's first rung. Inside a
+    pass loop a planner may return zero tasks; everywhere else 1–32 as today.
+  - **V5** — Every loop has a mechanical stop hook (a command, artifact or dry gate; an LLM step
+    is never the only exit), a `max_iterations` cap and an `on_cap` (`escalate` | `replan` |
+    `proceed`). In a task loop a task is done only when an iteration passes its gates and its
+    reviewer accepts. A pass loop's dry gate keeps an append-only seen-set filled at find time
+    (rejected keys stay seen); a malformed ledger row fails the gate closed. The completion gate
+    is unchanged: no loop outcome reaches `done` without it.
+  - **V4** — The loop shape is part of the pinned pipeline; resume refuses on a change and
+    otherwise continues at the persisted iteration and dry streak.
+  Verified by `zig build test` (L1–L5) and `test/e2e/loop/run.sh` (L6).

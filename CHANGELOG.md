@@ -6,6 +6,53 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.5.1] - 2026-12-24
+
+### Fixed
+
+- A task loop reached with every task finished (after another task loop, or a writer in its own loop after a pass loop) was skipped, gates included, and the mission could end `done`. It now runs one task through its own gates: integrating the loop before it, or the objective again (issue #59). An `executor` after a task loop in the same pass, or after a pass loop without an executor, gets the integration task too.
+- A task loop whose work can change after it was judged is refused at boot: an executor or a step with tools after the last gate (`<path>: loop can change the work after its last gate`) or after the last reviewer. So is a gate named `reviewer` in a task loop (`gate on a role id`), and an id used both in a task loop and outside every task loop (`id "<id>" is also used in a task loop`), whose outer output was kept from later steps.
+- A ledger that exists but cannot be opened is no longer dry. `zygos::tools::read_file` says `NotFound` only for a path that does not exist, and `AccessDenied` or `OpenFailed` otherwise.
+- A pass run again after a kill counts the keys it had recorded even when the repeated step dropped their rows, so it is not dry.
+- An executor that runs out of steps inside a task loop keeps the failed gate's output or the revision for its retry. A reviewer that runs out of steps is a `revise` and no longer ends the mission; a reviewer reply whose `reason` is not a string is a `revise` too.
+- An `.exists` artifact gate passes on a file that is not UTF-8 text or is over the 4 MiB read cap.
+- Two command gates with the same id in one task loop: the reviewer reads the output of each, not the second one twice. An executor in a later task loop no longer reads the gate output of every attempt in an earlier one.
+- An operator steer taken where a loop or an executor has nothing to run waits for the next role turn instead of being dropped. So does one taken before a completion that is denied, with or without loops: the rework gets it.
+- `PLAN.md` shows a task given up under `.on_cap = .replan` as `- [~]` when the planner reads it, ticks off an `executor` outside task loops in a mission with loops, and is written again from the saved tasks on resume. A fresh start of a mission without loops leaves a `LOOP.md` alone. `zygos mission dashboard` no longer fails on a count of 4294967295.
+- `eval/campaign.py` reads every string escape a zon file may hold, such as `\n` in a `.command`.
+
+## [8.5.0] - 2026-12-24
+
+### Added
+
+- Loop progress is visible (issue #59). Every finished iteration of a task loop and pass of a pass loop is a `loop_iteration` trace event (`loop`, `iteration`, `task` or `new_keys` and `dry_streak`, `outcome`: `pass`, `revise`, `gate_failed`, `new` or `dry`), and `loop_end` says why it stopped (`passed`, `dry` or `cap`) and after how many. The first trace event, `pipeline`, adds the loop table as `loops`. `zygos mission trace` prints them, the terminal view shows the last finished iteration of each running loop against its cap, and `--format agui` and `html` carry them as `zygos.loop_iteration` and `zygos.loop_end`. `zygos mission dashboard` adds the current pass, dry count and iteration of a running mission. `<planning>/loops/<id>.jsonl` gets one line per iteration or pass with the deciding step, its exit code or verdict, and the tokens it cost; a fresh start removes the file, and failing to write it never changes the mission. A mission without loops writes the trace and `mission.json` it always wrote.
+- The reply of `zygos::turns::run` carries `usage` (`input_tokens`, `output_tokens`), totalled over the turn's steps.
+- `eval/campaign.py` and the Harbor adapter read configs with `.loop`, `.command` and `.artifact`. The loop table is part of a campaign arm's identity and is checked against the trace.
+
+## [8.4.0] - 2026-12-23
+
+### Added
+
+- A mission with loops resumes (issue #59). `mission.json` now saves the loop table and the progress in it (iteration, pass count, dry count), so `zygos mission resume` and a start request with `"resume":true` continue in the same iteration and pass, also at the approval gate. The `loop_resume` refusal is gone. A resume whose loops differ from the saved ones is refused with `pipeline_changed`, and so is a loop mission saved by 8.2.0 or 8.3.0, which did not save its loops. Loop state that cannot be read makes the file corrupt instead of restarting the count. Each line of `<planning>/loops/<id>/seen.txt` starts with the number of the pass that found the key, so a process killed at the end of a pass does not count that pass as dry when it resumes. A mission without loops writes the same `mission.json` as before.
+
+## [8.3.0] - 2026-12-22
+
+### Added
+
+- Pass loops in `.steps` (issue #59). A `.{ .loop = .{ .id, .over = .pass, .until = .{ .dry = .{ .ledger, .key, .rounds } }, .max_iterations, .on_cap, .steps = .{ ... } } }` entry repeats its body until it stops finding anything new. After each pass the driver reads the ledger (JSONL in the workspace) and counts the `.key` values it has not seen before, which it keeps in `<planning>/loops/<id>/seen.txt`; a key stays seen after its row is deleted, and rows already in the ledger when the mission starts never count as new. `.rounds` passes in a row with no new key end the loop. A missing ledger is empty. A row that is not a JSON object with a non-blank string under `.key`, or a ledger that cannot be read, is never dry: it resets the count and its text goes to the next pass's planner. After `.max_iterations` passes `.on_cap` applies: `.proceed` goes on to the next step, `.escalate` ends the mission `failed` (`escalated`), and `.replan` returns to the planner before the loop and starts again from pass 1. A pass loop may hold task loops. Its planner sees `PLAN.md` and `LOOP.md` from earlier passes and may return `{"tasks":[]}`, which gives a pass with no executor turn; every other planner still needs 1 to 32 tasks. `LOOP.md` gets one line per pass and one when the loop ends. The `executor` after the loop gets one integration task listing the files of every task loop inside it.
+
+### Changed
+
+- A pipeline with loops is refused at boot when a pass loop lies between a check or verifier and its rework target (`<path>: rework target across a pass loop`), or after the last executor (`steps: last executor before a pass loop`). Pass loops did not run before this version, so no running pipeline is affected.
+- A failed artifact gate on a file that does not exist says `is missing` instead of `is missing or unreadable (NotFound)`.
+
+## [8.2.0] - 2026-12-15
+
+### Added
+
+- Task loops in `.steps` (issue #59). A `.{ .loop = .{ .id, .over = .task, .max_iterations, .on_cap, .steps = .{ ... } } }` entry runs its body once per task: the executor works on that task only, then the body's gates judge it. A gate is a `.command` step or an `.artifact` step (`.{ .id, .artifact = .{ .path = "notes/q{task}.md", .pred = .exists | .{ .min_lines = n } | .{ .min_rows = n } } }`, where `{task}` is the 1-based task index, so each task needs its own file). A `reviewer` step after the first gate reads the task, the gate output and the task's file paths with read-only tools (`read_file`, `grep`, `glob` from the mission's own list) and answers `{"verdict":"accept"|"revise","reason","must_fix"}`; only `accept` passes, and a reply that does not parse counts as `revise`. A task is done only when every gate passes and the reviewer accepts. A failed gate or a revise sends its output (the last 200 lines, or the reason and `must_fix`) to the next iteration; it does not rework and does not count toward `fail_threshold`. After `.max_iterations` failed iterations on one task, `.on_cap` applies: `.escalate` ends the mission `failed` (`escalated`), `.replan` marks the task capped and sends the cursor to the planner before the loop with the last feedback (the new plan follows the capped task, so `{task}` never reuses a file), and `.proceed` marks the task capped (`- [~]` in `PLAN.md`, `"capped":true` in `mission.json`, not counted as done) and moves on. Each finished task is recorded in `LOOP.md`, and every attempt in `EXEC.md` as `## Task <n>: <task> (loop <id>, iteration <k>)`; a step after the loop reads both, not the gate output of each attempt, and a later executor's plan shows a capped task as `[capped]`. Under the `recall` strategy a reviewer gets no recalled excerpts, which carry executor replies. An `executor` after the loop gets one integration task naming the objective, `LOOP.md` and the loop's files. A verify failure or gate denial whose target is inside a top-level task loop re-enters at the loop's start, so the fix runs through the loop's gates. A command gate in a loop sees `ZYGOS_LOOP_ID`, `ZYGOS_LOOP_ITERATION` and `ZYGOS_TASK_INDEX`. An artifact gate is not a role turn. A pipeline without loops runs, travels and persists as before.
+- Pass loops (`.over = .pass`) parse and are checked at boot but still refuse the start (`<path>: pass loops are not run by this build`). A start request with `"resume":true` whose steps carry a loop is refused with `loop_resume`, because loop progress is not saved yet.
+
 ## [8.1.8] - 2026-12-04
 
 ### Fixed

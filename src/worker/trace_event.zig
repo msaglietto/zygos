@@ -27,6 +27,8 @@ pub const TraceEvent = union(enum) {
     usage: Usage,
     turn_end: TurnEnd,
     steer: Steer,
+    loop_iteration: LoopIteration,
+    loop_end: LoopEnd,
 
     pub const Steer = struct {
         text: []const u8 = "",
@@ -49,6 +51,24 @@ pub const TraceEvent = union(enum) {
     /// (a built-in prompt) has a null hash.
     pub const Pipeline = struct {
         steps: []const PipelineStep = &.{},
+        /// The loop table over `steps`, spans as `[start, end)`. The key is
+        /// absent from the line when there are no loops.
+        loops: []const PipelineLoop = &.{},
+    };
+    pub const PipelineLoop = struct {
+        id: []const u8 = "?",
+        over: []const u8 = "?",
+        start: i64 = 0,
+        end: i64 = 0,
+        parent: ?i64 = null,
+        until: ?PipelineUntil = null,
+        max_iterations: i64 = 0,
+        on_cap: []const u8 = "?",
+    };
+    pub const PipelineUntil = struct {
+        ledger: []const u8 = "?",
+        key: []const u8 = "?",
+        rounds: i64 = 0,
     };
     pub const PipelineStep = struct {
         id: []const u8 = "?",
@@ -147,6 +167,27 @@ pub const TraceEvent = union(enum) {
         input_tokens: i64 = 0,
         output_tokens: i64 = 0,
     };
+    /// One finished iteration of a task loop (`task` set, 1-based) or pass of
+    /// a pass loop (`dry_streak` set; `new_keys` too unless the ledger check
+    /// failed). `outcome` is `pass`, `revise` or `gate_failed` for a task,
+    /// `new`, `dry` or `gate_failed` for a pass; a string for the same reason
+    /// as `PolicyRule.verdict`.
+    pub const LoopIteration = struct {
+        loop: []const u8 = "?",
+        iteration: i64 = 0,
+        task: ?i64 = null,
+        outcome: []const u8 = "?",
+        new_keys: ?i64 = null,
+        dry_streak: ?i64 = null,
+    };
+    /// A task loop is done with one task (`why` is `passed` or `cap`), or a
+    /// pass loop was left (`dry` or `cap`), after `iterations`.
+    pub const LoopEnd = struct {
+        loop: []const u8 = "?",
+        task: ?i64 = null,
+        why: []const u8 = "?",
+        iterations: i64 = 0,
+    };
     pub const TurnEnd = struct {
         turn_id: []const u8 = "",
         stop: []const u8 = "?",
@@ -219,6 +260,16 @@ pub fn body(arena: std.mem.Allocator, ev: TraceEvent) error{OutOfMemory}![]const
             "\"event\":\"usage\",\"turn_id\":{f},\"step\":{d},\"input_tokens\":{d},\"output_tokens\":{d}",
             .{ json.fmt(u.turn_id, .{}), u.step, u.input_tokens, u.output_tokens },
         ),
+        .loop_iteration => |l| std.fmt.allocPrint(
+            arena,
+            "\"event\":\"loop_iteration\",{s}",
+            .{try loopIterationFields(arena, l)},
+        ),
+        .loop_end => |l| std.fmt.allocPrint(
+            arena,
+            "\"event\":\"loop_end\",{s}",
+            .{try loopEndFields(arena, l)},
+        ),
         .steer => |s| std.fmt.allocPrint(
             arena,
             "\"event\":\"steer\",\"text\":{f}",
@@ -265,6 +316,41 @@ fn pipelineBody(arena: std.mem.Allocator, p: TraceEvent.Pipeline) error{OutOfMem
         try w.appendSlice(arena, entry);
     }
     try w.append(arena, ']');
+    if (p.loops.len > 0) try w.print(arena, ",\"loops\":{s}", .{try loopsJson(arena, p.loops)});
+    return w.items;
+}
+
+/// The loop table as a JSON array, shaped as in `mission.json`. Shared with
+/// the AG-UI projection, like the two field lists below.
+pub fn loopsJson(arena: std.mem.Allocator, loops: []const TraceEvent.PipelineLoop) error{OutOfMemory}![]const u8 {
+    var w: std.ArrayList(u8) = .empty;
+    try w.append(arena, '[');
+    for (loops, 0..) |l, i| {
+        if (i > 0) try w.append(arena, ',');
+        try w.print(arena, "{{\"id\":{f},\"over\":{f},\"start\":{d},\"end\":{d}", .{ json.fmt(l.id, .{}), json.fmt(l.over, .{}), l.start, l.end });
+        if (l.parent) |p| try w.print(arena, ",\"parent\":{d}", .{p});
+        if (l.until) |u| try w.print(arena, ",\"until\":{{\"ledger\":{f},\"key\":{f},\"rounds\":{d}}}", .{ json.fmt(u.ledger, .{}), json.fmt(u.key, .{}), u.rounds });
+        try w.print(arena, ",\"max_iterations\":{d},\"on_cap\":{f}}}", .{ l.max_iterations, json.fmt(l.on_cap, .{}) });
+    }
+    try w.append(arena, ']');
+    return w.items;
+}
+
+pub fn loopIterationFields(arena: std.mem.Allocator, l: TraceEvent.LoopIteration) error{OutOfMemory}![]const u8 {
+    var w: std.ArrayList(u8) = .empty;
+    try w.print(arena, "\"loop\":{f},\"iteration\":{d}", .{ json.fmt(l.loop, .{}), l.iteration });
+    if (l.task) |t| try w.print(arena, ",\"task\":{d}", .{t});
+    try w.print(arena, ",\"outcome\":{f}", .{json.fmt(l.outcome, .{})});
+    if (l.new_keys) |n| try w.print(arena, ",\"new_keys\":{d}", .{n});
+    if (l.dry_streak) |n| try w.print(arena, ",\"dry_streak\":{d}", .{n});
+    return w.items;
+}
+
+pub fn loopEndFields(arena: std.mem.Allocator, l: TraceEvent.LoopEnd) error{OutOfMemory}![]const u8 {
+    var w: std.ArrayList(u8) = .empty;
+    try w.print(arena, "\"loop\":{f}", .{json.fmt(l.loop, .{})});
+    if (l.task) |t| try w.print(arena, ",\"task\":{d}", .{t});
+    try w.print(arena, ",\"why\":{f},\"iterations\":{d}", .{ json.fmt(l.why, .{}), l.iterations });
     return w.items;
 }
 
@@ -315,12 +401,13 @@ pub fn parse(arena: std.mem.Allocator, line: []const u8) ?Parsed {
         .from = str(obj, "from") orelse "?",
         .to = str(obj, "to") orelse "?",
         .step = str(obj, "step"),
-        .step_index = if (obj.get("step_index")) |si| (if (si == .integer) si.integer else null) else null,
+        .step_index = optInt(obj, "step_index"),
         .role_turns = int(obj, "role_turns"),
         .tasks_done = int(obj, "tasks_done"),
         .tasks = int(obj, "tasks"),
     } } else if (std.mem.eql(u8, name, "pipeline")) .{ .pipeline = .{
         .steps = parsePipelineSteps(arena, obj),
+        .loops = parsePipelineLoops(arena, obj),
     } } else if (std.mem.eql(u8, name, "policy")) .{ .policy = .{
         .source = str(obj, "source") orelse "config",
         .rules = parsePolicyRules(arena, obj),
@@ -378,6 +465,18 @@ pub fn parse(arena: std.mem.Allocator, line: []const u8) ?Parsed {
         .output_tokens = int(obj, "output_tokens"),
     } } else if (std.mem.eql(u8, name, "steer")) .{ .steer = .{
         .text = str(obj, "text") orelse "",
+    } } else if (std.mem.eql(u8, name, "loop_iteration")) .{ .loop_iteration = .{
+        .loop = str(obj, "loop") orelse "?",
+        .iteration = int(obj, "iteration"),
+        .task = optInt(obj, "task"),
+        .outcome = str(obj, "outcome") orelse "?",
+        .new_keys = optInt(obj, "new_keys"),
+        .dry_streak = optInt(obj, "dry_streak"),
+    } } else if (std.mem.eql(u8, name, "loop_end")) .{ .loop_end = .{
+        .loop = str(obj, "loop") orelse "?",
+        .task = optInt(obj, "task"),
+        .why = str(obj, "why") orelse "?",
+        .iterations = int(obj, "iterations"),
     } } else if (std.mem.eql(u8, name, "turn_end")) .{ .turn_end = .{
         .turn_id = str(obj, "turn_id") orelse "",
         .stop = str(obj, "stop") orelse "?",
@@ -402,6 +501,33 @@ fn parsePipelineSteps(arena: std.mem.Allocator, obj: json.ObjectMap) []const Tra
             .id = str(item.object, "id") orelse "?",
             .definition_sha256 = str(item.object, "definition_sha256"),
             .tools = boolOf(item.object, "tools"),
+        }) catch return &.{};
+    }
+    return list.items;
+}
+
+/// Tolerant like `parsePipelineSteps`.
+fn parsePipelineLoops(arena: std.mem.Allocator, obj: json.ObjectMap) []const TraceEvent.PipelineLoop {
+    const v = obj.get("loops") orelse return &.{};
+    if (v != .array) return &.{};
+    var list: std.ArrayList(TraceEvent.PipelineLoop) = .empty;
+    for (v.array.items) |item| {
+        if (item != .object) continue;
+        const o = item.object;
+        const until: ?TraceEvent.PipelineUntil = if (o.get("until")) |u| (if (u == .object) .{
+            .ledger = str(u.object, "ledger") orelse "?",
+            .key = str(u.object, "key") orelse "?",
+            .rounds = int(u.object, "rounds"),
+        } else null) else null;
+        list.append(arena, .{
+            .id = str(o, "id") orelse "?",
+            .over = str(o, "over") orelse "?",
+            .start = int(o, "start"),
+            .end = int(o, "end"),
+            .parent = optInt(o, "parent"),
+            .until = until,
+            .max_iterations = int(o, "max_iterations"),
+            .on_cap = str(o, "on_cap") orelse "?",
         }) catch return &.{};
     }
     return list.items;
@@ -436,6 +562,11 @@ fn parseTask(obj: json.ObjectMap) TraceEvent.Task {
 // ---------------------------------------------------------------------------
 // tolerant field readers (shared with the legacy consumers' semantics)
 // ---------------------------------------------------------------------------
+
+fn optInt(obj: json.ObjectMap, key: []const u8) ?i64 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .integer) v.integer else null;
+}
 
 fn str(obj: json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
@@ -712,4 +843,53 @@ test "policy event: a rule's risk rides the line and round-trips" {
     try testing.expect(std.mem.indexOf(u8, text, "{\"tool\":\"bash\",\"verdict\":\"ask\",\"step\":null,\"risk\":\"destructive\"},{\"tool\":\"bash\",\"verdict\":\"allow\",\"step\":null}]") != null);
     const parsed = parse(arena, try std.fmt.allocPrint(arena, "{{\"ts\":1,{s}}}", .{text})) orelse return error.ParseFailed;
     try testing.expectEqualDeep(ev, parsed.event);
+}
+
+const loop_pipeline: TraceEvent = .{ .pipeline = .{ .steps = &.{.{ .id = "planner" }}, .loops = &.{
+    .{ .id = "rounds", .over = "pass", .start = 0, .end = 4, .until = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 }, .max_iterations = 6, .on_cap = "proceed" },
+    .{ .id = "answer", .over = "task", .start = 1, .end = 3, .parent = 0, .max_iterations = 3, .on_cap = "escalate" },
+} } };
+const loop_events = [_]TraceEvent{
+    .{ .loop_iteration = .{ .loop = "answer", .iteration = 1, .task = 3, .outcome = "gate_failed" } },
+    .{ .loop_iteration = .{ .loop = "rounds", .iteration = 2, .outcome = "new", .new_keys = 3, .dry_streak = 0 } },
+    .{ .loop_iteration = .{ .loop = "rounds", .iteration = 3, .outcome = "gate_failed", .dry_streak = 0 } },
+    .{ .loop_end = .{ .loop = "answer", .task = 3, .why = "passed", .iterations = 2 } },
+    .{ .loop_end = .{ .loop = "rounds", .why = "dry", .iterations = 4 } },
+};
+
+test "body: loop events carry a task or the pass counts; the pipeline event gains loops only when there are some" {
+    const want = [_][]const u8{
+        \\"event":"loop_iteration","loop":"answer","iteration":1,"task":3,"outcome":"gate_failed"
+        ,
+        \\"event":"loop_iteration","loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0
+        ,
+        \\"event":"loop_iteration","loop":"rounds","iteration":3,"outcome":"gate_failed","dry_streak":0
+        ,
+        \\"event":"loop_end","loop":"answer","task":3,"why":"passed","iterations":2
+        ,
+        \\"event":"loop_end","loop":"rounds","why":"dry","iterations":4
+    };
+    for (want, loop_events) |w, ev| try expectBody(w, ev);
+    try expectBody(
+        \\"event":"pipeline","steps":[{"id":"planner","definition_sha256":null,"tools":false}],"loops":[{"id":"rounds","over":"pass","start":0,"end":4,"until":{"ledger":"memory/claims.jsonl","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"},{"id":"answer","over":"task","start":1,"end":3,"parent":0,"max_iterations":3,"on_cap":"escalate"}]
+    , loop_pipeline);
+}
+
+test "parse: loop events and a pipeline with loops round-trip; missing fields read as defaults" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (loop_events ++ [_]TraceEvent{loop_pipeline}) |ev| {
+        const line = try std.fmt.allocPrint(arena, "{{\"ts\":42,{s}}}", .{try body(arena, ev)});
+        const parsed = parse(arena, line) orelse return error.ParseFailed;
+        try testing.expectEqualDeep(ev, parsed.event);
+    }
+    const bare = parse(arena, "{\"event\":\"loop_iteration\"}") orelse return error.ParseFailed;
+    try testing.expectEqualDeep(TraceEvent{ .loop_iteration = .{} }, bare.event);
+    const end = parse(arena, "{\"event\":\"loop_end\",\"task\":\"x\"}") orelse return error.ParseFailed;
+    try testing.expectEqualDeep(TraceEvent{ .loop_end = .{} }, end.event);
+    const odd = parse(arena, "{\"event\":\"pipeline\",\"loops\":[7,{\"id\":\"x\",\"until\":4}]}") orelse return error.ParseFailed;
+    try testing.expectEqual(@as(usize, 1), odd.event.pipeline.loops.len);
+    try testing.expectEqualStrings("x", odd.event.pipeline.loops[0].id);
+    try testing.expect(odd.event.pipeline.loops[0].until == null);
 }

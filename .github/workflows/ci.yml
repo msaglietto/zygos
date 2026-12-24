@@ -102,6 +102,8 @@ jobs:
         run: zig build --system zig-pkg
       - name: Scripted mission and MCP integration
         run: ./test/e2e/m45/run.sh
+      - name: Loop mission integration
+        run: ./test/e2e/loop/run.sh
       - name: WebSocket admission and delivery lifecycle
         run: node test/e2e/ws/admission.mjs
       - name: Real filter integration

@@ -93,7 +93,9 @@ Loop per step (each arrow = an FSM event; state asserted after each):
    seam** (Z-09) before entering the transcript — fail-open, savings
    reported to budget when a scope rides the request.
 4. **stopped**: reply to the original invocation with
-   `{"stop":"end_turn|aborted|max_steps","steps":N,"transcript":[...],"deltas":"..."}`.
+   `{"stop":"end_turn|aborted|max_steps","steps":N,"usage":{"input_tokens":I,"output_tokens":O},"deltas":"...","transcript":[...]}`.
+   `usage` totals the provider's counts over every step (8.5.0), zero when it
+   sends none.
    **failed**: replies `.ok` with `{"stop":"failed","steps":N,"error":<code>}`
    — **not** an ErrorBody. (As built and header-flagged in `turn.zig`: a
    structured stop payload keeps mission-driver handling uniform; the

@@ -395,6 +395,8 @@ body.dragging .panel { outline: 3px dashed #8b84e8; outline-offset: 6px; }
             node = { kind: 'pipeline', steps: Array.isArray(pv.steps) ? pv.steps : [], ts: ts };
             run.pipeline = node.steps;
             root.items.push(node);
+          } else if (ev.name === 'zygos.loop_iteration' || ev.name === 'zygos.loop_end') {
+            root.items.push({ kind: 'loop', ended: ev.name === 'zygos.loop_end', value: ev.value || {}, ts: ts });
           } else if (ev.name === 'zygos.route') {
             var v = ev.value || {};
             node = { kind: 'route', step: v.step, model: str(v.model), provider: str(v.provider), attempt: v.attempt || 0, ts: ts, items: [], tokens: null };
@@ -886,6 +888,23 @@ body.dragging .panel { outline: 3px dashed #8b84e8; outline-offset: 6px; }
     return dv;
   }
 
+  // One row per finished iteration or pass, and one when a loop is done.
+  function renderLoop(node) {
+    var v = node.value;
+    var task = v.task != null;
+    var head = str(v.loop) + (task ? ' · task ' + v.task : '');
+    var text;
+    if (node.ended) {
+      text = (v.why === 'cap' ? 'stopped at the cap' : str(v.why)) + ' after ' + v.iterations +
+        (task ? ' iteration' : ' pass') + (v.iterations === 1 ? '' : task ? 's' : 'es');
+    } else {
+      head += (task ? ' · iteration ' : ' · pass ') + v.iteration;
+      text = v.outcome === 'new' ? v.new_keys + ' new' : v.outcome === 'dry' ? 'dry, ' + v.dry_streak + ' in a row' :
+        v.outcome === 'gate_failed' ? (task ? 'gate failed' : 'ledger check failed') : str(v.outcome);
+    }
+    return add(el('div', 'divider'), el('b', null, head), el('span', 'd', text));
+  }
+
   function renderMessage(node, run) {
     if (node.kind === 'user') {
       var c = card('a-violet', 'user', 'you steered', { when: relTime(run, node.ts) });
@@ -911,6 +930,7 @@ body.dragging .panel { outline: 3px dashed #8b84e8; outline-offset: 6px; }
       case 'tool': return renderTool(node);
       case 'turnEnd': return renderTurnEnd(node);
       case 'task': return renderTask(node);
+      case 'loop': return renderLoop(node);
       case 'user': case 'answer': case 'reasoning': return renderMessage(node, run);
     }
     return null;

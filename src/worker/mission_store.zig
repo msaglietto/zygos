@@ -173,8 +173,10 @@ fn serialize(gpa: std.mem.Allocator, m: *const mission_mod.Mission) StoreError![
         task_parts.deinit(gpa);
     }
     for (m.tasks) |t| {
-        const part = std.fmt.allocPrint(gpa, "{{\"desc\":{f},\"done\":{}}}", .{
-            json.fmt(t.desc, .{}), t.done,
+        // `capped` only when set: a mission without loops writes the bytes it
+        // always wrote.
+        const part = std.fmt.allocPrint(gpa, "{{\"desc\":{f},\"done\":{}{s}}}", .{
+            json.fmt(t.desc, .{}), t.done, if (t.capped) ",\"capped\":true" else "",
         }) catch return error.OutOfMemory;
         errdefer gpa.free(part);
         task_parts.append(gpa, part) catch return error.OutOfMemory;
@@ -210,21 +212,175 @@ fn serialize(gpa: std.mem.Allocator, m: *const mission_mod.Mission) StoreError![
         if (step.command_sha256) |sha| {
             pins.writer.print(",\"command_sha256\":{f}", .{json.fmt(sha, .{})}) catch return error.OutOfMemory;
         }
+        if (step.artifact) |a| {
+            pins.writer.print(",\"artifact\":{{\"path\":{f},\"pred\":", .{json.fmt(a.path, .{})}) catch return error.OutOfMemory;
+            (switch (a.pred) {
+                .exists => pins.writer.writeAll("\"exists\""),
+                .min_lines => |n| pins.writer.print("{{\"min_lines\":{d}}}", .{n}),
+                .min_rows => |n| pins.writer.print("{{\"min_rows\":{d}}}", .{n}),
+            }) catch return error.OutOfMemory;
+            pins.writer.writeByte('}') catch return error.OutOfMemory;
+        }
         pins.writer.writeByte('}') catch return error.OutOfMemory;
     }
+
+    var loops: std.Io.Writer.Allocating = .init(gpa);
+    defer loops.deinit();
+    writeLoops(&loops.writer, m) catch return error.OutOfMemory;
 
     return std.fmt.allocPrint(gpa, "{{\"mission_id\":{f},\"state\":\"{t}\",\"stop\":\"{t}\"," ++
         "\"detail\":{f},\"objective\":{f},\"acceptance\":{f},\"feedback\":{f}," ++
         "\"tasks\":[{s}],\"task_index\":{d},\"fail_count\":{d},\"exec_fail_count\":{d}," ++
         "\"gate_denials\":{d},\"role_turns_used\":{d},\"step_index\":{d}," ++
-        "\"pipeline\":[{s}],\"step_runs\":[{s}],\"mission_versions\":{d},\"plan_versions\":{d}}}", .{
+        "\"pipeline\":[{s}],\"step_runs\":[{s}],\"mission_versions\":{d},\"plan_versions\":{d}{s}}}", .{
         json.fmt(m.mission_id, .{}), m.state,                    m.stop,
         json.fmt(m.detail, .{}),     json.fmt(m.objective, .{}), json.fmt(m.acceptance, .{}),
         json.fmt(m.feedback, .{}),   tasks_json,                 m.task_index,
         m.fail_count,                m.exec_fail_count,          m.gate_denials,
         m.role_turns_used,           m.step_index,               pins.written(),
         runs.written(),              m.mission_versions,         m.plan_versions,
+        loops.written(),
     }) catch return error.OutOfMemory;
+}
+
+/// The loop table and its progress; nothing for a mission without loops, whose
+/// file keeps the bytes earlier versions wrote.
+fn writeLoops(w: *std.Io.Writer, m: *const mission_mod.Mission) std.Io.Writer.Error!void {
+    if (m.loops.len == 0) return;
+    try w.writeAll(",\"loops\":[");
+    for (m.loops, 0..) |l, i| {
+        try w.print("{s}{{\"id\":{f},\"over\":\"{t}\",\"start\":{d},\"end\":{d}", .{ if (i == 0) "" else ",", json.fmt(l.id, .{}), l.over, l.start, l.end });
+        if (l.parent) |p| try w.print(",\"parent\":{d}", .{p});
+        if (l.until) |d| try w.print(",\"until\":{{\"ledger\":{f},\"key\":{f},\"rounds\":{d}}}", .{ json.fmt(d.ledger, .{}), json.fmt(d.key, .{}), d.rounds });
+        try w.print(",\"max_iterations\":{d},\"on_cap\":\"{t}\"}}", .{ l.max_iterations, l.on_cap });
+    }
+    try w.print("],\"loop_state\":{{\"loop_fails\":{d},\"passes\":{d},\"dry_streak\":{d},\"pass_total\":{d},\"plan_empty\":{},\"iter_tokens\":{{\"input\":{d},\"output\":{d}}},\"pass_tokens\":{{\"input\":{d},\"output\":{d}}}}}", .{
+        m.loop_fails,        m.passes,             m.dry_streak,        m.pass_total,         m.plan_empty,
+        m.iter_tokens.input, m.iter_tokens.output, m.pass_tokens.input, m.pass_tokens.output,
+    });
+}
+
+const LoopState = struct {
+    loop_fails: usize = 0,
+    passes: usize = 0,
+    dry_streak: usize = 0,
+    pass_total: usize = 0,
+    plan_empty: bool = false,
+    iter_tokens: mission_mod.model.Tokens = .{},
+    pass_tokens: mission_mod.model.Tokens = .{},
+};
+
+/// Token counts came after the rest of `loop_state` (8.5.0): absent is zero.
+fn tokensField(obj: json.ObjectMap, key: []const u8) StoreError!mission_mod.model.Tokens {
+    const v = obj.get(key) orelse return .{};
+    if (v != .object) return error.Corrupt;
+    return .{ .input = try uintField(v.object, "input"), .output = try uintField(v.object, "output") };
+}
+
+/// `loop_state` rides with `loops`: a table without its progress is Corrupt,
+/// because reading it as zero would restart every count.
+fn loadLoopState(obj: json.ObjectMap) StoreError!LoopState {
+    if (obj.get("loops") == null) return .{};
+    const v = obj.get("loop_state") orelse return error.Corrupt;
+    if (v != .object) return error.Corrupt;
+    const plan_empty = v.object.get("plan_empty") orelse return error.Corrupt;
+    if (plan_empty != .bool) return error.Corrupt;
+    return .{
+        .loop_fails = try uintField(v.object, "loop_fails"),
+        .passes = try uintField(v.object, "passes"),
+        .dry_streak = try uintField(v.object, "dry_streak"),
+        .pass_total = try uintField(v.object, "pass_total"),
+        .plan_empty = plan_empty.bool,
+        .iter_tokens = try tokensField(v.object, "iter_tokens"),
+        .pass_tokens = try tokensField(v.object, "pass_tokens"),
+    };
+}
+
+fn count32(obj: json.ObjectMap, key: []const u8) StoreError!u32 {
+    return std.math.cast(u32, try uintField(obj, key)) orelse error.Corrupt;
+}
+
+/// The loop table, borrowing from the parsed file. Typed and in range here;
+/// that it is the request's own table is `sameLoops`'s job.
+fn parseLoops(arena: std.mem.Allocator, val: ?json.Value, step_count: usize) StoreError![]pipeline_mod.Loop {
+    const v = val orelse return &.{};
+    if (v != .array or v.array.items.len == 0) return error.Corrupt;
+    const loops = arena.alloc(pipeline_mod.Loop, v.array.items.len) catch return error.OutOfMemory;
+    for (v.array.items, loops, 0..) |item, *out, i| {
+        if (item != .object) return error.Corrupt;
+        const o = item.object;
+        const start = try uintField(o, "start");
+        const end = try uintField(o, "end");
+        if (start >= end or end > step_count) return error.Corrupt;
+        const parent: ?usize = if (o.get("parent") == null) null else try uintField(o, "parent");
+        // A loop is listed after the loop that holds it.
+        if (parent) |p| if (p >= i) return error.Corrupt;
+        const until: ?pipeline_mod.Dry = if (o.get("until")) |u| blk: {
+            if (u != .object) return error.Corrupt;
+            break :blk .{
+                .ledger = strField(u.object, "ledger") orelse return error.Corrupt,
+                .key = strField(u.object, "key") orelse return error.Corrupt,
+                .rounds = try count32(u.object, "rounds"),
+            };
+        } else null;
+        out.* = .{
+            .id = strField(o, "id") orelse return error.Corrupt,
+            .over = std.meta.stringToEnum(pipeline_mod.Over, strField(o, "over") orelse return error.Corrupt) orelse return error.Corrupt,
+            .start = start,
+            .end = end,
+            .parent = parent,
+            .until = until,
+            .max_iterations = try count32(o, "max_iterations"),
+            .on_cap = std.meta.stringToEnum(pipeline_mod.OnCap, strField(o, "on_cap") orelse return error.Corrupt) orelse return error.Corrupt,
+        };
+    }
+    return loops;
+}
+
+fn ownLoops(gpa: std.mem.Allocator, src: []const pipeline_mod.Loop) error{OutOfMemory}![]pipeline_mod.Loop {
+    const loops = try gpa.alloc(pipeline_mod.Loop, src.len);
+    var built: usize = 0;
+    errdefer {
+        for (loops[0..built]) |l| freeLoop(gpa, l);
+        gpa.free(loops);
+    }
+    for (src, loops) |l, *out| {
+        const id = try gpa.dupe(u8, l.id);
+        errdefer gpa.free(id);
+        out.* = l;
+        out.id = id;
+        if (l.until) |d| {
+            const ledger = try gpa.dupe(u8, d.ledger);
+            errdefer gpa.free(ledger);
+            out.until = .{ .ledger = ledger, .key = try gpa.dupe(u8, d.key), .rounds = d.rounds };
+        }
+        built += 1;
+    }
+    return loops;
+}
+
+fn freeLoop(gpa: std.mem.Allocator, l: pipeline_mod.Loop) void {
+    gpa.free(l.id);
+    if (l.until) |d| {
+        gpa.free(d.ledger);
+        gpa.free(d.key);
+    }
+}
+
+/// An artifact gate's pin: a path and exactly one known predicate.
+fn parseArtifact(v: json.Value) StoreError!pipeline_mod.Artifact {
+    if (v != .object) return error.Corrupt;
+    const path = strField(v.object, "path") orelse return error.Corrupt;
+    const pred = v.object.get("pred") orelse return error.Corrupt;
+    switch (pred) {
+        .string => |name| if (std.mem.eql(u8, name, "exists")) return .{ .path = path, .pred = .exists },
+        .object => |o| if (o.count() == 1) {
+            if (o.get("min_lines") != null) return .{ .path = path, .pred = .{ .min_lines = try count32(o, "min_lines") } };
+            if (o.get("min_rows") != null) return .{ .path = path, .pred = .{ .min_rows = try count32(o, "min_rows") } };
+        },
+        else => {},
+    }
+    return error.Corrupt;
 }
 
 const StateCursor = struct { state: mission_mod.State, step_index: usize };
@@ -254,12 +410,12 @@ fn optUintField(obj: json.ObjectMap, key: []const u8) StoreError!usize {
 /// default four. A present list must be non-empty, with valid ids and every
 /// field typed; anything else is Corrupt (fail closed — a resume compares
 /// this against the request).
-fn loadPipeline(gpa: std.mem.Allocator, val: ?json.Value) StoreError![]pipeline_mod.Step {
+fn loadPipeline(gpa: std.mem.Allocator, val: ?json.Value, loops: []const pipeline_mod.Loop) StoreError![]pipeline_mod.Step {
     const pinned = val orelse return ownSteps(gpa, &pipeline_mod.default_pipeline);
     if (pinned != .array or pinned.array.items.len == 0) return error.Corrupt;
     const borrowed = gpa.alloc(pipeline_mod.Step, pinned.array.items.len) catch return error.OutOfMemory;
     defer gpa.free(borrowed);
-    for (pinned.array.items, borrowed) |item, *out| {
+    for (pinned.array.items, borrowed, 0..) |item, *out, i| {
         if (item != .object) return error.Corrupt;
         const id = strField(item.object, "id") orelse return error.Corrupt;
         if (!pipeline_mod.validId(id)) return error.Corrupt;
@@ -269,13 +425,23 @@ fn loadPipeline(gpa: std.mem.Allocator, val: ?json.Value) StoreError![]pipeline_
         if (sha != .null and (sha != .string or sha.string.len == 0)) return error.Corrupt;
         const command_sha = item.object.get("command_sha256") orelse .null;
         if (command_sha != .null and (command_sha != .string or command_sha.string.len == 0)) return error.Corrupt;
+        const artifact: ?pipeline_mod.Artifact = if (item.object.get("artifact")) |a| try parseArtifact(a) else null;
         out.* = .{
             .id = id,
-            .kind = if (command_sha == .string) .check else pipeline_mod.kindOf(id),
+            // `reviewer` is a kind by position, so the loop table decides it.
+            .kind = if (command_sha == .string)
+                .check
+            else if (artifact != null)
+                .artifact
+            else if (std.mem.eql(u8, id, "reviewer") and pipeline_mod.taskLoopOf(loops, i) != null)
+                .reviewer
+            else
+                pipeline_mod.kindOf(id),
             .system = null,
             .definition_sha256 = if (sha == .string) sha.string else null,
             .tools = tools.bool,
             .command_sha256 = if (command_sha == .string) command_sha.string else null,
+            .artifact = artifact,
         };
     }
     return ownSteps(gpa, borrowed);
@@ -302,6 +468,11 @@ fn ownSteps(gpa: std.mem.Allocator, src: []const pipeline_mod.Step) StoreError![
             gpa.dupe(u8, h) catch return error.OutOfMemory
         else
             null;
+        errdefer if (command_sha) |h| gpa.free(h);
+        const artifact: ?pipeline_mod.Artifact = if (step.artifact) |a|
+            .{ .path = gpa.dupe(u8, a.path) catch return error.OutOfMemory, .pred = a.pred }
+        else
+            null;
         out.* = .{
             .id = id,
             .kind = step.kind,
@@ -309,6 +480,7 @@ fn ownSteps(gpa: std.mem.Allocator, src: []const pipeline_mod.Step) StoreError![
             .definition_sha256 = sha,
             .tools = step.tools,
             .command_sha256 = command_sha,
+            .artifact = artifact,
         };
         built += 1;
     }
@@ -319,6 +491,7 @@ fn freeStep(gpa: std.mem.Allocator, st: pipeline_mod.Step) void {
     gpa.free(st.id);
     if (st.definition_sha256) |h| gpa.free(h);
     if (st.command_sha256) |h| gpa.free(h);
+    if (st.artifact) |a| gpa.free(a.path);
 }
 
 fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod.Mission {
@@ -344,10 +517,18 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
             _ = try uintField(item.object, "count");
         }
     }
-    const steps = try loadPipeline(gpa, obj.get("pipeline"));
+    const step_count = if (obj.get("pipeline")) |pv| (if (pv == .array) pv.array.items.len else 0) else 0;
+    const table = try parseLoops(arena, obj.get("loops"), step_count);
+    const loop_state = try loadLoopState(obj);
+    const steps = try loadPipeline(gpa, obj.get("pipeline"), table);
     errdefer {
         for (steps) |st| freeStep(gpa, st);
         gpa.free(steps);
+    }
+    const loops = try ownLoops(gpa, table);
+    errdefer {
+        for (loops) |l| freeLoop(gpa, l);
+        gpa.free(loops);
     }
     const stop = std.meta.stringToEnum(mission_mod.StopReason, strField(obj, "stop") orelse
         return error.Corrupt) orelse return error.Corrupt;
@@ -358,6 +539,7 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         if (strField(tv.object, "desc") == null) return error.Corrupt;
         const done = tv.object.get("done") orelse return error.Corrupt;
         if (done != .bool) return error.Corrupt;
+        if (tv.object.get("capped")) |cv| if (cv != .bool) return error.Corrupt;
     }
 
     const mission_id = gpa.dupe(u8, strField(obj, "mission_id") orelse return error.Corrupt) catch
@@ -387,6 +569,7 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         tasks[i] = .{
             .desc = gpa.dupe(u8, strField(tv.object, "desc").?) catch return error.OutOfMemory,
             .done = tv.object.get("done").?.bool,
+            .capped = if (tv.object.get("capped")) |cv| cv.bool else false,
         };
         built += 1;
     }
@@ -412,6 +595,14 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         .mission_id = mission_id,
         .state = state,
         .pipeline = steps,
+        .loops = loops,
+        .loop_fails = loop_state.loop_fails,
+        .passes = loop_state.passes,
+        .dry_streak = loop_state.dry_streak,
+        .pass_total = loop_state.pass_total,
+        .plan_empty = loop_state.plan_empty,
+        .iter_tokens = loop_state.iter_tokens,
+        .pass_tokens = loop_state.pass_tokens,
         .step_index = step_index,
         .step_runs = .{ .items = run_items },
         .mission_versions = try optUintField(obj, "mission_versions"),
@@ -856,4 +1047,158 @@ test "a malformed command_sha256 pin is Corrupt" {
         try store.writeArtifact(testing.allocator, state_file, text);
         try testing.expectError(error.Corrupt, store.load(testing.allocator));
     }
+}
+
+test "a capped task round-trips; files without one never mention capped; a non-bool capped is Corrupt" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+
+    var m = sampleMission();
+    var tasks = [_]mission_mod.Task{
+        .{ .desc = "q one", .done = true },
+        .{ .desc = "q two", .capped = true },
+    };
+    m.tasks = &tasks;
+    try store.save(testing.allocator, &m);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expect(got.tasks[1].capped);
+    try testing.expect(!got.tasks[1].done);
+    try testing.expect(!got.tasks[0].capped);
+
+    var plain = sampleMission();
+    try store.save(testing.allocator, &plain);
+    const plain_text = try store.readArtifact(testing.allocator, state_file);
+    defer testing.allocator.free(plain_text);
+    try testing.expect(std.mem.indexOf(u8, plain_text, "capped") == null);
+
+    const bad = try std.mem.replaceOwned(u8, testing.allocator, plain_text, "\"done\":true", "\"done\":true,\"capped\":1");
+    defer testing.allocator.free(bad);
+    try testing.expect(!std.mem.eql(u8, bad, plain_text));
+    try store.writeArtifact(testing.allocator, state_file, bad);
+    try testing.expectError(error.Corrupt, store.load(testing.allocator));
+}
+
+// -- loops (docs/specs/mission.md "Loop steps", L4) ------------------------------
+
+const loop_pipeline = [_]pipeline_mod.Step{
+    .{ .id = "planner", .kind = .planner, .system = null, .definition_sha256 = null, .tools = false },
+    .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+    .{ .id = "lines", .kind = .artifact, .system = null, .definition_sha256 = null, .tools = false, .artifact = .{ .path = "notes/q{task}.md", .pred = .{ .min_lines = 2 } } },
+    .{ .id = "rows", .kind = .artifact, .system = null, .definition_sha256 = null, .tools = false, .artifact = .{ .path = "r.jsonl", .pred = .{ .min_rows = 3 } } },
+    .{ .id = "file", .kind = .artifact, .system = null, .definition_sha256 = null, .tools = false, .artifact = .{ .path = "x", .pred = .exists } },
+    .{ .id = "reviewer", .kind = .reviewer, .system = null, .definition_sha256 = null, .tools = false },
+    // Outside a task loop the same id is an ordinary custom step.
+    .{ .id = "reviewer", .kind = .custom, .system = null, .definition_sha256 = "ab", .tools = false },
+    .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
+};
+const loop_table = [_]pipeline_mod.Loop{
+    .{ .id = "rounds", .over = .pass, .start = 0, .end = 7, .parent = null, .until = .{ .ledger = "memory/claims.jsonl", .key = "id", .rounds = 2 }, .max_iterations = 6, .on_cap = .proceed },
+    .{ .id = "answer", .over = .task, .start = 1, .end = 6, .parent = 0, .until = null, .max_iterations = 3, .on_cap = .replan },
+};
+
+fn loopMission() mission_mod.Mission {
+    var m = sampleMission();
+    m.pipeline = &loop_pipeline;
+    m.loops = &loop_table;
+    m.loop_fails = 2;
+    m.passes = 3;
+    m.dry_streak = 1;
+    m.pass_total = 4;
+    m.plan_empty = true;
+    m.iter_tokens = .{ .input = 70, .output = 7 };
+    m.pass_tokens = .{ .input = 900, .output = 90 };
+    return m;
+}
+
+test "loops, their progress, artifact pins and position-dependent kinds round-trip; a mission without loops writes the bytes it always wrote" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+    const m = loopMission();
+    try store.save(testing.allocator, &m);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expect(pipeline_mod.sameLoops(&loop_table, got.loops));
+    try testing.expect(pipeline_mod.samePipeline(&loop_pipeline, got.pipeline));
+    for (loop_pipeline, got.pipeline) |want, have| try testing.expectEqual(want.kind, have.kind);
+    try testing.expectEqual(@as(usize, 2), got.loop_fails);
+    try testing.expectEqual(@as(usize, 3), got.passes);
+    try testing.expectEqual(@as(usize, 1), got.dry_streak);
+    try testing.expectEqual(@as(usize, 4), got.pass_total);
+    try testing.expect(got.plan_empty);
+    try testing.expectEqual(mission_mod.model.Tokens{ .input = 70, .output = 7 }, got.iter_tokens);
+    try testing.expectEqual(mission_mod.model.Tokens{ .input = 900, .output = 90 }, got.pass_tokens);
+
+    const plain = sampleMission();
+    const bytes = try serialize(testing.allocator, &plain);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("{\"mission_id\":\"m-rt\",\"state\":\"running\",\"stop\":\"none\",\"detail\":\"in flight\"," ++
+        "\"objective\":\"ship the \\\"gizmo\\\"\",\"acceptance\":\"gizmo ships\",\"feedback\":\"tighten the specs\\nline two\"," ++
+        "\"tasks\":[{\"desc\":\"build it\",\"done\":true},{\"desc\":\"test it\",\"done\":false}],\"task_index\":1,\"fail_count\":2," ++
+        "\"exec_fail_count\":1,\"gate_denials\":1,\"role_turns_used\":5,\"step_index\":2,\"pipeline\":[" ++
+        "{\"id\":\"architect\",\"definition_sha256\":\"" ++ "ab12" ** 16 ++ "\",\"tools\":true}," ++
+        "{\"id\":\"executor\",\"definition_sha256\":null,\"tools\":true},{\"id\":\"verifier\",\"definition_sha256\":null,\"tools\":false}]," ++
+        "\"step_runs\":[{\"id\":\"product-owner\",\"count\":2},{\"id\":\"architect\",\"count\":1}],\"mission_versions\":3,\"plan_versions\":1}", bytes);
+}
+
+test "malformed loop state is Corrupt, never a silent restart of the count" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+    const m = loopMission();
+    const good = try serialize(testing.allocator, &m);
+    defer testing.allocator.free(good);
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"over\":\"pass\"", .to = "\"over\":\"sweep\"" },
+        .{ .from = "\"on_cap\":\"proceed\"", .to = "\"on_cap\":true" },
+        .{ .from = "\"max_iterations\":6", .to = "\"max_iterations\":-1" },
+        .{ .from = "\"start\":1,", .to = "" },
+        .{ .from = "\"end\":7", .to = "\"end\":70" },
+        .{ .from = "\"parent\":0", .to = "\"parent\":5" },
+        .{ .from = "\"rounds\":2", .to = "\"rounds\":\"2\"" },
+        .{ .from = "\"dry_streak\":1", .to = "\"dry_streak\":\"1\"" },
+        .{ .from = "\"pass_total\":4", .to = "\"pass_totals\":4" },
+        .{ .from = "\"plan_empty\":true", .to = "\"plan_empty\":1" },
+        .{ .from = "\"iter_tokens\":{\"input\":70", .to = "\"iter_tokens\":{\"input\":-1" },
+        .{ .from = "\"pass_tokens\":{\"input\":900,\"output\":90}", .to = "\"pass_tokens\":4" },
+        .{ .from = "\"min_lines\":2", .to = "\"min_words\":2" },
+        .{ .from = "\"pred\":\"exists\"", .to = "\"pred\":\"maybe\"" },
+        .{ .from = ",\"loop_state\":", .to = ",\"loop_stats\":" },
+    };
+    for (cases) |case| {
+        if (std.mem.count(u8, good, case.from) != 1) {
+            std.debug.print("not once in the file: {s}\n{s}\n", .{ case.from, good });
+            return error.TestUnexpectedResult;
+        }
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, good, case.from, case.to);
+        defer testing.allocator.free(bad);
+        try store.writeArtifact(testing.allocator, "mission.json", bad);
+        if (store.load(testing.allocator)) |loaded| {
+            var l = loaded;
+            l.deinit(testing.allocator);
+            std.debug.print("loaded with {s}\n", .{case.to});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Corrupt, err);
+    }
+}
+
+test "loop state saved before the token counts existed loads with zero tokens" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+    const m = loopMission();
+    const text = try serialize(testing.allocator, &m);
+    defer testing.allocator.free(text);
+    const counts = ",\"iter_tokens\":{\"input\":70,\"output\":7},\"pass_tokens\":{\"input\":900,\"output\":90}";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, counts));
+    const old = try std.mem.replaceOwned(u8, testing.allocator, text, counts, "");
+    defer testing.allocator.free(old);
+    try store.writeArtifact(testing.allocator, state_file, old);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), got.passes);
+    try testing.expectEqual(mission_mod.model.Tokens{}, got.iter_tokens);
+    try testing.expectEqual(mission_mod.model.Tokens{}, got.pass_tokens);
 }

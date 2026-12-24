@@ -19,6 +19,7 @@ Integer knobs go through `mission_boot.envInt`. A missing variable uses the defa
 | `ZYGOS_APPROVAL_TIMEOUT_MS` | manual approval deny | server | env, else 300_000 | n/a | Unanswered ask denies. |
 | `ZYGOS_ROLE_MAX_STEPS` | executor steps | server | env, else 60 | n/a | Turn stops `max_steps`. |
 | `ZYGOS_MAX_ROLE_TURNS` | mission role cap | server | env, else 48 | n/a | Loop bound. |
+| `ZYGOS_LOOP_ID`, `ZYGOS_LOOP_ITERATION`, `ZYGOS_TASK_INDEX` | a `.command` gate inside a task loop | that check command only | set by the mission driver on the check request (1-based numbers) | n/a | Not secrets, and not read from the operator's environment. A loop never raises `ZYGOS_MAX_ROLE_TURNS`. |
 | `ZYGOS_SEARCH_ENGINE` | web_search | server | env `brave` or `searxng` | n/a | Unset or unknown → search unconfigured. |
 | `ZYGOS_SEARCH_ENDPOINT` | web_search | server | env; brave defaults to `https://api.search.brave.com`; searxng required | n/a | Operator-chosen host. |
 | `ZYGOS_SEARCH_KEY_ENV` | brave key variable name | server | env, else `BRAVE_API_KEY` | n/a | Names the secret. Not the secret. |

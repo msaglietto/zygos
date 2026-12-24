@@ -125,7 +125,7 @@ pub const ThreadStrategy = struct {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, base.content);
         const max = budget.max_tokens;
-        const is_executor = pipeline.kindOf(step.role) == .executor;
+        const is_executor = context.kindOf(step) == .executor;
 
         // Priority under budget pressure: pinned decisions, then the task
         // thread, then the codebase digest — the base spine always survives.

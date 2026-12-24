@@ -50,7 +50,7 @@ pub fn assembleContent(
     const m = step.mission;
     const tail = try operatorBriefTail(arena, step);
 
-    switch (pipeline.kindOf(step.role)) {
+    switch (context.kindOf(step)) {
         .product_owner => return finish(arena, step, budget, m.objective, &.{}, tail),
         .planner => {
             // The substrate is the context: the planner reads the persisted
@@ -81,7 +81,7 @@ pub fn assembleContent(
                 else
                     "\nPlan:\n") catch return error.OutOfMemory;
                 for (m.tasks, 0..) |t, i| {
-                    const mark = if (t.done) "done" else if (i == m.task_index) "current" else "pending";
+                    const mark = if (t.done) "done" else if (t.capped) "capped" else if (i == m.task_index) "current" else "pending";
                     w.print("{d}. [{s}] {s}\n", .{ i + 1, mark, try pipeline.taskLabel(arena, t.desc) }) catch
                         return error.OutOfMemory;
                     if (t.done and t.result.len > 0)
@@ -119,8 +119,28 @@ pub fn assembleContent(
                 try std.fmt.allocPrint(arena, "Every task above has been executed. Verify the objective is met.\n{s}", .{tail}),
             );
         },
-        // `check` never comes out of `kindOf`: a command step runs no turn.
-        .custom, .check => return finish(arena, step, budget, m.objective, &.{}, tail),
+        // A reviewer judges one task from its gates' output and the files the
+        // task wrote, never from the executor's reply.
+        .reviewer => {
+            std.debug.assert(m.task_index < m.tasks.len);
+            var content: std.Io.Writer.Allocating = .init(arena);
+            const w = &content.writer;
+            w.print("Objective:\n{s}\n\nTask under review:\n{s}\n", .{
+                m.objective,
+                try currentTaskText(arena, m.tasks[m.task_index].desc),
+            }) catch return error.OutOfMemory;
+            if (step.files.len > 0) {
+                w.writeAll("\nFiles this task must have written (read them with read_file):\n") catch return error.OutOfMemory;
+                for (step.files) |f| w.print("- {s}\n", .{f}) catch return error.OutOfMemory;
+            }
+            return finish(arena, step, budget, content.written(), &.{}, try std.fmt.allocPrint(
+                arena,
+                "\nReview the work for this task only, from the gate output above and the files listed.\n{s}",
+                .{tail},
+            ));
+        },
+        // `check` and `artifact` run no turn.
+        .custom, .check, .artifact => return finish(arena, step, budget, m.objective, &.{}, tail),
     }
 }
 

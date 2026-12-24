@@ -144,9 +144,18 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
     // .steps: strict parse, validation and definition pinning all happen
     // here, so a bad pipeline exits 2 before any worker or turn starts. A
     // file with no .steps leaves the field off the start request.
+    var loops: []const zygos.mission.pipeline.Loop = &.{};
     const steps: ?[]const zygos.mission.pipeline.Step = switch (steps_mod.resolve(gpa, gpa, zon_path, zon_text) catch return oom()) {
         .absent => null,
-        .ok => |s| s,
+        .ok => |p| blk: {
+            // A reviewer on the executor's own model reviews its own work.
+            if (steps_mod.reviewerSharesModel(gpa, p, &route_cfg) catch return oom()) |reason| {
+                eprint("mission: invalid .steps in {s}: {s}\n", .{ zon_path, reason });
+                return 2;
+            }
+            loops = p.loops;
+            break :blk p.steps;
+        },
         .refused => |reason| {
             eprint("mission: invalid .steps in {s}: {s}\n", .{ zon_path, reason });
             return 2;
@@ -521,6 +530,7 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
                 .role_max_steps = tm.role_max_steps,
                 .max_role_turns = tm.max_role_turns,
                 .steps = steps,
+                .loops = loops,
                 .policy = start_policy,
             }) catch return oom();
             const qres = caller.call("zygos::missions::start", qreq) catch {
@@ -557,6 +567,7 @@ pub fn run(gpa: std.mem.Allocator, args: *std.process.Args.Iterator) u8 {
         .role_max_steps = tm.role_max_steps,
         .max_role_turns = tm.max_role_turns,
         .steps = steps,
+        .loops = loops,
         .policy = start_policy,
     }) catch return oom();
 
