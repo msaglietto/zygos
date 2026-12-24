@@ -60,7 +60,48 @@ fn stateLabel(arena: std.mem.Allocator, obj: json.ObjectMap, state: []const u8) 
         if (items[idx] != .object) return state;
         break :blk strOf(items[idx].object.get("id")) orelse return state;
     } else zygos.mission.pipeline.default_pipeline[idx].id;
-    return std.fmt.allocPrint(arena, "{s} · {s} ({d}/{d})", .{ state, id, idx + 1, total }) catch null;
+    const loops = if (std.mem.eql(u8, state, "running")) loopsLabel(arena, obj, idx) orelse "" else "";
+    return std.fmt.allocPrint(arena, "{s} · {s} ({d}/{d}){s}", .{ state, id, idx + 1, total, loops }) catch null;
+}
+
+/// " · rounds pass 3/6, dry 1/2 · answer task 3, iteration 2/3": the loops
+/// holding step `idx`, outermost first, from the saved table and progress.
+/// Entries that cannot be read are left out.
+fn loopsLabel(arena: std.mem.Allocator, obj: json.ObjectMap, idx: usize) ?[]const u8 {
+    const loops = obj.get("loops") orelse return null;
+    const progress = obj.get("loop_state") orelse return null;
+    if (loops != .array or progress != .object) return null;
+    var out: std.ArrayList(u8) = .empty;
+    for (loops.array.items) |item| {
+        if (item != .object) continue;
+        const l = item.object;
+        const id = strOf(l.get("id")) orelse continue;
+        const start = countOf(l.get("start")) orelse continue;
+        const end = countOf(l.get("end")) orelse continue;
+        const max = countOf(l.get("max_iterations")) orelse continue;
+        if (idx < start or idx >= end) continue;
+        const over = strOf(l.get("over")) orelse continue;
+        if (std.mem.eql(u8, over, "pass")) {
+            const passes = countOf(progress.object.get("passes")) orelse continue;
+            out.print(arena, " · {s} pass {d}/{d}", .{ id, passes + 1, max }) catch return null;
+            const until = l.get("until") orelse continue;
+            if (until != .object) continue;
+            const rounds = countOf(until.object.get("rounds")) orelse continue;
+            const dry = countOf(progress.object.get("dry_streak")) orelse continue;
+            out.print(arena, ", dry {d}/{d}", .{ dry, rounds }) catch return null;
+        } else {
+            const fails = countOf(progress.object.get("loop_fails")) orelse continue;
+            const task = countOf(obj.get("task_index")) orelse continue;
+            out.print(arena, " · {s} task {d}, iteration {d}/{d}", .{ id, task + 1, fails + 1, max }) catch return null;
+        }
+    }
+    return out.items;
+}
+
+/// Counts from a file: a value past u32 is damage, and `+ 1` stays safe.
+fn countOf(v: ?json.Value) ?u32 {
+    const val = v orelse return null;
+    return if (val == .integer) std.math.cast(u32, val.integer) else null;
 }
 
 /// The AG-UI thread id for a trace whose events live in `dir_path`:
@@ -224,4 +265,33 @@ test "parseAttachCommand: empty is ignored, junk and bare steer/approve are erro
     // read as unknown commands, not as missing-argument errors.
     try testing.expectEqualStrings("unknown command", parseAttachCommand("steer   ").err);
     try testing.expectEqualStrings("unknown command", parseAttachCommand("approve ").err);
+}
+
+test "dashboardLine: a running mission in loops shows the pass, the dry count and the task's iteration" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head =
+        \\"mission_id":"m","stop":"none","role_turns_used":4,"task_index":2,"tasks":[{"desc":"a","done":true},{"desc":"b","done":true},{"desc":"c","done":false}],
+        \\ "pipeline":[{"id":"planner"},{"id":"executor"},{"id":"answer-check"},{"id":"critic"},{"id":"executor"}],
+        \\ "loops":[{"id":"rounds","over":"pass","start":0,"end":4,"until":{"ledger":"l","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"},
+        \\  {"id":"answer","over":"task","start":1,"end":3,"parent":0,"max_iterations":3,"on_cap":"proceed"}],
+        \\ "loop_state":{"loop_fails":1,"passes":2,"dry_streak":1,"pass_total":2,"plan_empty":false}
+    ;
+    const Case = struct { state: []const u8, step: usize, want: []const u8 };
+    for ([_]Case{
+        .{ .state = "running", .step = 1, .want = "m  running · executor (2/5) · rounds pass 3/6, dry 1/2 · answer task 3, iteration 2/3 (none)  tasks 2/3  role_turns 4  /r\n" },
+        .{ .state = "running", .step = 3, .want = "m  running · critic (4/5) · rounds pass 3/6, dry 1/2 (none)  tasks 2/3  role_turns 4  /r\n" },
+        // Past the loops, and in a state that is not running, no loop is current.
+        .{ .state = "running", .step = 4, .want = "m  running · executor (5/5) (none)  tasks 2/3  role_turns 4  /r\n" },
+        .{ .state = "failed", .step = 1, .want = "m  failed · executor (2/5) (none)  tasks 2/3  role_turns 4  /r\n" },
+    }) |c| {
+        const text = try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\",\"step_index\":{d},{s}}}", .{ c.state, c.step, head });
+        try testing.expectEqualStrings(c.want, dashboardLine(arena, "/r/mission.json", text).?);
+    }
+    // A damaged table shows the cursor alone.
+    const odd = dashboardLine(arena, "/r/mission.json",
+        \\{"mission_id":"m","state":"running","stop":"none","step_index":0,"pipeline":[{"id":"planner"}],"loops":[4,{"id":"x"}],"loop_state":7}
+    ).?;
+    try testing.expectEqualStrings("m  running · planner (1/1) (none)  tasks 0/0  role_turns 0  /r\n", odd);
 }

@@ -53,11 +53,23 @@ pub fn replyStatus(arena: std.mem.Allocator, snap: registry.Snapshot) error{OutO
     );
 }
 
-/// The mission-start `pipeline` trace event for a pinned pipeline.
-pub fn pipelineEvent(arena: std.mem.Allocator, steps: []const pipeline.Step) error{OutOfMemory}!TraceEvent {
+/// The mission-start `pipeline` trace event for a pinned pipeline and its
+/// loop table.
+pub fn pipelineEvent(arena: std.mem.Allocator, steps: []const pipeline.Step, loops: []const pipeline.Loop) error{OutOfMemory}!TraceEvent {
     const out = try arena.alloc(TraceEvent.PipelineStep, steps.len);
     for (steps, out) |st, *o| o.* = .{ .id = st.id, .definition_sha256 = st.definition_sha256, .tools = st.tools };
-    return .{ .pipeline = .{ .steps = out } };
+    const table = try arena.alloc(TraceEvent.PipelineLoop, loops.len);
+    for (loops, table) |l, *t| t.* = .{
+        .id = l.id,
+        .over = @tagName(l.over),
+        .start = @intCast(l.start),
+        .end = @intCast(l.end),
+        .parent = if (l.parent) |p| @intCast(p) else null,
+        .until = if (l.until) |d| .{ .ledger = d.ledger, .key = d.key, .rounds = d.rounds } else null,
+        .max_iterations = l.max_iterations,
+        .on_cap = @tagName(l.on_cap),
+    };
+    return .{ .pipeline = .{ .steps = out, .loops = table } };
 }
 
 /// The `policy` trace event for the start request's policy record, written
@@ -203,7 +215,7 @@ test "pipelineEvent lists id, hash and tools for every step" {
         .{ .id = "architect", .kind = .custom, .system = "x", .definition_sha256 = "ab", .tools = true },
         .{ .id = "executor", .kind = .executor, .system = null, .definition_sha256 = null, .tools = true },
     };
-    const ev = try pipelineEvent(arena, &steps);
+    const ev = try pipelineEvent(arena, &steps, &.{});
     try testing.expectEqual(@as(usize, 2), ev.pipeline.steps.len);
     try testing.expectEqualStrings("architect", ev.pipeline.steps[0].id);
     try testing.expectEqualStrings("ab", ev.pipeline.steps[0].definition_sha256.?);

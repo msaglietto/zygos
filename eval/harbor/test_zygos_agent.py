@@ -360,6 +360,71 @@ class TrimContract(unittest.IsolatedAsyncioTestCase):
                 {"id": "executor", "definition": None, "definition_sha256": None, "tools": True},
                 {"id": "verifier", "definition": None, "definition_sha256": None, "tools": False},
             ])
+            self.assertNotIn("loops", run)
+
+    async def test_mission_mode_uploads_definitions_from_loop_bodies_and_records_the_loop_table(self):
+        class MissionEnvironment(Environment):
+            def __init__(self):
+                super().__init__()
+                self.uploads = {}
+                self.order = []
+
+            async def upload_file(self, **kwargs):
+                self.uploads[kwargs["target_path"]] = Path(kwargs["source_path"]).read_bytes()
+                self.order.append(("upload", kwargs["target_path"]))
+
+            async def exec(self, **kwargs):
+                self.calls.append(kwargs)
+                self.order.append(("exec", kwargs["command"]))
+                if "mission start" not in kwargs["command"]:
+                    return SimpleNamespace(return_code=0)
+                return SimpleNamespace(
+                    return_code=0,
+                    stdout='{"state":"done","step":null,"step_index":3,"stop":"completed","role_turns":3,"tasks_done":1}\n',
+                    stderr="",
+                )
+
+        zon = (
+            '.{ .default = .{ .{ .provider_function = "zygos::providers::deepseek-flash", .model = "deepseek/deepseek-v4.1-flash" } },\n'
+            '   .steps = .{ .{ .loop = .{ .id = "answer", .over = .task, .max_iterations = 2, .on_cap = .escalate, .steps = .{\n'
+            '       .{ .id = "executor", .definition = "agents/architect.md" }, .{ .id = "check", .command = "true" } } } } } }\n'
+        )
+        definition = b"You are the architect.\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arm = root / "arm"
+            (arm / "agents").mkdir(parents=True)
+            (arm / "zygos.zon").write_text(zon)
+            (arm / "agents" / "architect.md").write_bytes(definition)
+            logs = root / "logs"
+            logs.mkdir()
+            binary = root / "binary"
+            binary.write_bytes(b"offline-binary")
+            values = {
+                "DEEPSEEK_API_KEY": "deepseek-fixture", "ZYGOS_TASK_ID": "fix-git",
+                "ZYGOS_MODE": "mission", "ZYGOS_CONFIG": str(arm / "zygos.zon"), "ZYGOS_LINUX_BIN": str(binary),
+            }
+            with patch.dict(os.environ, values, clear=True):
+                environment = MissionEnvironment()
+                agent = ZygosAgent(logs_dir=logs, model_name="deepseek/deepseek-v4.1-flash")
+                await agent.setup(environment)
+                await agent.run("Fix the repo.", environment, None)
+            # Next to zygos.zon, same relative path, so `.definition` resolves in the container.
+            self.assertEqual(environment.uploads["/logs/agent/zygos.zon"], zon.encode())
+            self.assertEqual(environment.uploads["/logs/agent/agents/architect.md"], definition)
+            order = environment.order
+            made = order.index(("exec", "mkdir -p /logs/agent/agents"))
+            self.assertLess(made, order.index(("upload", "/logs/agent/agents/architect.md")))
+            import hashlib
+            import json
+            run = json.loads((logs / "mission-run.json").read_text())
+            self.assertEqual(run["pipeline"], [
+                {"id": "executor", "definition": "agents/architect.md",
+                 "definition_sha256": hashlib.sha256(definition).hexdigest(), "tools": True},
+                {"id": "check", "definition": None, "definition_sha256": None, "tools": False},
+            ])
+            self.assertEqual(run["loops"], [
+                {"id": "answer", "over": "task", "start": 0, "end": 2, "max_iterations": 2, "on_cap": "escalate"}])
 
     async def test_mission_mode_without_config_or_terminal_reply(self):
         with tempfile.TemporaryDirectory() as directory:

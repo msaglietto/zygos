@@ -192,6 +192,10 @@ fn renderLine(
                 try appendFmt(gpa, &w, " {s}{s}", .{ try safe(arena, st.id), if (st.tools) "+tools" else "" });
                 if (st.definition_sha256) |h| try appendFmt(gpa, &w, "@{s}", .{try safe(arena, h[0..@min(h.len, 8)])});
             }
+            // Steps count from 1 here, so a span reads as its first and last step.
+            for (p.loops) |l| try appendFmt(gpa, &w, "; loop {s} ({s}, steps {d}-{d}, max {d})", .{
+                try safe(arena, l.id), try safe(arena, l.over), l.start +| 1, l.end, l.max_iterations,
+            });
         },
         .policy => |p| {
             try appendFmt(gpa, &w, "policy ({s}, {d} rules):", .{ try safe(arena, p.source), p.rules.len });
@@ -232,6 +236,25 @@ fn renderLine(
             tr.bytes, if (tr.is_error) " ERROR" else "", try safe(arena, tr.output),
         }),
         .usage => |u| try appendFmt(gpa, &w, "    usage: {d}↑ {d}↓", .{ u.input_tokens, u.output_tokens }),
+        .loop_iteration => |l| {
+            try appendFmt(gpa, &w, "  ⟳ {s} ", .{try safe(arena, l.loop)});
+            if (l.task) |t|
+                try appendFmt(gpa, &w, "task {d} iteration {d}: ", .{ t, l.iteration })
+            else
+                try appendFmt(gpa, &w, "pass {d}: ", .{l.iteration});
+            try appendFmt(gpa, &w, "{s}", .{try safe(arena, l.outcome)});
+            if (l.dry_streak) |streak| {
+                if (l.new_keys) |n|
+                    try appendFmt(gpa, &w, " ({d} new keys, dry streak {d})", .{ n, streak })
+                else
+                    try appendFmt(gpa, &w, " (dry streak {d})", .{streak});
+            }
+        },
+        .loop_end => |l| {
+            try appendFmt(gpa, &w, "  ⟳ {s} ", .{try safe(arena, l.loop)});
+            if (l.task) |t| try appendFmt(gpa, &w, "task {d} ", .{t});
+            try appendFmt(gpa, &w, "ended: {s} after {d}", .{ try safe(arena, l.why), l.iterations });
+        },
         .steer => |s| try appendFmt(gpa, &w, "  ⚑ steer: {s}", .{try safe(arena, s.text)}),
         .turn_end => |te| {
             try appendFmt(gpa, &w, "  turn end: {s} ({d} steps)", .{ try safe(arena, te.stop), te.steps });
@@ -640,4 +663,29 @@ test "clip caps oversized payloads on a UTF-8 boundary and records the full size
     try testing.expect(std.mem.endsWith(u8, clipped, suffix));
     // Nothing of the split code point survives before the marker.
     try testing.expectEqual(@as(usize, max_field_bytes - 1), std.mem.indexOf(u8, clipped, "…").?);
+}
+
+test "render shows loop iterations, loop ends and the loop table, with controls scrubbed" {
+    const out = try render(testing.allocator,
+        \\{"ts":1,"event":"pipeline","steps":[{"id":"planner","definition_sha256":null,"tools":false}],"loops":[{"id":"rounds","over":"pass","start":0,"end":4,"until":{"ledger":"l","key":"id","rounds":2},"max_iterations":6,"on_cap":"proceed"}]}
+        \\{"ts":1,"event":"loop_iteration","loop":"answer","iteration":1,"task":3,"outcome":"gate_failed"}
+        \\{"ts":1,"event":"loop_iteration","loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0}
+        \\{"ts":1,"event":"loop_iteration","loop":"rounds","iteration":3,"outcome":"gate_failed","dry_streak":0}
+        \\{"ts":1,"event":"loop_end","loop":"answer","task":3,"why":"passed","iterations":2}
+        \\{"ts":1,"event":"loop_end","loop":"ro\u001b[31munds","why":"dry","iterations":4}
+    );
+    defer testing.allocator.free(out);
+    for ([_][]const u8{
+        "pipeline (1 steps): planner; loop rounds (pass, steps 1-4, max 6)\n",
+        "  ⟳ answer task 3 iteration 1: gate_failed\n",
+        "  ⟳ rounds pass 2: new (3 new keys, dry streak 0)\n",
+        "  ⟳ rounds pass 3: gate_failed (dry streak 0)\n",
+        "  ⟳ answer task 3 ended: passed after 2\n",
+        "  ⟳ rounds ended: dry after 4\n",
+    }) |want| {
+        if (std.mem.indexOf(u8, out, want) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ want, out });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

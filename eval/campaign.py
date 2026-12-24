@@ -38,6 +38,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 DATASET = "terminal-bench/terminal-bench-2-1"
@@ -80,7 +81,18 @@ def write_json(path: Path, value) -> None:
 # ---------------------------------------------------------------------------
 
 DEFAULT_STEP_IDS = ("product-owner", "planner", "executor", "verifier")
-STEP_KEYS = ("id", "definition", "tools")
+class _Literal(NamedTuple):
+    """A zon enum literal (`.pass`), kept apart from a string."""
+    name: str
+
+
+# What each `.steps` entry key may hold. `list` is a struct: the binary checks
+# an artifact's own fields, and `config_sha256` covers its bytes.
+STEP_KEYS = {"id": str, "definition": str, "tools": bool, "command": str, "timeout_ms": int, "artifact": list}
+LOOP_KEYS = {"id": str, "over": _Literal, "until": list, "max_iterations": int, "on_cap": _Literal, "steps": list}
+LOOP_CHOICES = {"over": ("task", "pass"), "on_cap": ("escalate", "replan", "proceed")}
+DRY_KEYS = {"ledger": str, "key": str, "rounds": int}
+TYPE_NAMES = {str: "string", bool: "bool", int: "integer", list: "struct", _Literal: "enum literal"}
 MAX_DEFINITION_BYTES = 64 * 1024
 
 _ZON_TOKEN = re.compile(
@@ -116,7 +128,8 @@ def _zon_tokens(text: str) -> list[tuple[str, str]] | None:
 
 class _StepsParser:
     """Strict reader for the one value shape `.steps` may take: a tuple of
-    structs whose fields are strings or bools. Anything else refuses."""
+    structs whose fields are strings, bools, integers, enum literals or more
+    structs. Anything else refuses."""
 
     def __init__(self, tokens: list[tuple[str, str]], where: str):
         self.tokens = tokens
@@ -140,8 +153,15 @@ class _StepsParser:
             return body, at + 1
         if kind == "word" and text in ("true", "false"):
             return text == "true", at + 1
+        if kind == "number":
+            try:
+                return int(text.replace("_", ""), 0), at + 1
+            except ValueError:
+                self.fail(f"has a number that is not an integer: {text!r}")
         if self.peek(at, "punct", ".") and self.peek(at + 1, "punct", "{"):
             return self.struct(at)
+        if self.peek(at, "punct", ".") and self.peek(at + 1, "word"):
+            return _Literal(self.tokens[at + 1][1]), at + 2
         self.fail(f"has an unreadable value near {text!r}")
 
     def struct(self, at: int):
@@ -161,9 +181,68 @@ class _StepsParser:
         return items, at + 1
 
 
-def _steps_entries(tokens: list[tuple[str, str]], where: str) -> list[dict] | None:
-    """The raw `.steps` entries (id/definition/tools as written), or None when
-    the root struct has no `.steps` field. Only a top-level field counts."""
+def _typed_fields(parser: _StepsParser, where: str, struct, keys: dict) -> dict:
+    """The named fields of a parsed struct, each of the type `keys` gives."""
+    if not isinstance(struct, list):
+        parser.fail(f"{where} must be a struct")
+    fields: dict = {}
+    for key, field in struct:
+        if key not in keys:
+            parser.fail(f"{where} has unknown key {key!r}")
+        if key in fields:
+            parser.fail(f"{where} repeats key {key!r}")
+        # `type`, not isinstance: a bool is an int to Python, not to zon.
+        if type(field) is not keys[key]:
+            parser.fail(f"{where}: .{key} must be a {TYPE_NAMES[keys[key]]}")
+        fields[key] = field
+    return fields
+
+
+def _flatten(parser: _StepsParser, value, path: str, parent: int | None, steps: list[dict], loops: list[dict]) -> None:
+    """Append `value`'s entries to `steps` in order, loop bodies in place, and
+    each loop to `loops` with its span: the binary's `validate` does the same."""
+    for index, (name, entry) in enumerate(value):
+        where = f"{path}[{index}]"
+        if name is not None or not isinstance(entry, list):
+            parser.fail(f"{where} must be a struct")
+        if any(key == "loop" for key, _ in entry):
+            if len(entry) != 1:
+                parser.fail(f"{where} has a key beside .loop")
+            _flatten_loop(parser, entry[0][1], where, parent, steps, loops)
+            continue
+        fields = _typed_fields(parser, where, entry, STEP_KEYS)
+        if not fields.get("id"):
+            parser.fail(f"{where} has no .id")
+        steps.append(fields | {"where": where})
+
+
+def _flatten_loop(parser: _StepsParser, value, where: str, parent: int | None, steps: list[dict], loops: list[dict]) -> None:
+    fields = _typed_fields(parser, where, value, LOOP_KEYS)
+    for key in ("id", "over", "max_iterations", "on_cap", "steps"):
+        if not fields.get(key):
+            parser.fail(f"{where}: loop has no .{key}")
+    for key, choices in LOOP_CHOICES.items():
+        if fields[key].name not in choices:
+            parser.fail(f"{where}: .{key} is not one of {', '.join(choices)}")
+    loop = {"id": fields["id"], "over": fields["over"].name, "start": len(steps), "end": 0}
+    if parent is not None:
+        loop["parent"] = parent
+    if "until" in fields:
+        dry = _typed_fields(parser, f"{where}: .until", fields["until"], {"dry": list}).get("dry", [])
+        dry = _typed_fields(parser, f"{where}: .until.dry", dry, DRY_KEYS)
+        if set(dry) != set(DRY_KEYS):
+            parser.fail(f"{where}: .until.dry needs {', '.join(DRY_KEYS)}")
+        loop["until"] = {key: dry[key] for key in DRY_KEYS}
+    loop |= {"max_iterations": fields["max_iterations"], "on_cap": fields["on_cap"].name}
+    loops.append(loop)
+    _flatten(parser, fields["steps"], f"{where}.steps", len(loops) - 1, steps, loops)
+    loop["end"] = len(steps)
+
+
+def _steps_entries(tokens: list[tuple[str, str]], where: str) -> tuple[list[dict], list[dict]] | None:
+    """The `.steps` entries as written, flattened, and the loop table over
+    them; None when the root struct has no `.steps` field. Only a top-level
+    field counts."""
     if len(tokens) < 2 or tokens[0][1] != "." or tokens[1][1] != "{":
         return None
     depth, at, found = 0, 0, None
@@ -189,24 +268,10 @@ def _steps_entries(tokens: list[tuple[str, str]], where: str) -> list[dict] | No
         parser.fail("must be a list of step entries")
     if not value:
         parser.fail("is empty")
-    entries = []
-    for index, (name, entry) in enumerate(value):
-        if name is not None or not isinstance(entry, list):
-            parser.fail(f"entry {index} must be a struct")
-        fields: dict = {}
-        for key, field in entry:
-            if key not in STEP_KEYS:
-                parser.fail(f"entry {index} has unknown key {key!r}")
-            if key in fields:
-                parser.fail(f"entry {index} repeats key {key!r}")
-            wanted = bool if key == "tools" else str
-            if not isinstance(field, wanted):
-                parser.fail(f"entry {index}: .{key} must be a {'bool' if key == 'tools' else 'string'}")
-            fields[key] = field
-        if not fields.get("id"):
-            parser.fail(f"entry {index} has no .id")
-        entries.append(fields)
-    return entries
+    steps: list[dict] = []
+    loops: list[dict] = []
+    _flatten(parser, value, "steps", None, steps, loops)
+    return steps, loops
 
 
 def read_policy_presence(zon_path: Path) -> bool:
@@ -240,8 +305,20 @@ def read_policy_presence(zon_path: Path) -> bool:
     return found
 
 
+def read_loops(zon_path: Path) -> list[dict]:
+    """The loop table of the pipeline a zygos.zon pins, as the trace's
+    `pipeline` event carries it; empty without loops."""
+    return read_config(zon_path)[1]
+
+
 def read_pipeline(zon_path: Path) -> list[dict]:
-    """The pipeline a zygos.zon pins: `[{"id","definition","definition_sha256","tools"}]`.
+    """The steps of `read_config`."""
+    return read_config(zon_path)[0]
+
+
+def read_config(zon_path: Path) -> tuple[list[dict], list[dict]]:
+    """The pipeline a zygos.zon pins, `[{"id","definition","definition_sha256","tools"}]`
+    with loop bodies in place, and its loop table.
 
     Absent `.steps` is the default pipeline. A `.steps` block this reader cannot
     parse, or a definition that is unreadable, empty, over 64 KiB, absolute,
@@ -256,28 +333,29 @@ def read_pipeline(zon_path: Path) -> list[dict]:
     if tokens is None:
         if re.search(r"\bsteps\b", text):
             raise CampaignError(f"{where}: cannot tokenize the file, so its .steps cannot be read")
-        return default_pipeline()
-    entries = _steps_entries(tokens, where)
-    if entries is None:
-        return default_pipeline()
+        return default_pipeline(), []
+    read = _steps_entries(tokens, where)
+    if read is None:
+        return default_pipeline(), []
+    entries, loops = read
     base = zon_path.resolve().parent
     steps = []
-    for index, entry in enumerate(entries):
+    for entry in entries:
         relative = entry.get("definition")
         digest = None
         if relative is not None:
             parts = PurePosixPath(relative).parts
             if not relative or relative.startswith("/") or ".." in parts:
-                raise CampaignError(f"{where}: steps[{index}]: definition path {relative!r} must be relative with no '..'")
+                raise CampaignError(f"{where}: {entry['where']}: definition path {relative!r} must be relative with no '..'")
             target = (base / relative).resolve()
             if not target.is_relative_to(base):
-                raise CampaignError(f"{where}: steps[{index}]: definition {relative!r} resolves outside the config directory")
+                raise CampaignError(f"{where}: {entry['where']}: definition {relative!r} resolves outside the config directory")
             try:
                 data = target.read_bytes()
             except OSError as exc:
-                raise CampaignError(f"{where}: steps[{index}]: definition {relative!r} is unreadable: {exc.strerror}") from exc
+                raise CampaignError(f"{where}: {entry['where']}: definition {relative!r} is unreadable: {exc.strerror}") from exc
             if not data.strip() or len(data) > MAX_DEFINITION_BYTES:
-                raise CampaignError(f"{where}: steps[{index}]: definition {relative!r} is empty or over {MAX_DEFINITION_BYTES} bytes")
+                raise CampaignError(f"{where}: {entry['where']}: definition {relative!r} is empty or over {MAX_DEFINITION_BYTES} bytes")
             digest = hashlib.sha256(data).hexdigest()
         steps.append({
             "id": entry["id"],
@@ -285,7 +363,7 @@ def read_pipeline(zon_path: Path) -> list[dict]:
             "definition_sha256": digest,
             "tools": entry.get("tools", entry["id"] == "executor"),
         })
-    return steps
+    return steps, loops
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +395,9 @@ class Arm:
             self.config_sha256 = sha256_file(path)
         # The pipeline the config pins. Definition files are part of the arm:
         # the zon bytes name them, but only their own bytes say what ran.
-        self.pipeline: list[dict] = read_pipeline(self.config_path) if self.config_path else default_pipeline()
+        self.pipeline: list[dict]
+        self.loops: list[dict]
+        self.pipeline, self.loops = read_config(self.config_path) if self.config_path else (default_pipeline(), [])
         # `.policy` in the config: the trace must then carry a `policy` event.
         self.has_policy: bool = read_policy_presence(self.config_path) if self.config_path else False
         # Set by `Experiment.locate_builds`.
@@ -332,6 +412,7 @@ class Arm:
             "config": str(self.config_path) if self.config_path else None,
             "config_sha256": self.config_sha256,
             "pipeline": pipeline_identity(self.pipeline),
+            **({"loops": self.loops} if self.loops else {}),
         }
 
     def definition_hashes(self) -> list[str | None]:
@@ -775,7 +856,8 @@ def inspect_mission(exp: Experiment, jobs_dir: Path, arm: Arm, record: dict, age
     uploaded_pipeline = run.get("pipeline")
     if uploaded_pipeline is not None:
         try:
-            uploaded_matches = pipeline_identity(uploaded_pipeline) == pipeline_identity(arm.pipeline)
+            uploaded_matches = (pipeline_identity(uploaded_pipeline) == pipeline_identity(arm.pipeline)
+                                and run.get("loops", []) == arm.loops)
         except (KeyError, TypeError):
             uploaded_matches = False
         if not uploaded_matches:
@@ -823,6 +905,11 @@ def inspect_mission(exp: Experiment, jobs_dir: Path, arm: Arm, record: dict, age
         record["problems"].append(
             f"pipeline event differs from the arm: trace {json.dumps(pipeline.get('steps'), separators=(',', ':'))}"
             f", expected {json.dumps(pipeline_identity(arm.pipeline), separators=(',', ':'))}"
+        )
+    elif pipeline.get("loops", []) != arm.loops:
+        record["problems"].append(
+            f"pipeline event's loops differ from the arm: trace {json.dumps(pipeline.get('loops', []), separators=(',', ':'))}"
+            f", expected {json.dumps(arm.loops, separators=(',', ':'))}"
         )
     # A binary that predates `.policy` ignores the key and runs the seed, so
     # the event is the only proof the arm's rules were in force.
@@ -1280,6 +1367,15 @@ def render_markdown(exp: Experiment, report: dict) -> str:
                 for s in arm_report["arm"]["pipeline"]
             )
         lines.append(f"| pipeline | `{pipeline_cell(base)}` | `{pipeline_cell(cand)}` |")
+
+        def loops_cell(arm_report: dict) -> str:
+            return "; ".join(
+                f"{l['id']}: {l['over']} over steps {l['start'] + 1}-{l['end']}, max {l['max_iterations']}"
+                + (f", dry {l['until']['rounds']}" if "until" in l else "")
+                for l in arm_report["arm"].get("loops", [])
+            ) or "none"
+        if any("loops" in a["arm"] for a in (base, cand)):
+            lines.append(f"| loops | `{loops_cell(base)}` | `{loops_cell(cand)}` |")
     lines += ["", "## Results", "", f"| Metric | {exp.baseline.name} | {exp.candidate.name} |", "|---|---:|---:|"]
     metrics = [
         ("Task-runs recorded / expected", lambda s: f"{s['recorded_task_runs']} / {s['expected_task_runs']}"),

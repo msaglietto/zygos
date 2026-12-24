@@ -1562,6 +1562,8 @@ pub const CheckRun = struct {
     /// "passed (exit 0)", "failed (exit 1)", or why it never got an exit code.
     verdict: []const u8,
     output: []const u8,
+    /// Null when the command never got one.
+    exit_code: ?i64 = null,
 };
 
 /// Reads the shell tool's reply (`{"exit_code":N,"output":"..."}`, or
@@ -1585,11 +1587,12 @@ pub fn parseCheckReply(arena: std.mem.Allocator, payload: []const u8) error{OutO
     if (code != .integer) return unreadable;
     // The exit code decides on its own; an output of another type is only lost.
     const text: []const u8 = if (parsed.object.get("output")) |o| (if (o == .string) try arena.dupe(u8, o.string) else "") else "";
-    if (code.integer == 0) return .{ .passed = true, .verdict = "passed (exit 0)", .output = text };
+    if (code.integer == 0) return .{ .passed = true, .verdict = "passed (exit 0)", .output = text, .exit_code = 0 };
     return .{
         .passed = false,
         .verdict = try std.fmt.allocPrint(arena, "failed (exit {d})", .{code.integer}),
         .output = text,
+        .exit_code = code.integer,
     };
 }
 

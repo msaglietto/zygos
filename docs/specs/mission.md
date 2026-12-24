@@ -378,10 +378,11 @@ lets its exit code decide.
 
 Status: ratified by Mauricio 2026-12-14 (GOAL.md Amendments, 2026-12-14; issue #59).
 Built so far: L1 (parse and boot refusals), L2 (task loops run, 8.2.0), L3
-(pass loops run, 8.3.0) and L4 (loop progress persists and resumes, 8.4.0).
-The trace events, `loops/<id>.jsonl` and the views are L5.
+(pass loops run, 8.3.0), L4 (loop progress persists and resumes, 8.4.0) and L5
+(trace events, `loops/<id>.jsonl` and the views, 8.5.0). L6 is the e2e.
 Extends V1, V3, V4 and V5. A pipeline without a loop entry behaves, persists
-and travels byte for byte as before.
+and travels byte for byte as before; the one addition it sees is `usage` in
+the turn reply (docs/specs/turn.md), which its trace and files do not show.
 
 ```zig
 .steps = .{
@@ -573,7 +574,8 @@ into a pass loop:
   dry_streak}` with outcome `pass|revise|gate_failed|dry|new`, and
   `loop_end {loop, why: dry|passed|cap, iterations}`. Shown by
   `zygos mission trace`, the TUI band, AG-UI (`zygos.loop_*`) and
-  `mission status`. The campaign arm identity covers the loop config.
+  `zygos mission dashboard`. The campaign arm identity covers the loop config.
+  See "Driver details (L5)".
 
 ### Boot refusals (loops)
 
@@ -723,6 +725,38 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
   pass's last step again, and keys stamped with that same pass still count as
   new. `LOOP.md` and `EXEC.md` may then hold a line or section twice.
 
+### Driver details (L5)
+
+- **When.** `loop_iteration` is emitted when an iteration or pass has its
+  result, `loop_end` right after the last one. Nothing is emitted at the start
+  of an iteration, so a reader knows the last finished iteration, never the
+  current one. The events say nothing a mission without loops would emit.
+- **Task loop.** Its iterations count per task, so its events carry `task`
+  (1-based) and there is one `loop_end` per task: `passed`, or `cap` for every
+  `.on_cap`. A loop left without running a task (an empty plan) emits nothing.
+- **Pass loop.** `loop_iteration` carries `dry_streak`, and `new_keys` unless
+  the ledger check failed; that pass's outcome is `gate_failed`. One `loop_end`
+  when the loop is left: `dry`, or `cap` for every `.on_cap`. A `.replan`
+  re-entry starts again at iteration 1 and ends again.
+- **Table.** The first trace event, `pipeline`, carries `loops` in the shape
+  `mission.json` uses, only when there are some. `steps` is unchanged.
+- **`loops/<id>.jsonl`.** One line per event above, in the same order:
+  `{"iteration","task","step","outcome","gate_exit"?,"verdict"?,"tokens":{"input","output"}}`
+  for a task loop and `{"iteration","outcome","new_keys"?,"dry_streak","tokens"}`
+  for a pass loop. `step` is the body step that decided; `gate_exit` is there
+  when that is a command gate that got an exit code, `verdict` when it is the
+  reviewer (a reply that does not parse is `revise`). A fresh start removes the
+  files. No step reads them, so failing to append a line is a log warning and
+  never changes the mission. A kill before `mission.json` is written may leave
+  a line twice, as in `LOOP.md`.
+- **Tokens.** Summed from the turn reply's `usage` over every role turn of the
+  iteration (executor retries included) or of the pass (its task loops
+  included). `loop_state` keeps the running sums as `iter_tokens` and
+  `pass_tokens`; a file from 8.4.0 has neither and starts at zero.
+- **Dashboard.** While `running`, the line adds each loop at the cursor from
+  `mission.json`: ` · rounds pass 3/6, dry 1/2 · answer task 3, iteration 2/3`.
+  This is the current iteration, because the file holds the counts.
+
 ### Test contract (RED first)
 
 - **L1** pure and CLI: loop entries parse from zon and the start request;
@@ -738,7 +772,9 @@ reviewer's `step.tools` is false; its read-only tool set is granted by kind.
   dry; a malformed row fails closed; `max_iterations` caps.
 - **L4** resume mid-loop at the same iteration and streak; a changed loop
   shape refuses.
-- **L5** trace, TUI, AG-UI, status, campaign identity.
+- **L5** trace events and logs for the 5, 2, 0, 0 run, for each `.on_cap`,
+  and the same logs after a pause at any turn; TUI, AG-UI, dashboard, campaign
+  identity; nothing new without loops.
 - **L6** `test/e2e/loop/run.sh`: the shape above reaches `gating` offline
   against a localhost stub with at least 2 passes and a dry exit.
 

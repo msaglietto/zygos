@@ -12,6 +12,7 @@ const chatlog = @import("chatlog.zig");
 const entries = @import("entries.zig");
 const scrub = @import("scrub.zig");
 const tasks_mod = @import("tasks.zig");
+const loops_mod = @import("loops.zig");
 const appendTail = @import("fmt.zig").appendTail;
 const tailLines = @import("fmt.zig").tailLines;
 const durFmt = @import("fmt.zig").durFmt;
@@ -58,6 +59,7 @@ pub const BandView = struct {
     steer_input: ?[]const u8 = null,
     paused: bool = false,
     current_task: ?tasks_mod.Current,
+    loops: []const loops_mod.Row = &.{},
     tools: []const chatlog.ToolView,
     thinking: []const u8,
     thinking_started_ms: ?i64,
@@ -102,6 +104,11 @@ pub fn build(
         view.tasks,
         theme.elapsed(&e_buf, view.started_ms, now_ms),
     }));
+
+    // One row per loop that is running, with its last finished iteration.
+    for (view.loops) |l| if (l.last) |text| {
+        try bottom.append(arena, try std.fmt.allocPrint(arena, "  {s}{s}{s}", .{ theme.dim, text, theme.reset }));
+    };
 
     // The executor's live task — the one bright long-lived band line.
     if (view.current_task) |cur| {

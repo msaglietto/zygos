@@ -7,6 +7,8 @@ const std = @import("std");
 const json = std.json;
 const jsonx = @import("../jsonx.zig");
 
+const Tokens = @import("model.zig").Tokens;
+
 const strField = jsonx.strField;
 
 pub const ExhaustCause = enum { steps, repeat };
@@ -67,6 +69,12 @@ pub fn buildRequest(arena: std.mem.Allocator, r: Req) error{OutOfMemory}![]const
     return req.written();
 }
 
+pub const Reply = struct {
+    out: RoleOut,
+    /// The turn's provider tokens; zero when the reply does not say.
+    tokens: Tokens = .{},
+};
+
 /// Fail-closed parse of a turn reply: anything but end_turn with an
 /// assistant message in the transcript is a failure (max_steps excepted —
 /// that's the caller's retry signal, not an error).
@@ -74,10 +82,21 @@ pub fn parseReply(
     arena: std.mem.Allocator,
     step_id: []const u8,
     payload: []const u8,
-) error{OutOfMemory}!RoleOut {
+) error{OutOfMemory}!Reply {
     const reply = json.parseFromSliceLeaky(json.Value, arena, payload, .{}) catch
-        return .{ .failed = "malformed turn reply" };
-    if (reply != .object) return .{ .failed = "malformed turn reply" };
+        return .{ .out = .{ .failed = "malformed turn reply" } };
+    if (reply != .object) return .{ .out = .{ .failed = "malformed turn reply" } };
+    const usage = reply.object.get("usage");
+    return .{
+        .out = try readOut(arena, step_id, reply),
+        .tokens = if (usage != null and usage.? == .object) .{
+            .input = @intCast(@max(0, jsonx.intFieldOr(usage.?.object, "input_tokens", 0))),
+            .output = @intCast(@max(0, jsonx.intFieldOr(usage.?.object, "output_tokens", 0))),
+        } else .{},
+    };
+}
+
+fn readOut(arena: std.mem.Allocator, step_id: []const u8, reply: json.Value) error{OutOfMemory}!RoleOut {
     const stop = strField(reply.object, "stop") orelse "failed";
     if (std.mem.eql(u8, stop, "max_steps")) {
         const cause = strField(reply.object, "cause") orelse "";
@@ -289,13 +308,13 @@ test "parseReply: end_turn returns the last assistant message's text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const out = try parseReply(arena, "planner",
+    const out = (try parseReply(arena, "planner",
         \\{"stop":"end_turn","transcript":[
         \\  {"role":"assistant","content":"draft"},
         \\  {"role":"user","content":"tool result"},
         \\  {"role":"assistant","content":[{"type":"text","text":"final"}]}
         \\]}
-    );
+    )).out;
     try testing.expectEqualStrings("final", out.ok);
 }
 
@@ -305,13 +324,13 @@ test "parseReply: max_steps is exhausted, any other stop fails with the stop nam
     const arena = arena_state.allocator();
     try testing.expectEqual(ExhaustCause.steps, (try parseReply(arena, "executor",
         \\{"stop":"max_steps","transcript":[]}
-    )).exhausted);
+    )).out.exhausted);
     try testing.expectEqual(ExhaustCause.repeat, (try parseReply(arena, "executor",
         \\{"stop":"max_steps","cause":"repeat","transcript":[]}
-    )).exhausted);
-    const failed = try parseReply(arena, "executor",
+    )).out.exhausted);
+    const failed = (try parseReply(arena, "executor",
         \\{"stop":"aborted","transcript":[]}
-    );
+    )).out;
     try testing.expectEqualStrings("executor turn stopped: aborted", failed.failed);
 }
 
@@ -319,9 +338,9 @@ test "parseReply: a failed turn's error is named in the detail" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const failed = try parseReply(arena, "executor",
+    const failed = (try parseReply(arena, "executor",
         \\{"stop":"failed","steps":0,"error":"stream_broken"}
-    );
+    )).out;
     try testing.expectEqualStrings("executor turn stopped: failed (stream_broken)", failed.failed);
 }
 
@@ -329,17 +348,17 @@ test "parseReply: malformed reply, missing transcript and no assistant all fail 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("malformed turn reply", (try parseReply(arena, "r", "not json")).failed);
-    try testing.expectEqualStrings("malformed turn reply", (try parseReply(arena, "r", "[]")).failed);
+    try testing.expectEqualStrings("malformed turn reply", (try parseReply(arena, "r", "not json")).out.failed);
+    try testing.expectEqualStrings("malformed turn reply", (try parseReply(arena, "r", "[]")).out.failed);
     try testing.expectEqualStrings(
         "turn reply carried no transcript",
-        (try parseReply(arena, "r", "{\"stop\":\"end_turn\"}")).failed,
+        (try parseReply(arena, "r", "{\"stop\":\"end_turn\"}")).out.failed,
     );
     try testing.expectEqualStrings(
         "no assistant message in the turn transcript",
         (try parseReply(arena, "r",
             \\{"stop":"end_turn","transcript":[{"role":"user","content":"x"}]}
-        )).failed,
+        )).out.failed,
     );
 }
 
@@ -445,4 +464,23 @@ test "interpretReview: only the exact verdict accept passes; revise carries reas
         try testing.expectEqualStrings(c.why, out.reject.reason);
         try testing.expectEqualStrings(c.text, out.reject.raw);
     }
+}
+
+test "parseReply: the turn's token totals ride any stop; absent or odd usage is zero" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const spent = try parseReply(arena, "executor",
+        \\{"stop":"max_steps","usage":{"input_tokens":17,"output_tokens":5},"transcript":[]}
+    );
+    try testing.expectEqual(Tokens{ .input = 17, .output = 5 }, spent.tokens);
+    for ([_][]const u8{
+        \\{"stop":"max_steps"}
+        ,
+        \\{"stop":"max_steps","usage":7}
+        ,
+        \\{"stop":"max_steps","usage":{"input_tokens":-3,"output_tokens":"x"}}
+        ,
+        "not json",
+    }) |text| try testing.expectEqual(Tokens{}, (try parseReply(arena, "executor", text)).tokens);
 }

@@ -254,8 +254,9 @@ fn writeLoops(w: *std.Io.Writer, m: *const mission_mod.Mission) std.Io.Writer.Er
         if (l.until) |d| try w.print(",\"until\":{{\"ledger\":{f},\"key\":{f},\"rounds\":{d}}}", .{ json.fmt(d.ledger, .{}), json.fmt(d.key, .{}), d.rounds });
         try w.print(",\"max_iterations\":{d},\"on_cap\":\"{t}\"}}", .{ l.max_iterations, l.on_cap });
     }
-    try w.print("],\"loop_state\":{{\"loop_fails\":{d},\"passes\":{d},\"dry_streak\":{d},\"pass_total\":{d},\"plan_empty\":{}}}", .{
-        m.loop_fails, m.passes, m.dry_streak, m.pass_total, m.plan_empty,
+    try w.print("],\"loop_state\":{{\"loop_fails\":{d},\"passes\":{d},\"dry_streak\":{d},\"pass_total\":{d},\"plan_empty\":{},\"iter_tokens\":{{\"input\":{d},\"output\":{d}}},\"pass_tokens\":{{\"input\":{d},\"output\":{d}}}}}", .{
+        m.loop_fails,        m.passes,             m.dry_streak,        m.pass_total,         m.plan_empty,
+        m.iter_tokens.input, m.iter_tokens.output, m.pass_tokens.input, m.pass_tokens.output,
     });
 }
 
@@ -265,7 +266,16 @@ const LoopState = struct {
     dry_streak: usize = 0,
     pass_total: usize = 0,
     plan_empty: bool = false,
+    iter_tokens: mission_mod.model.Tokens = .{},
+    pass_tokens: mission_mod.model.Tokens = .{},
 };
+
+/// Token counts came after the rest of `loop_state` (8.5.0): absent is zero.
+fn tokensField(obj: json.ObjectMap, key: []const u8) StoreError!mission_mod.model.Tokens {
+    const v = obj.get(key) orelse return .{};
+    if (v != .object) return error.Corrupt;
+    return .{ .input = try uintField(v.object, "input"), .output = try uintField(v.object, "output") };
+}
 
 /// `loop_state` rides with `loops`: a table without its progress is Corrupt,
 /// because reading it as zero would restart every count.
@@ -281,6 +291,8 @@ fn loadLoopState(obj: json.ObjectMap) StoreError!LoopState {
         .dry_streak = try uintField(v.object, "dry_streak"),
         .pass_total = try uintField(v.object, "pass_total"),
         .plan_empty = plan_empty.bool,
+        .iter_tokens = try tokensField(v.object, "iter_tokens"),
+        .pass_tokens = try tokensField(v.object, "pass_tokens"),
     };
 }
 
@@ -589,6 +601,8 @@ fn deserialize(gpa: std.mem.Allocator, bytes: []const u8) StoreError!mission_mod
         .dry_streak = loop_state.dry_streak,
         .pass_total = loop_state.pass_total,
         .plan_empty = loop_state.plan_empty,
+        .iter_tokens = loop_state.iter_tokens,
+        .pass_tokens = loop_state.pass_tokens,
         .step_index = step_index,
         .step_runs = .{ .items = run_items },
         .mission_versions = try optUintField(obj, "mission_versions"),
@@ -1093,6 +1107,8 @@ fn loopMission() mission_mod.Mission {
     m.dry_streak = 1;
     m.pass_total = 4;
     m.plan_empty = true;
+    m.iter_tokens = .{ .input = 70, .output = 7 };
+    m.pass_tokens = .{ .input = 900, .output = 90 };
     return m;
 }
 
@@ -1112,6 +1128,8 @@ test "loops, their progress, artifact pins and position-dependent kinds round-tr
     try testing.expectEqual(@as(usize, 1), got.dry_streak);
     try testing.expectEqual(@as(usize, 4), got.pass_total);
     try testing.expect(got.plan_empty);
+    try testing.expectEqual(mission_mod.model.Tokens{ .input = 70, .output = 7 }, got.iter_tokens);
+    try testing.expectEqual(mission_mod.model.Tokens{ .input = 900, .output = 90 }, got.pass_tokens);
 
     const plain = sampleMission();
     const bytes = try serialize(testing.allocator, &plain);
@@ -1143,6 +1161,8 @@ test "malformed loop state is Corrupt, never a silent restart of the count" {
         .{ .from = "\"dry_streak\":1", .to = "\"dry_streak\":\"1\"" },
         .{ .from = "\"pass_total\":4", .to = "\"pass_totals\":4" },
         .{ .from = "\"plan_empty\":true", .to = "\"plan_empty\":1" },
+        .{ .from = "\"iter_tokens\":{\"input\":70", .to = "\"iter_tokens\":{\"input\":-1" },
+        .{ .from = "\"pass_tokens\":{\"input\":900,\"output\":90}", .to = "\"pass_tokens\":4" },
         .{ .from = "\"min_lines\":2", .to = "\"min_words\":2" },
         .{ .from = "\"pred\":\"exists\"", .to = "\"pred\":\"maybe\"" },
         .{ .from = ",\"loop_state\":", .to = ",\"loop_stats\":" },
@@ -1162,4 +1182,23 @@ test "malformed loop state is Corrupt, never a silent restart of the count" {
             return error.TestUnexpectedResult;
         } else |err| try testing.expectEqual(error.Corrupt, err);
     }
+}
+
+test "loop state saved before the token counts existed loads with zero tokens" {
+    var t = TestRoot.init();
+    defer t.deinit();
+    const store = Store.init(try t.path());
+    const m = loopMission();
+    const text = try serialize(testing.allocator, &m);
+    defer testing.allocator.free(text);
+    const counts = ",\"iter_tokens\":{\"input\":70,\"output\":7},\"pass_tokens\":{\"input\":900,\"output\":90}";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, counts));
+    const old = try std.mem.replaceOwned(u8, testing.allocator, text, counts, "");
+    defer testing.allocator.free(old);
+    try store.writeArtifact(testing.allocator, state_file, old);
+    var got = try store.load(testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), got.passes);
+    try testing.expectEqual(mission_mod.model.Tokens{}, got.iter_tokens);
+    try testing.expectEqual(mission_mod.model.Tokens{}, got.pass_tokens);
 }

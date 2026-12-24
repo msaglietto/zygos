@@ -30,6 +30,17 @@ pub const Task = struct {
     result: []const u8 = "",
 };
 
+/// Provider tokens, summed from turn replies.
+pub const Tokens = struct {
+    input: u64 = 0,
+    output: u64 = 0,
+
+    pub fn add(self: *Tokens, more: Tokens) void {
+        self.input +|= more.input;
+        self.output +|= more.output;
+    }
+};
+
 /// All slices are owned by whoever built the Mission: the driver builds one
 /// in a handler arena (no frees); `mission_store.load` builds a gpa-owned one
 /// that must be released with `deinit`.
@@ -76,6 +87,10 @@ pub const Mission = struct {
     /// The planner of the pass at the cursor returned no tasks: no executor
     /// runs until the next pass.
     plan_empty: bool = false,
+    /// What the unfinished iteration of the task loop, and the unfinished
+    /// pass of the pass loop, have cost so far. For the loop logs only.
+    iter_tokens: Tokens = .{},
+    pass_tokens: Tokens = .{},
     /// Cursor into `pipeline` while `running`; the list length at `gating`
     /// and `done`.
     step_index: usize = 0,
@@ -177,6 +192,8 @@ pub fn cloneToArena(arena: std.mem.Allocator, m: *const Mission) error{OutOfMemo
         .dry_streak = m.dry_streak,
         .pass_total = m.pass_total,
         .plan_empty = m.plan_empty,
+        .iter_tokens = m.iter_tokens,
+        .pass_tokens = m.pass_tokens,
         .step_index = m.step_index,
         .step_runs = .{ .items = runs },
         .mission_versions = m.mission_versions,

@@ -6,6 +6,14 @@ Reconstructed from git history on 2026-09-30. A commit that only added a library
 
 The agent that next changes operator-visible behavior adds the new heading in that same commit.
 
+## [8.5.0] - 2026-12-24
+
+### Added
+
+- Loop progress is visible (issue #59). Every finished iteration of a task loop and pass of a pass loop is a `loop_iteration` trace event (`loop`, `iteration`, `task` or `new_keys` and `dry_streak`, `outcome`: `pass`, `revise`, `gate_failed`, `new` or `dry`), and `loop_end` says why it stopped (`passed`, `dry` or `cap`) and after how many. The first trace event, `pipeline`, adds the loop table as `loops`. `zygos mission trace` prints them, the terminal view shows the last finished iteration of each running loop against its cap, and `--format agui` and `html` carry them as `zygos.loop_iteration` and `zygos.loop_end`. `zygos mission dashboard` adds the current pass, dry count and iteration of a running mission. `<planning>/loops/<id>.jsonl` gets one line per iteration or pass with the deciding step, its exit code or verdict, and the tokens it cost; a fresh start removes the file, and failing to write it never changes the mission. A mission without loops writes the trace and `mission.json` it always wrote.
+- The reply of `zygos::turns::run` carries `usage` (`input_tokens`, `output_tokens`), totalled over the turn's steps.
+- `eval/campaign.py` and the Harbor adapter read configs with `.loop`, `.command` and `.artifact`. The loop table is part of a campaign arm's identity and is checked against the trace.
+
 ## [8.4.0] - 2026-12-23
 
 ### Added

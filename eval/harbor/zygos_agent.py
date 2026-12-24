@@ -380,7 +380,7 @@ class ZygosAgent(BaseAgent):
         import hashlib
         import json
 
-        from eval.campaign import read_pipeline
+        from eval.campaign import read_config
 
         logs = Path(self.logs_dir)
         agent_dir = env_paths.agent_dir
@@ -392,7 +392,7 @@ class ZygosAgent(BaseAgent):
         # The pipeline is read once, from the same files that are uploaded.
         # A `.definition` resolves relative to the .zon's directory, so each
         # file lands next to the uploaded zygos.zon at the same relative path.
-        pipeline = read_pipeline(config)
+        pipeline, loops = read_config(config)
         made: set[str] = set()
         for step in pipeline:
             relative = step["definition"]
@@ -460,6 +460,7 @@ class ZygosAgent(BaseAgent):
             "pipeline": [
                 {k: s[k] for k in ("id", "definition", "definition_sha256", "tools")} for s in pipeline
             ],
+            **({"loops": loops} if loops else {}),
             "role_max_steps": step_cap,
             "exec_timeout_sec": timeout,
             "exit_code": result.return_code,

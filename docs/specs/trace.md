@@ -9,14 +9,24 @@ role boundaries, provider steps, tool calls/results, usage, task edges.
 `trace.emit`) and consumers (JSONL renderer, TUI model): adding a variant
 breaks every exhaustive switch at compile time instead of silently dropping.
 Variants: `mission`, `pipeline`, `policy`, `approval_asked`, `approval_decided`,
-`role_start`, `role_end`, `task_start`, `task_done`, `step`, `tool_call`, `tool_result`, `usage`, `turn_end`, `steer`.
+`role_start`, `role_end`, `task_start`, `task_done`, `step`, `tool_call`, `tool_result`, `usage`, `turn_end`, `steer`,
+`loop_iteration`, `loop_end`.
 
 ### Mission events
 
 - `pipeline`, emitted once at mission start before the first `mission`
   event: `{"ts":<ms>,"event":"pipeline","steps":[{"id":"architect","definition_sha256":"<hex>"|null,"tools":true},...]}`.
   `definition_sha256` is null for a step with a built-in prompt. Ids are
-  arbitrary strings from the config.
+  arbitrary strings from the config. A pipeline with loops adds
+  `"loops":[{"id","over","start","end","parent"?,"until"?:{"ledger","key","rounds"},"max_iterations","on_cap"}]`
+  after `steps`, with `[start, end)` spans over it; without loops the key is
+  absent.
+- `loop_iteration` and `loop_end` (docs/specs/mission.md, "Driver details (L5)"):
+  `{"event":"loop_iteration","loop":"answer","iteration":1,"task":3,"outcome":"gate_failed"}`,
+  `{"event":"loop_iteration","loop":"rounds","iteration":2,"outcome":"new","new_keys":3,"dry_streak":0}`,
+  `{"event":"loop_end","loop":"answer","task":3,"why":"passed","iterations":2}`,
+  `{"event":"loop_end","loop":"rounds","why":"dry","iterations":4}`.
+  `outcome` and `why` stay strings, so an unknown value still renders.
 - `policy`, emitted right after `pipeline` and before the first `mission`
   event, only when the start request carries a `policy` field (that is,
   when `zygos.zon` has `.policy`), and again on every run of the loop:
@@ -86,7 +96,10 @@ Variants: `mission`, `pipeline`, `policy`, `approval_asked`, `approval_decided`,
   rule that matches by command risk). The approval pair renders as
   `? approval a-1: bash [step executor] {"command":"ls"}` (the ` [step ...]`
   part is omitted when `step` is null) and `✓ approval a-1: allowed_once`,
-  or `✗ approval a-1: <outcome>` for any other outcome.
+  or `✗ approval a-1: <outcome>` for any other outcome. The `pipeline` line
+  adds `; loop rounds (pass, steps 2-7, max 6)` per loop, steps counted from 1.
+  Loop events render as `⟳ rounds pass 2: new (3 new keys, dry streak 0)`,
+  `⟳ answer task 3 iteration 1: gate_failed` and `⟳ rounds ended: dry after 4`.
 
 ## AG-UI projection (`agui.zig`)
 
@@ -108,7 +121,9 @@ exhaustive `switch` over `TraceEvent` in `Projector.apply`.
   refreshes the `zygos.mission` activity snapshot (`state`, `from`, `step`,
   `step_index`, counters). A `planner` step starting clears the shown plan.
   The `pipeline` event becomes `CUSTOM` `zygos.pipeline` with
-  `value.steps` (`id`, `definition_sha256`, `tools`). The `policy` event
+  `value.steps` (`id`, `definition_sha256`, `tools`) and, when there are
+  some, `value.loops`. The loop events become `CUSTOM` `zygos.loop_iteration`
+  and `zygos.loop_end` with the event's own fields as `value`. The `policy` event
   becomes `CUSTOM` `zygos.policy` with `value` `{"source","rules"}`. The
   approval pair becomes `CUSTOM` `zygos.approval_asked` (`value`
   `{"id","tool","step","input"}`, `input` redacted like a tool input) and
